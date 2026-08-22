@@ -75,6 +75,7 @@ import imageCompression from 'browser-image-compression';
 import { auth, db, storage } from '../lib/firebase';
 import { useAuth } from '../lib/AuthContext';
 import { useSystemConfig } from '../lib/useSystemConfig';
+import { enhanceAndPrepareLogo } from '../lib/imageEnhancer';
 import { cn, handleFirestoreError, OperationType } from '../lib/utils';
 import { format } from 'date-fns';
 
@@ -154,35 +155,36 @@ export const Dashboard: React.FC = () => {
       setLogoUploading(true);
       setLogoSuccess(false);
 
-      const options = {
-        maxSizeMB: 0.6,
-        maxWidthOrHeight: 1000,
-        useWebWorker: true
-      };
-      const compressedFile = await imageCompression(file, options);
+      // Enhance image: adjust clarity, balance brightness, clean haze without adding/removing graphics
+      const enhancedDataUrl = await enhanceAndPrepareLogo(file);
 
+      // Save directly to Firestore and LocalStorage instantly
+      await saveLogo(enhancedDataUrl, user?.email || 'admin');
+
+      // Also attempt storage upload in background without blocking UI
       try {
         const storageRef = ref(storage, `system_logo/official_police_logo_${Date.now()}.png`);
-        const snapshot = await uploadBytes(storageRef, compressedFile);
-        const downloadUrl = await getDownloadURL(snapshot.ref);
-        await saveLogo(downloadUrl, user?.email || 'admin');
+        uploadBytes(storageRef, file).then(async (snap) => {
+          const downloadUrl = await getDownloadURL(snap.ref);
+          if (downloadUrl) {
+            await saveLogo(downloadUrl, user?.email || 'admin');
+          }
+        }).catch((err) => {
+          console.warn('Storage background upload:', err);
+        });
       } catch (storageErr) {
-        console.warn('Storage upload fallback to base64:', storageErr);
-        const reader = new FileReader();
-        reader.onloadend = async () => {
-          const base64Url = reader.result as string;
-          await saveLogo(base64Url, user?.email || 'admin');
-        };
-        reader.readAsDataURL(compressedFile);
+        console.warn('Storage init fallback:', storageErr);
       }
 
       setLogoSuccess(true);
-      setTimeout(() => setLogoSuccess(false), 4000);
+      setTimeout(() => setLogoSuccess(false), 5000);
     } catch (err: any) {
       console.error('Logo upload failed:', err);
-      alert('Failed to upload logo: ' + (err.message || 'Error'));
+      alert('ሎጎውን ማስተካከል አልተቻለም: ' + (err.message || 'Error'));
     } finally {
       setLogoUploading(false);
+      // Reset input value so same file can be re-selected if needed
+      e.target.value = '';
     }
   };
 
@@ -1384,6 +1386,7 @@ export const Dashboard: React.FC = () => {
                     src={config.logoUrl}
                     alt="Official Logo"
                     className="w-full h-full object-contain"
+                    style={{ imageRendering: 'crisp-edges' }}
                     referrerPolicy="no-referrer"
                   />
                 ) : (
@@ -1713,6 +1716,7 @@ export const Dashboard: React.FC = () => {
                       src={config.logoUrl}
                       alt="Police Logo"
                       className="w-full h-full object-contain"
+                      style={{ imageRendering: 'crisp-edges' }}
                       referrerPolicy="no-referrer"
                     />
                   ) : (
@@ -1880,6 +1884,7 @@ export const Dashboard: React.FC = () => {
                       src={config.logoUrl}
                       alt="Official Police Logo"
                       className="w-full h-full object-contain"
+                      style={{ imageRendering: 'crisp-edges' }}
                       referrerPolicy="no-referrer"
                     />
                   ) : (
@@ -2422,6 +2427,7 @@ export const Dashboard: React.FC = () => {
                         src={config.logoUrl}
                         alt="Police Logo"
                         className="w-full h-full object-contain"
+                        style={{ imageRendering: 'crisp-edges' }}
                         referrerPolicy="no-referrer"
                       />
                     ) : (

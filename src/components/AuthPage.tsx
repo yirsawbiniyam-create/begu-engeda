@@ -316,6 +316,7 @@ export const AuthPage: React.FC = () => {
                   src={config.logoUrl} 
                   alt="Benishangul Gumuz Police Commission Logo" 
                   className="w-full h-full object-contain rounded-xl"
+                  style={{ imageRendering: 'crisp-edges' }}
                   referrerPolicy="no-referrer"
                 />
               ) : (
@@ -344,55 +345,8 @@ export const AuthPage: React.FC = () => {
           </div>
         </div>
 
-        {/* Tab Navigation (Login / Create Hotel Account / Police Activation) */}
-        <div className="p-4 sm:p-6 pb-2">
-          <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5 p-1.5 bg-slate-950/90 border border-slate-800 rounded-2xl">
-            <button
-              type="button"
-              onClick={() => { setMode('login'); setError(''); setSuccessMessage(''); }}
-              className={cn(
-                "py-2.5 px-3 rounded-xl font-bold text-xs sm:text-sm transition-all flex items-center justify-center space-x-1.5",
-                mode === 'login'
-                  ? "bg-gradient-to-r from-amber-500 to-yellow-500 text-slate-950 shadow-lg shadow-amber-500/30 font-black"
-                  : "text-slate-400 hover:text-slate-200 hover:bg-slate-800/50"
-              )}
-            >
-              <Lock className="w-4 h-4 shrink-0" />
-              <span>ግባ / Login</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => { setMode('register'); setError(''); setSuccessMessage(''); }}
-              className={cn(
-                "py-2.5 px-3 rounded-xl font-bold text-xs sm:text-sm transition-all flex items-center justify-center space-x-1.5",
-                mode === 'register'
-                  ? "bg-gradient-to-r from-amber-500 to-yellow-500 text-slate-950 shadow-lg shadow-amber-500/30 font-black"
-                  : "text-slate-400 hover:text-slate-200 hover:bg-slate-800/50"
-              )}
-            >
-              <Hotel className="w-4 h-4 shrink-0" />
-              <span>ሆቴል ምዝገባ</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => { setMode('police-activate'); setError(''); setSuccessMessage(''); }}
-              className={cn(
-                "col-span-2 sm:col-span-1 py-2.5 px-3 rounded-xl font-bold text-xs sm:text-sm transition-all flex items-center justify-center space-x-1.5",
-                mode === 'police-activate'
-                  ? "bg-gradient-to-r from-amber-500 to-yellow-500 text-slate-950 shadow-lg shadow-amber-500/30 font-black"
-                  : "text-slate-400 hover:text-slate-200 hover:bg-slate-800/50"
-              )}
-            >
-              <Shield className="w-4 h-4 shrink-0" />
-              <span>የፖሊስ ማረጋገጫ</span>
-            </button>
-          </div>
-        </div>
-
         {/* Content Body */}
-        <div className="p-6 sm:p-8 pt-2">
+        <div className="p-6 sm:p-8">
           {error && (
             <motion.div 
               initial={{ opacity: 0, y: -8 }}
@@ -420,7 +374,7 @@ export const AuthPage: React.FC = () => {
           )}
 
           <AnimatePresence mode="wait">
-            {/* 1. DIRECT LOGIN TAB */}
+            {/* 1. DIRECT LOGIN */}
             {mode === 'login' && (
               <motion.form
                 key="login-form"
@@ -430,13 +384,6 @@ export const AuthPage: React.FC = () => {
                 onSubmit={handleAuth}
                 className="space-y-4"
               >
-                <div className="bg-slate-800/50 p-3.5 rounded-2xl border border-slate-700/60 mb-2">
-                  <p className="text-xs text-amber-300 font-semibold flex items-center">
-                    <Shield className="w-4 h-4 mr-2 text-amber-400 shrink-0" />
-                    ፖሊሶች በአድሚኑ በተሰጣችሁ፤ ሆቴሎች በተመዘገባችሁበት ኢሜል/ፓስዎርድ ግቡ፡፡
-                  </p>
-                </div>
-
                 <div className="space-y-1.5">
                   <label className="text-xs font-bold text-slate-300 uppercase tracking-wider">Email or Username / ኢሜል ወይም ዩዘርኔም</label>
                   <div className="relative">
@@ -445,7 +392,7 @@ export const AuthPage: React.FC = () => {
                       type="email"
                       required
                       placeholder="e.g. hotel@example.com or officer@bgpolice.gov.et"
-                      className="w-full pl-11 pr-4 py-3 bg-slate-950/90 border border-slate-700 rounded-xl text-white placeholder-slate-500 focus:ring-2 focus:ring-amber-500 focus:border-transparent outline-none transition text-sm"
+                      className="w-full pl-11 pr-4 py-3.5 bg-slate-950/90 border border-slate-700 rounded-xl text-white placeholder-slate-500 focus:ring-2 focus:ring-amber-500 focus:border-transparent outline-none transition text-sm"
                       value={email}
                       onChange={(e) => setEmail(e.target.value)}
                     />
@@ -460,7 +407,7 @@ export const AuthPage: React.FC = () => {
                       type={showPassword ? "text" : "password"}
                       required
                       placeholder="••••••••"
-                      className="w-full pl-11 pr-11 py-3 bg-slate-950/90 border border-slate-700 rounded-xl text-white placeholder-slate-500 focus:ring-2 focus:ring-amber-500 focus:border-transparent outline-none transition text-sm"
+                      className="w-full pl-11 pr-11 py-3.5 bg-slate-950/90 border border-slate-700 rounded-xl text-white placeholder-slate-500 focus:ring-2 focus:ring-amber-500 focus:border-transparent outline-none transition text-sm"
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
                     />
@@ -477,7 +424,7 @@ export const AuthPage: React.FC = () => {
                 <button
                   type="submit"
                   disabled={loading}
-                  className="w-full py-3.5 px-6 bg-gradient-to-r from-amber-500 via-amber-400 to-yellow-500 hover:from-amber-400 hover:to-yellow-400 text-slate-950 font-black rounded-xl shadow-xl shadow-amber-500/25 transition-all flex items-center justify-center space-x-2 text-base uppercase tracking-wide disabled:opacity-50 mt-2"
+                  className="w-full py-3.5 px-6 bg-gradient-to-r from-amber-500 via-amber-400 to-yellow-500 hover:from-amber-400 hover:to-yellow-400 text-slate-950 font-black rounded-xl shadow-xl shadow-amber-500/25 transition-all flex items-center justify-center space-x-2 text-base uppercase tracking-wide disabled:opacity-50 mt-4 cursor-pointer"
                 >
                   {loading ? (
                     <>
@@ -492,7 +439,7 @@ export const AuthPage: React.FC = () => {
                   )}
                 </button>
 
-                <div className="pt-3 text-center">
+                <div className="pt-4 text-center border-t border-slate-800/80">
                   <p className="text-xs text-slate-400">
                     አዲስ ሆቴል ወይም አልጋ ቤት ነዎት?{' '}
                     <button
@@ -507,7 +454,7 @@ export const AuthPage: React.FC = () => {
               </motion.form>
             )}
 
-            {/* 2. RECEPTIONIST / HOTEL REGISTRATION TAB */}
+            {/* 2. RECEPTIONIST / HOTEL REGISTRATION */}
             {mode === 'register' && (
               <motion.form
                 key="register-form"
@@ -517,11 +464,18 @@ export const AuthPage: React.FC = () => {
                 onSubmit={handleAuth}
                 className="space-y-4 max-h-[60vh] overflow-y-auto pr-1"
               >
-                <div className="bg-amber-500/10 p-3 rounded-2xl border border-amber-500/30">
+                <div className="flex items-center justify-between bg-amber-500/10 p-3 rounded-2xl border border-amber-500/30">
                   <p className="text-xs text-amber-200 font-semibold flex items-center">
                     <Hotel className="w-4 h-4 mr-2 text-amber-400 shrink-0" />
-                    የሆቴል/አልጋ ቤት ይፋዊ ምዝገባ (መረጃዎና ፋይሎች በቀጥታ ለፖሊስ ይመዘገባሉ)
+                    የሆቴል/አልጋ ቤት ይፋዊ ምዝገባ
                   </p>
+                  <button
+                    type="button"
+                    onClick={() => { setMode('login'); setError(''); }}
+                    className="text-xs text-amber-400 hover:underline font-bold"
+                  >
+                    ወደ ሎጊን ተመለስ
+                  </button>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
