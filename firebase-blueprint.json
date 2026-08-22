@@ -50,9 +50,24 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["fullName", "createdAt"]
+    },
+    "SystemConfig": {
+      "title": "System Configuration",
+      "description": "Global system configurations including official police logo",
+      "type": "object",
+      "properties": {
+        "logoUrl": { "type": ["string", "null"] },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string" },
+        "regionalMotto": { "type": "string" }
+      }
     }
   },
   "firestore": {
+    "/system_config/{configId}": {
+      "schema": "SystemConfig",
+      "description": "Global system configurations"
+    },
     "/users/{uid}": {
       "schema": "User",
       "description": "User profiles"

@@ -188,6 +188,16 @@ service cloud.firestore {
       allow delete: if true; 
     }
 
+    match /system_config/{configId} {
+      allow read: if true;
+      allow write: if isAuthenticated() && (
+        isRegionalPolice() || 
+        request.auth.token.email == 'policeregion551@gmail.com' ||
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && 
+         getUserData().get('role', '') in ['regional_police', 'zone_police'])
+      );
+    }
+
     // ===============================================================
     // Devil's Advocate Attack Documentation
     // ===============================================================

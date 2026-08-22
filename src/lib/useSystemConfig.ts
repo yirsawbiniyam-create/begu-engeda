@@ -67,16 +67,13 @@ export function useSystemConfig() {
   }, []);
 
   const saveLogo = async (logoUrl: string | null, userEmail: string = 'admin') => {
-    const configDocRef = doc(db, 'system_config', 'general');
-    await setDoc(
-      configDocRef,
-      {
-        logoUrl: logoUrl,
-        updatedAt: new Date().toISOString(),
-        updatedBy: userEmail
-      },
-      { merge: true }
-    );
+    // Optimistic immediate update
+    setConfig(prev => ({
+      ...prev,
+      logoUrl,
+      updatedAt: new Date().toISOString(),
+      updatedBy: userEmail
+    }));
     if (logoUrl) {
       try {
         localStorage.setItem(LOCAL_STORAGE_LOGO_KEY, logoUrl);
@@ -90,6 +87,17 @@ export function useSystemConfig() {
         console.warn('Could not remove logo from localStorage', e);
       }
     }
+
+    const configDocRef = doc(db, 'system_config', 'general');
+    await setDoc(
+      configDocRef,
+      {
+        logoUrl: logoUrl,
+        updatedAt: new Date().toISOString(),
+        updatedBy: userEmail
+      },
+      { merge: true }
+    );
   };
 
   return { config, loading, saveLogo };
