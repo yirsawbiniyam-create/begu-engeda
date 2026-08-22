@@ -1,0 +1,96 @@
+import { useState, useEffect } from 'react';
+import { doc, onSnapshot, setDoc } from 'firebase/firestore';
+import { db } from './firebase';
+
+export interface SystemConfig {
+  logoUrl: string | null;
+  updatedAt?: string;
+  updatedBy?: string;
+  regionalMotto?: string;
+}
+
+const LOCAL_STORAGE_LOGO_KEY = 'bgrp_police_official_logo';
+
+export function useSystemConfig() {
+  const [config, setConfig] = useState<SystemConfig>(() => {
+    try {
+      const cachedLogo = localStorage.getItem(LOCAL_STORAGE_LOGO_KEY);
+      return {
+        logoUrl: cachedLogo || null,
+        regionalMotto: 'በጀግንነት መጠበቅ ፤ በሰብዓዊነት ማገልገል'
+      };
+    } catch {
+      return {
+        logoUrl: null,
+        regionalMotto: 'በጀግንነት መጠበቅ ፤ በሰብዓዊነት ማገልገል'
+      };
+    }
+  });
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    const configDocRef = doc(db, 'system_config', 'general');
+    const unsubscribe = onSnapshot(
+      configDocRef,
+      (docSnap) => {
+        if (docSnap.exists()) {
+          const data = docSnap.data() as SystemConfig;
+          setConfig({
+            logoUrl: data.logoUrl || null,
+            updatedAt: data.updatedAt,
+            updatedBy: data.updatedBy,
+            regionalMotto: data.regionalMotto || 'በጀግንነት መጠበቅ ፤ በሰብዓዊነት ማገልገል'
+          });
+          if (data.logoUrl) {
+            try {
+              localStorage.setItem(LOCAL_STORAGE_LOGO_KEY, data.logoUrl);
+            } catch (e) {
+              console.warn('Could not cache logo to localStorage', e);
+            }
+          } else {
+            try {
+              localStorage.removeItem(LOCAL_STORAGE_LOGO_KEY);
+            } catch (e) {
+              console.warn('Could not remove logo from localStorage', e);
+            }
+          }
+        }
+        setLoading(false);
+      },
+      (err) => {
+        console.warn('Firestore system_config snapshot error:', err);
+        setLoading(false);
+      }
+    );
+
+    return () => unsubscribe();
+  }, []);
+
+  const saveLogo = async (logoUrl: string | null, userEmail: string = 'admin') => {
+    const configDocRef = doc(db, 'system_config', 'general');
+    await setDoc(
+      configDocRef,
+      {
+        logoUrl: logoUrl,
+        updatedAt: new Date().toISOString(),
+        updatedBy: userEmail
+      },
+      { merge: true }
+    );
+    if (logoUrl) {
+      try {
+        localStorage.setItem(LOCAL_STORAGE_LOGO_KEY, logoUrl);
+      } catch (e) {
+        console.warn('Could not cache logo to localStorage', e);
+      }
+    } else {
+      try {
+        localStorage.removeItem(LOCAL_STORAGE_LOGO_KEY);
+      } catch (e) {
+        console.warn('Could not remove logo from localStorage', e);
+      }
+    }
+  };
+
+  return { config, loading, saveLogo };
+}

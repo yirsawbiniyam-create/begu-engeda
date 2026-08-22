@@ -36,7 +36,11 @@ import {
   Globe,
   BookOpen,
   FolderClosed,
-  Check
+  Check,
+  Key,
+  Copy,
+  Sparkles,
+  Award
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { 
@@ -60,16 +64,17 @@ import {
   onSnapshot, 
   addDoc, 
   updateDoc, 
-  deleteDoc,
+  deleteDoc, 
   doc, 
-  orderBy,
-  limit,
-  getDocs
+  orderBy, 
+  limit, 
+  getDocs 
 } from 'firebase/firestore';
 import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
 import imageCompression from 'browser-image-compression';
 import { auth, db, storage } from '../lib/firebase';
 import { useAuth } from '../lib/AuthContext';
+import { useSystemConfig } from '../lib/useSystemConfig';
 import { cn, handleFirestoreError, OperationType } from '../lib/utils';
 import { format } from 'date-fns';
 
@@ -111,6 +116,7 @@ const StatCard = ({ label, value, icon: Icon, color }: any) => (
 
 export const Dashboard: React.FC = () => {
   const { user, profile } = useAuth();
+  const { config, saveLogo } = useSystemConfig();
   const [activeTab, setActiveTab] = useState('overview');
   const [reports, setReports] = useState<any[]>([]);
   const [wantedPersons, setWantedPersons] = useState<any[]>([]);
@@ -124,6 +130,10 @@ export const Dashboard: React.FC = () => {
   const [policeUsers, setPoliceUsers] = useState<any[]>([]);
   const [allUsers, setAllUsers] = useState<any[]>([]);
   const [selectedHotelFolder, setSelectedHotelFolder] = useState<any>(null);
+  const [selectedHotelCredentials, setSelectedHotelCredentials] = useState<any | null>(null);
+  const [copiedPassword, setCopiedPassword] = useState(false);
+  const [logoUploading, setLogoUploading] = useState(false);
+  const [logoSuccess, setLogoSuccess] = useState(false);
   const [unreadCount, setUnreadCount] = useState(0);
   const reportsCountRef = React.useRef(0);
   const isFirstLoad = React.useRef(true);
@@ -136,6 +146,57 @@ export const Dashboard: React.FC = () => {
     role: 'wereda_police',
     jurisdiction: { zone: '', city: '', wereda: '', region: 'Benishangul-Gumuz', kebele: '' }
   });
+
+  const handleLogoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      setLogoUploading(true);
+      setLogoSuccess(false);
+
+      const options = {
+        maxSizeMB: 0.6,
+        maxWidthOrHeight: 1000,
+        useWebWorker: true
+      };
+      const compressedFile = await imageCompression(file, options);
+
+      try {
+        const storageRef = ref(storage, `system_logo/official_police_logo_${Date.now()}.png`);
+        const snapshot = await uploadBytes(storageRef, compressedFile);
+        const downloadUrl = await getDownloadURL(snapshot.ref);
+        await saveLogo(downloadUrl, user?.email || 'admin');
+      } catch (storageErr) {
+        console.warn('Storage upload fallback to base64:', storageErr);
+        const reader = new FileReader();
+        reader.onloadend = async () => {
+          const base64Url = reader.result as string;
+          await saveLogo(base64Url, user?.email || 'admin');
+        };
+        reader.readAsDataURL(compressedFile);
+      }
+
+      setLogoSuccess(true);
+      setTimeout(() => setLogoSuccess(false), 4000);
+    } catch (err: any) {
+      console.error('Logo upload failed:', err);
+      alert('Failed to upload logo: ' + (err.message || 'Error'));
+    } finally {
+      setLogoUploading(false);
+    }
+  };
+
+  const handleRemoveLogo = async () => {
+    if (!window.confirm('ይህንን ሎጎ ለማስወገድ እርግጠኛ ነዎት? / Are you sure you want to remove the logo?')) return;
+    try {
+      setLogoUploading(true);
+      await saveLogo(null, user?.email || 'admin');
+    } catch (err) {
+      console.error(err);
+    } finally {
+      setLogoUploading(false);
+    }
+  };
 
   // Profile Edit State
   const [editProfileData, setEditProfileData] = useState({
@@ -674,22 +735,32 @@ export const Dashboard: React.FC = () => {
             </div>
             <div className="divide-y divide-slate-50 max-h-[600px] overflow-y-auto">
               {receptionists.map((u: any) => (
-                <div key={u.id} className="p-4 hover:bg-slate-50 transition flex items-center justify-between">
-                  <div className="flex items-center">
-                    <div className="w-10 h-10 bg-blue-100 rounded-lg flex items-center justify-center mr-3">
-                      <Building2 className="w-5 h-5 text-blue-600" />
+                <div key={u.id} className="p-4 hover:bg-amber-50/50 transition flex items-center justify-between group">
+                  <div className="flex items-center min-w-0 pr-2">
+                    <div className="w-10 h-10 bg-amber-100/80 rounded-xl flex items-center justify-center mr-3 shrink-0">
+                      <Building2 className="w-5 h-5 text-amber-700" />
                     </div>
-                    <div>
-                      <p className="font-bold text-slate-800 text-sm">{u.hotelName || u.fullName}</p>
-                      <p className="text-xs text-slate-500">{u.fullName}</p>
-                      <p className="text-[10px] text-slate-400">
-                        {u.hotelAddress?.zone}, {u.hotelAddress?.city || u.hotelAddress?.wereda}{u.hotelAddress?.kebele ? `, Kebele ${u.hotelAddress.kebele}` : ''}
+                    <div className="min-w-0">
+                      <p className="font-bold text-slate-800 text-sm truncate">{u.hotelName || u.fullName}</p>
+                      <p className="text-xs text-slate-500 truncate">{u.fullName}</p>
+                      <p className="text-[10px] text-slate-400 truncate">
+                        {u.hotelAddress?.zone || u.hotelAddress?.city}, {u.hotelAddress?.wereda}{u.hotelAddress?.kebele ? `, Kebele ${u.hotelAddress.kebele}` : ''}
                       </p>
                     </div>
                   </div>
-                  <div className="text-right">
-                    <p className="text-xs font-bold text-slate-700">{u.email}</p>
-                    <p className="text-[10px] text-slate-400">{u.phoneNumber}</p>
+                  <div className="flex items-center space-x-3 shrink-0">
+                    <div className="text-right hidden sm:block">
+                      <p className="text-xs font-bold text-slate-700">{u.email}</p>
+                      <p className="text-[10px] text-slate-400">{u.phoneNumber}</p>
+                    </div>
+                    <button
+                      onClick={() => setSelectedHotelCredentials(u)}
+                      className="px-3 py-1.5 bg-amber-100 hover:bg-amber-600 text-amber-800 hover:text-white rounded-lg text-xs font-bold transition flex items-center shadow-sm"
+                      title="View Credentials & Profile / መረጃና የይለፍ ቃል እይ"
+                    >
+                      <Key className="w-3.5 h-3.5 mr-1" />
+                      <span>የይለፍ ቃል/መረጃ</span>
+                    </button>
                   </div>
                 </div>
               ))}
@@ -828,18 +899,31 @@ export const Dashboard: React.FC = () => {
                        <p className="text-[10px] text-slate-400 font-bold uppercase mb-2">Establishments in {city}</p>
                        <div className="space-y-1.5 max-h-[160px] overflow-y-auto pr-1 custom-scrollbar">
                         {groupedHotels[zone][city].map((hotel: any) => (
-                          <div key={hotel.id} className="flex items-center justify-between p-2 rounded-lg bg-white/50 hover:bg-white transition-all shadow-sm border border-slate-100/50 hover:border-amber-100">
-                            <div className="flex items-center min-w-0">
-                              <Hotel className="w-3.5 h-3.5 text-slate-400 mr-2 shrink-0" />
-                              <span className="text-xs font-semibold text-slate-700 truncate">{hotel.hotelName}</span>
+                          <div key={hotel.id} className="flex items-center justify-between p-2.5 rounded-xl bg-white/70 hover:bg-white transition-all shadow-sm border border-slate-100 hover:border-amber-200">
+                            <div className="flex items-center min-w-0 pr-2">
+                              <Hotel className="w-4 h-4 text-amber-600 mr-2 shrink-0" />
+                              <div className="min-w-0">
+                                <span className="text-xs font-bold text-slate-800 truncate block">{hotel.hotelName}</span>
+                                <span className="text-[10px] text-slate-400 truncate block">{hotel.fullName}</span>
+                              </div>
                             </div>
-                            <button 
-                              onClick={() => setSelectedHotelFolder(hotel)}
-                              className="flex items-center justify-center w-8 h-8 rounded-lg bg-amber-50 text-amber-600 hover:bg-amber-600 hover:text-white transition shadow-sm"
-                              title="Open Folder / ፎልደር ክፈት"
-                            >
-                              <FolderClosed className="w-4 h-4" />
-                            </button>
+                            <div className="flex items-center space-x-1.5 shrink-0">
+                              <button 
+                                onClick={() => setSelectedHotelCredentials(hotel)}
+                                className="flex items-center justify-center px-2 py-1.5 rounded-lg bg-amber-50 text-amber-700 hover:bg-amber-100 text-[11px] font-bold transition"
+                                title="View Credentials / መረጃና የይለፍ ቃል"
+                              >
+                                <Key className="w-3.5 h-3.5 mr-1" />
+                                <span>መረጃ</span>
+                              </button>
+                              <button 
+                                onClick={() => setSelectedHotelFolder(hotel)}
+                                className="flex items-center justify-center w-8 h-8 rounded-lg bg-amber-600 text-white hover:bg-amber-700 transition shadow-sm"
+                                title="Open Folder / ሪፖርቶች ፎልደር ክፈት"
+                              >
+                                <FolderClosed className="w-4 h-4" />
+                              </button>
+                            </div>
                           </div>
                         ))}
                       </div>
@@ -1269,6 +1353,102 @@ export const Dashboard: React.FC = () => {
           </div>
         )}
       </div>
+
+      {/* Regional Police Admin: Official Logo Management */}
+      {profile?.role === 'regional_police' && (
+        <div className="bg-white p-8 rounded-2xl border border-slate-100 shadow-sm space-y-6">
+          <div className="flex items-center justify-between pb-4 border-b border-slate-100">
+            <div className="flex items-center space-x-3">
+              <div className="w-12 h-12 rounded-2xl bg-amber-500/10 border border-amber-500/20 flex items-center justify-center">
+                <Award className="w-6 h-6 text-amber-600" />
+              </div>
+              <div>
+                <h3 className="text-xl font-bold text-slate-900">የክልሉ ፖሊስ ኮሚሽን ይፋዊ ሎጎ (Official Police Logo)</h3>
+                <p className="text-xs text-slate-500">በሎጊን ገጽና በሁሉም ተጠቃሚዎች ዳሽቦርድ ላይ የሚታየውን ይፋዊ ሎጎ ያስተዳድሩ</p>
+              </div>
+            </div>
+            {config.logoUrl && (
+              <span className="px-3 py-1 bg-green-100 text-green-700 text-xs font-bold rounded-full flex items-center">
+                <Check className="w-3.5 h-3.5 mr-1" />
+                ሎጎ ተጭኗል (Active)
+              </span>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-6 items-center">
+            {/* Logo Preview */}
+            <div className="flex flex-col items-center justify-center p-6 bg-slate-50 rounded-2xl border-2 border-dashed border-slate-200">
+              <div className="w-32 h-32 rounded-2xl bg-white shadow-md border border-slate-100 flex items-center justify-center overflow-hidden p-2 relative group">
+                {config.logoUrl ? (
+                  <img
+                    src={config.logoUrl}
+                    alt="Official Logo"
+                    className="w-full h-full object-contain"
+                    referrerPolicy="no-referrer"
+                  />
+                ) : (
+                  <div className="text-center p-2">
+                    <Shield className="w-12 h-12 text-amber-500/40 mx-auto mb-1" />
+                    <span className="text-[11px] text-slate-400 font-bold">ሎጎ አልተመረጠም</span>
+                  </div>
+                )}
+              </div>
+              <p className="text-[11px] text-slate-400 font-medium mt-3 text-center">
+                የአሁኑ ይፋዊ ሎጎ እይታ (Preview)
+              </p>
+            </div>
+
+            {/* Upload Controls */}
+            <div className="md:col-span-2 space-y-4">
+              <div className="bg-amber-50/50 border border-amber-200/60 rounded-xl p-4">
+                <h4 className="text-xs font-bold text-amber-900 uppercase tracking-wider mb-1 flex items-center">
+                  <Sparkles className="w-4 h-4 mr-1.5 text-amber-600" />
+                  የሎጎ አጠቃቀም መመሪያ
+                </h4>
+                <p className="text-xs text-amber-800 leading-relaxed">
+                  ሎጎውን ከስልክዎ ወይም ከኮምፒውተርዎ ጋለሪ መርጠው ያስገቡ። አንዴ ከተጫነ በኋላ በሎጊን ገጽ የላይኛው ራስጌ፣ በዳሽቦርድ ሳይድባር እና በሚታተሙ የእንግዳ ሪፖርቶች ላይ በይፋ ለሁሉም ተጠቃሚዎች ይታያል።
+                </p>
+              </div>
+
+              {logoSuccess && (
+                <div className="p-3 bg-green-50 border border-green-200 rounded-xl text-green-700 text-xs font-bold flex items-center">
+                  <Check className="w-4 h-4 mr-2 text-green-600" />
+                  የኮሚሽኑ ይፋዊ ሎጎ በተሳካ ሁኔታ ተጭኖ በሲስተሙ ተዘርግቷል!
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-3">
+                <label className="flex items-center px-5 py-3 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-bold cursor-pointer transition shadow-md shadow-amber-200 disabled:opacity-50">
+                  {logoUploading ? (
+                    <Loader2 className="w-4 h-4 mr-2 animate-spin" />
+                  ) : (
+                    <Camera className="w-4 h-4 mr-2" />
+                  )}
+                  <span>{logoUploading ? "በመጫን ላይ..." : "ሎጎ ከጋለሪ ምረጥ / Choose from Gallery"}</span>
+                  <input
+                    type="file"
+                    accept="image/*"
+                    onChange={handleLogoUpload}
+                    disabled={logoUploading}
+                    className="hidden"
+                  />
+                </label>
+
+                {config.logoUrl && (
+                  <button
+                    onClick={handleRemoveLogo}
+                    disabled={logoUploading}
+                    className="px-4 py-3 bg-red-50 hover:bg-red-100 text-red-600 rounded-xl text-xs font-bold transition border border-red-200"
+                  >
+                    ሎጎ አስወግድ (Remove)
+                  </button>
+                )}
+              </div>
+              <p className="text-[10px] text-slate-400">የሚደገፉ ፎርማቶች: PNG, JPG, JPEG, WebP (ከፍተኛ ጥራት ያለው የኮሚሽኑን አርማ ይጠቀሙ)</p>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 
@@ -1526,12 +1706,26 @@ export const Dashboard: React.FC = () => {
               className="fixed lg:relative z-50 w-72 h-screen bg-white border-r border-slate-200 flex flex-col"
             >
             <div className="p-6 border-b border-slate-50">
-              <div className="flex items-center mb-2">
-                <Shield className="w-8 h-8 text-amber-600 mr-2" />
-                <h1 className="text-xl font-bold text-slate-900">ቤጉ እንግዳ</h1>
+              <div className="flex items-center space-x-3 mb-2">
+                <div className="w-10 h-10 rounded-xl bg-amber-500/10 border border-amber-500/20 flex items-center justify-center overflow-hidden shrink-0">
+                  {config.logoUrl ? (
+                    <img
+                      src={config.logoUrl}
+                      alt="Police Logo"
+                      className="w-full h-full object-contain"
+                      referrerPolicy="no-referrer"
+                    />
+                  ) : (
+                    <Shield className="w-6 h-6 text-amber-600" />
+                  )}
+                </div>
+                <div className="min-w-0">
+                  <h1 className="text-base font-bold text-slate-900 leading-tight">ቤንሻንጉል ጉሙዝ</h1>
+                  <p className="text-[11px] font-bold text-amber-600 truncate">ፖሊስ ኮሚሽን</p>
+                </div>
               </div>
-              <p className="text-[10px] text-slate-400 font-bold uppercase tracking-wider">
-                Police Monitoring System
+              <p className="text-[9px] text-slate-400 font-bold uppercase tracking-wider">
+                Police Guest Monitoring System
               </p>
             </div>
 
@@ -1675,32 +1869,78 @@ export const Dashboard: React.FC = () => {
           )}
         </AnimatePresence>
 
-        <div id="printable-content" className="flex-1 overflow-y-auto p-4 md:p-8 touch-pan-y">
-          {/* Strict Warning Message */}
-          <div className="mb-8 bg-red-50 border-l-4 border-red-600 p-5 rounded-r-2xl shadow-sm animate-pulse">
-            <div className="flex items-start">
-              <ShieldAlert className="w-6 h-6 text-red-600 mr-4 mt-1 shrink-0" />
-              <div>
-                <h4 className="text-red-800 font-bold text-sm mb-2 uppercase tracking-widest flex items-center">
-                  ጥብቅ ማሳሰቢያ / STRICT WARNING
-                </h4>
-                <p className="text-red-700 text-base leading-relaxed font-bold mb-2">
-                  በሆቴሉ ወይም አልጋ ቤት ውስጥ አልጋ የያዙ እንግዶችን ሳይመዘግብ የቀረ እና መረጃውን ሞልቶ ለፖሊስ ያልላከ ሪሴፕሽን ተጠያቂ ይሆናል፤ እንግዳው ለሚፈጥረው ለእያንዳንዱ ነገር ኃላፊነቱን የሚወስድ ይሆናል፡፡
-                </p>
-                <p className="text-red-600 text-xs leading-relaxed font-medium italic opacity-80">
-                  Any receptionist who fails to register guests staying in the hotel or guest house and fails to send the information to the police will be held accountable; they will be responsible for everything the guest creates.
+        <div id="printable-content" className="flex-1 overflow-y-auto p-4 md:p-8 touch-pan-y flex flex-col justify-between">
+          <div>
+            {/* Benishangul Gumuz Police Commission Header Banner */}
+            <div className="mb-6 bg-gradient-to-r from-slate-900 via-amber-950 to-slate-900 rounded-2xl p-4 md:p-6 text-white shadow-lg border border-amber-500/30 flex flex-col md:flex-row items-center justify-between gap-4">
+              <div className="flex items-center space-x-4">
+                <div className="w-14 h-14 rounded-2xl bg-amber-500/20 border-2 border-amber-400/40 flex items-center justify-center overflow-hidden shrink-0 shadow-inner">
+                  {config.logoUrl ? (
+                    <img
+                      src={config.logoUrl}
+                      alt="Official Police Logo"
+                      className="w-full h-full object-contain"
+                      referrerPolicy="no-referrer"
+                    />
+                  ) : (
+                    <Shield className="w-8 h-8 text-amber-400" />
+                  )}
+                </div>
+                <div>
+                  <h2 className="text-lg md:text-xl font-extrabold text-amber-300 tracking-wide">
+                    የቤንሻንጉል ጉሙዝ ክልል ፖሊስ ኮሚሽን
+                  </h2>
+                  <p className="text-[11px] font-bold text-amber-100/80 uppercase tracking-wider">
+                    Benishangul Gumuz Region Police Commission
+                  </p>
+                </div>
+              </div>
+
+              {/* Motto */}
+              <div className="bg-amber-500/20 border border-amber-400/30 rounded-xl px-4 py-2 text-center">
+                <span className="text-[10px] text-amber-300 font-bold uppercase tracking-widest block">መሪ ቃል / Motto</span>
+                <p className="text-sm font-extrabold text-white">
+                  "በጀግንነት መጠበቅ ፤ በሰብዓዊነት ማገልገል"
                 </p>
               </div>
             </div>
+
+            {/* Strict Warning Message */}
+            <div className="mb-8 bg-red-50 border-l-4 border-red-600 p-5 rounded-r-2xl shadow-sm animate-pulse">
+              <div className="flex items-start">
+                <ShieldAlert className="w-6 h-6 text-red-600 mr-4 mt-1 shrink-0" />
+                <div>
+                  <h4 className="text-red-800 font-bold text-sm mb-2 uppercase tracking-widest flex items-center">
+                    ጥብቅ ማሳሰቢያ / STRICT WARNING
+                  </h4>
+                  <p className="text-red-700 text-base leading-relaxed font-bold mb-2">
+                    በሆቴሉ ወይም አልጋ ቤት ውስጥ አልጋ የያዙ እንግዶችን ሳይመዘግብ የቀረ እና መረጃውን ሞልቶ ለፖሊስ ያልላከ ሪሴፕሽን ተጠያቂ ይሆናል፤ እንግዳው ለሚፈጥረው ለእያንዳንዱ ነገር ኃላፊነቱን የሚወስድ ይሆናል፡፡
+                  </p>
+                  <p className="text-red-600 text-xs leading-relaxed font-medium italic opacity-80">
+                    Any receptionist who fails to register guests staying in the hotel or guest house and fails to send the information to the police will be held accountable; they will be responsible for everything the guest creates.
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            {activeTab === 'overview' && renderOverview()}
+            {activeTab === 'users' && renderUserManagement()}
+            {activeTab === 'hotels' && renderHotelDirectory()}
+            {activeTab === 'wanted' && renderWanted()}
+            {activeTab === 'reports' && renderReports()}
+            {activeTab === 'manual' && renderManual()}
+            {activeTab === 'settings' && renderSettings()}
           </div>
 
-          {activeTab === 'overview' && renderOverview()}
-          {activeTab === 'users' && renderUserManagement()}
-          {activeTab === 'hotels' && renderHotelDirectory()}
-          {activeTab === 'wanted' && renderWanted()}
-          {activeTab === 'reports' && renderReports()}
-          {activeTab === 'manual' && renderManual()}
-          {activeTab === 'settings' && renderSettings()}
+          {/* System Footer */}
+          <footer className="mt-12 pt-6 border-t border-slate-200 text-center no-print">
+            <p className="text-xs font-bold text-slate-500">
+              በቤንሻንጉል ጉሙዝ ክልል ፖሊስ ኮሚሽን ቴክኖሎጂ ማስፋፊያና መረጃ ማዕከል የበለፀገ
+            </p>
+            <p className="text-[10px] text-slate-400 mt-0.5">
+              Benishangul Gumuz Region Police Commission Technology & Information Center © {new Date().getFullYear()}
+            </p>
+          </footer>
         </div>
       </main>
 
@@ -2175,19 +2415,31 @@ export const Dashboard: React.FC = () => {
               className="relative w-full max-w-2xl bg-white rounded-2xl shadow-2xl overflow-hidden max-h-[90vh] flex flex-col"
             >
               <div className="p-6 border-b border-slate-100 flex items-center justify-between bg-slate-50 shrink-0">
-                <div>
-                  <h3 className="text-xl font-bold text-slate-800">Guest Details / የእንግዳ ዝርዝር</h3>
-                  <p className="text-xs text-slate-500 font-medium">Report ID: {selectedReport.id}</p>
+                <div className="flex items-center space-x-3">
+                  <div className="w-10 h-10 rounded-xl bg-amber-500/10 border border-amber-500/20 flex items-center justify-center overflow-hidden shrink-0">
+                    {config.logoUrl ? (
+                      <img
+                        src={config.logoUrl}
+                        alt="Police Logo"
+                        className="w-full h-full object-contain"
+                        referrerPolicy="no-referrer"
+                      />
+                    ) : (
+                      <Shield className="w-6 h-6 text-amber-600" />
+                    )}
+                  </div>
+                  <div>
+                    <h3 className="text-lg font-bold text-slate-800">የእንግዳ መረጃ ዝርዝር / Guest Details</h3>
+                    <p className="text-[11px] text-slate-500 font-medium">ቤንሻንጉል ጉሙዝ ክልል ፖሊስ ኮሚሽን • Report ID: {selectedReport.id}</p>
+                  </div>
                 </div>
                 <div className="flex items-center space-x-2 no-print">
                   <button 
                     onClick={() => window.print()}
-                    className="p-2 bg-white border border-slate-200 rounded-lg text-slate-600 hover:text-amber-600 transition"
+                    className="p-2 bg-white border border-slate-200 rounded-lg text-slate-600 hover:text-amber-600 transition shadow-sm"
+                    title="Print / አትም"
                   >
                     <Printer className="w-5 h-5" />
-                  </button>
-                  <button className="p-2 bg-white border border-slate-200 rounded-lg text-slate-600 hover:text-amber-600 transition">
-                    <Download className="w-5 h-5" />
                   </button>
                   <button onClick={() => setSelectedReport(null)} className="p-2 hover:bg-slate-200 rounded-lg transition">
                     <X className="w-6 h-6 text-slate-400" />
@@ -2259,6 +2511,164 @@ export const Dashboard: React.FC = () => {
                     </div>
                   )}
                 </div>
+              </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* Hotel Credentials & Password Recovery Modal */}
+      <AnimatePresence>
+        {selectedHotelCredentials && (
+          <div className="fixed inset-0 z-[100] flex items-center justify-center p-4">
+            <motion.div 
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              onClick={() => setSelectedHotelCredentials(null)}
+              className="absolute inset-0 bg-slate-900/60 backdrop-blur-sm"
+            />
+            <motion.div 
+              initial={{ opacity: 0, scale: 0.95, y: 20 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.95, y: 20 }}
+              className="relative w-full max-w-lg bg-white rounded-2xl shadow-2xl overflow-hidden max-h-[90vh] flex flex-col"
+            >
+              <div className="p-6 border-b border-slate-100 bg-gradient-to-r from-slate-900 to-amber-950 text-white flex items-center justify-between shrink-0">
+                <div className="flex items-center space-x-3">
+                  <div className="w-10 h-10 rounded-xl bg-amber-500/20 border border-amber-400/30 flex items-center justify-center">
+                    <Key className="w-5 h-5 text-amber-300" />
+                  </div>
+                  <div>
+                    <h3 className="text-lg font-bold text-white">የሆቴል መረጃና የይለፍ ቃል</h3>
+                    <p className="text-xs text-amber-200/80">Credentials & Account Details</p>
+                  </div>
+                </div>
+                <button 
+                  onClick={() => setSelectedHotelCredentials(null)} 
+                  className="p-2 hover:bg-white/10 rounded-lg text-white/80 hover:text-white transition"
+                >
+                  <X className="w-6 h-6" />
+                </button>
+              </div>
+
+              <div className="p-6 space-y-6 overflow-y-auto flex-1 touch-pan-y">
+                {/* Notice */}
+                <div className="bg-amber-50 border border-amber-200 rounded-xl p-3.5 text-xs text-amber-900">
+                  <p className="font-bold mb-0.5">የአድሚን ማሳሰቢያ / Admin Notice:</p>
+                  <p className="opacity-90">
+                    ሪሴፕሽኑ የይለፍ ቃል ከረሳ ወይም አዲስ መግቢያ ከፈለገ ይህንን የይለፍ ቃል እና የተመዘገበውን ኢሜል ተጠቅመው እንዲገቡ ያግዟቸው።
+                  </p>
+                </div>
+
+                {/* Hotel & Manager Profile */}
+                <div className="bg-slate-50 rounded-xl p-4 space-y-2.5 border border-slate-100">
+                  <div className="flex justify-between items-center text-xs">
+                    <span className="text-slate-500 font-bold">የሆቴሉ / ማረፊያው ስም:</span>
+                    <span className="font-bold text-slate-800">{selectedHotelCredentials.hotelName || selectedHotelCredentials.fullName}</span>
+                  </div>
+                  <div className="flex justify-between items-center text-xs">
+                    <span className="text-slate-500 font-bold">የኃላፊው / ሪሴፕሽኑ ሙሉ ስም:</span>
+                    <span className="font-bold text-slate-800">{selectedHotelCredentials.fullName}</span>
+                  </div>
+                  <div className="flex justify-between items-center text-xs">
+                    <span className="text-slate-500 font-bold">ስልክ ቁጥር:</span>
+                    <a href={`tel:${selectedHotelCredentials.phoneNumber}`} className="font-bold text-amber-700 hover:underline">
+                      {selectedHotelCredentials.phoneNumber || 'Not provided'}
+                    </a>
+                  </div>
+                  <div className="flex justify-between items-center text-xs">
+                    <span className="text-slate-500 font-bold">አድራሻ / Location:</span>
+                    <span className="font-bold text-slate-700">
+                      {selectedHotelCredentials.hotelAddress?.zone || selectedHotelCredentials.hotelAddress?.city}, {selectedHotelCredentials.hotelAddress?.wereda} {selectedHotelCredentials.hotelAddress?.kebele ? `(ቀበሌ ${selectedHotelCredentials.hotelAddress.kebele})` : ''}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Login Credentials Box */}
+                <div className="space-y-3">
+                  <h4 className="text-xs font-bold text-slate-400 uppercase tracking-widest">የመግቢያ መረጃዎች / Login Access</h4>
+                  
+                  {/* Email */}
+                  <div className="p-3.5 bg-slate-50 rounded-xl border border-slate-200 flex items-center justify-between">
+                    <div>
+                      <span className="text-[10px] text-slate-400 font-bold block uppercase">Username / Email (ኢሜል)</span>
+                      <span className="font-mono text-sm font-bold text-slate-800">{selectedHotelCredentials.email}</span>
+                    </div>
+                    <button
+                      onClick={() => {
+                        navigator.clipboard.writeText(selectedHotelCredentials.email);
+                        alert("Email copied! / ኢሜል ተገልብጧል!");
+                      }}
+                      className="p-2 bg-white hover:bg-slate-100 rounded-lg text-slate-600 border border-slate-200 text-xs font-bold flex items-center shadow-sm"
+                      title="Copy Email"
+                    >
+                      <Copy className="w-4 h-4 mr-1" />
+                      ኮፒ
+                    </button>
+                  </div>
+
+                  {/* Password */}
+                  <div className="p-3.5 bg-amber-50/70 border-2 border-amber-400 rounded-xl flex items-center justify-between shadow-sm">
+                    <div>
+                      <span className="text-[10px] text-amber-800 font-bold block uppercase tracking-wider">የተመዘገበው የይለፍ ቃል (Registered Password)</span>
+                      <span className="font-mono text-base font-extrabold text-amber-950">
+                        {selectedHotelCredentials.initialPassword || selectedHotelCredentials.password || '••••••••'}
+                      </span>
+                    </div>
+                    {(selectedHotelCredentials.initialPassword || selectedHotelCredentials.password) && (
+                      <button
+                        onClick={() => {
+                          const pw = selectedHotelCredentials.initialPassword || selectedHotelCredentials.password;
+                          navigator.clipboard.writeText(pw);
+                          setCopiedPassword(true);
+                          setTimeout(() => setCopiedPassword(false), 2500);
+                        }}
+                        className="px-3 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-bold flex items-center shadow-md transition"
+                      >
+                        {copiedPassword ? <Check className="w-4 h-4 mr-1" /> : <Copy className="w-4 h-4 mr-1" />}
+                        {copiedPassword ? "ተገልብጧል!" : "ኮፒ አድርግ"}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Trade License & Registration Document */}
+                <div>
+                  <h4 className="text-xs font-bold text-slate-400 uppercase tracking-widest mb-2">የንግድ ፈቃድ / መመዝገቢያ ሰነድ (Trade License)</h4>
+                  {selectedHotelCredentials.tradeLicenseUrl ? (
+                    <div className="relative rounded-xl border border-slate-200 overflow-hidden bg-slate-50 group">
+                      <img 
+                        src={selectedHotelCredentials.tradeLicenseUrl} 
+                        alt="Trade License" 
+                        className="w-full h-48 object-cover"
+                        referrerPolicy="no-referrer"
+                      />
+                      <div className="absolute inset-0 bg-slate-900/40 opacity-0 group-hover:opacity-100 transition flex items-center justify-center space-x-2">
+                        <button
+                          onClick={() => setEnlargedImage(selectedHotelCredentials.tradeLicenseUrl)}
+                          className="px-4 py-2 bg-white text-slate-900 font-bold text-xs rounded-lg shadow-lg flex items-center"
+                        >
+                          <ZoomIn className="w-4 h-4 mr-1" />
+                          ሙሉ መጠን እይ (Full Preview)
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl text-center text-xs text-slate-400">
+                      ምንም የተያያዘ የንግድ ፈቃድ ሰነድ የለም / No document uploaded
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div className="p-4 bg-slate-50 border-t border-slate-100 flex justify-end">
+                <button
+                  onClick={() => setSelectedHotelCredentials(null)}
+                  className="px-5 py-2 bg-slate-800 hover:bg-slate-900 text-white rounded-xl text-xs font-bold transition"
+                >
+                  ዝጋ / Close
+                </button>
               </div>
             </motion.div>
           </div>
