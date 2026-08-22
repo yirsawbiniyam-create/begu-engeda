@@ -47,7 +47,8 @@ import {
   EyeOff,
   Share2,
   CheckCheck,
-  UserCheck
+  UserCheck,
+  Youtube
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { 
@@ -682,39 +683,70 @@ export const Dashboard: React.FC = () => {
           </div>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-6 mt-6">
-          <div className="bg-gradient-to-br from-slate-950 via-slate-900 to-slate-950 p-6 md:p-7 rounded-3xl border border-slate-800 shadow-xl text-white flex flex-col justify-between relative overflow-hidden">
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-6 mt-6">
+          {/* Official YouTube Channel Card */}
+          <div className="bg-gradient-to-br from-red-950 via-slate-950 to-red-950 p-6 md:p-7 rounded-3xl border border-red-500/40 shadow-xl text-white flex flex-col justify-between relative overflow-hidden group">
+            <div className="absolute -right-8 -bottom-8 w-40 h-40 bg-red-600/15 rounded-full blur-2xl pointer-events-none group-hover:bg-red-600/25 transition duration-500" />
+            <div>
+              <div className="flex items-center mb-4">
+                <div className="w-12 h-12 bg-red-600 rounded-2xl flex items-center justify-center mr-4 shadow-lg shadow-red-600/40 shrink-0 group-hover:scale-105 transition-transform">
+                  <Youtube className="w-7 h-7 text-white" />
+                </div>
+                <div>
+                  <h4 className="text-lg font-black text-white">የፖሊስ ይፋዊ ዩቱብ ቻናል</h4>
+                  <p className="text-xs text-red-400 font-bold uppercase tracking-wider">Official YouTube Channel</p>
+                </div>
+              </div>
+              <p className="text-slate-300 text-sm mb-6 leading-relaxed">
+                የክልሉ ፖሊስ ኮሚሽን ይፋዊ የዩቱብ ቻናልን ሰብስክራይብ በማድረግ ቤተሰብ ይሁኑ፤ በየጊዜው የሚለቀቁ አዳዲስ መረጃዎችን፣ የደህንነት ትምህርቶችንና ቪዲዮዎችን ይከታተሉ!
+              </p>
+            </div>
+            <a 
+              href="https://www.youtube.com/channel/UCiai-rT4Ei1G0KmSxX8n4UA" 
+              target="_blank" 
+              rel="noopener noreferrer"
+              className="inline-flex items-center justify-center px-5 py-3 bg-red-600 hover:bg-red-500 text-white rounded-xl font-black text-xs uppercase tracking-wider transition shadow-lg shadow-red-600/30 active:scale-[0.98] w-full sm:w-fit"
+            >
+              <Youtube className="w-4 h-4 mr-2" />
+              Subscribe / ቤተሰብ ይሁኑ
+              <ExternalLink className="w-3.5 h-3.5 ml-2 opacity-80" />
+            </a>
+          </div>
+
+          {/* EFP Crime Tip App Card */}
+          <div className="bg-gradient-to-br from-slate-950 via-slate-900 to-slate-950 p-6 md:p-7 rounded-3xl border border-slate-800 shadow-xl text-white flex flex-col justify-between relative overflow-hidden group">
             <div className="absolute -right-8 -bottom-8 w-40 h-40 bg-amber-500/10 rounded-full blur-2xl pointer-events-none" />
             <div>
               <div className="flex items-center mb-4">
-                <div className="w-12 h-12 bg-amber-500 rounded-2xl flex items-center justify-center mr-4 shadow-lg shadow-amber-500/30">
+                <div className="w-12 h-12 bg-amber-500 rounded-2xl flex items-center justify-center mr-4 shadow-lg shadow-amber-500/30 shrink-0 group-hover:scale-105 transition-transform">
                   <Smartphone className="w-6 h-6 text-slate-950 font-bold" />
                 </div>
                 <div>
-                  <h4 className="text-lg font-black text-white">EFP APP - የወንጀል ጥቆማ መስጫ</h4>
+                  <h4 className="text-lg font-black text-white">EFP APP - ጥቆማ መስጫ</h4>
                   <p className="text-xs text-amber-400 font-bold uppercase tracking-wider">Police Mobile Platform</p>
                 </div>
               </div>
               <p className="text-slate-300 text-sm mb-6 leading-relaxed">
-                ይህንን የወንጀል ጥቆማ መስጫ የሞባይል መተግበሪን በመጠቀም የወንጀል፣ የጠፉ ሰዎች እና የተለያዩ ጥቆማዎችን ለመስጠት EFP APP ይጠቀሙ።
+                የወንጀል፣ የጠፉ ሰዎች እና የተለያዩ ጥቆማዎችን በቀላሉ ለፖሊስ ለመስጠት የሞባይል መተግበሪያውን ይጠቀሙ።
               </p>
             </div>
             <a 
               href="https://play.google.com/store/apps/details?id=guardianX.com.guardian_x" 
               target="_blank" 
               rel="noopener noreferrer"
-              className="inline-flex items-center justify-center px-5 py-3 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-xl font-extrabold text-sm transition shadow-lg shadow-amber-500/20 active:scale-[0.98] w-fit"
+              className="inline-flex items-center justify-center px-5 py-3 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-xl font-black text-xs uppercase tracking-wider transition shadow-lg shadow-amber-500/20 active:scale-[0.98] w-full sm:w-fit"
             >
-              Download App / መተግበሪያውን ያውርዱ
-              <ExternalLink className="w-4 h-4 ml-2" />
+              Download App / ያውርዱ
+              <ExternalLink className="w-3.5 h-3.5 ml-2" />
             </a>
           </div>
 
-          <div className="bg-gradient-to-br from-amber-700 via-amber-600 to-amber-800 p-6 md:p-7 rounded-3xl border border-amber-500/40 shadow-xl text-white flex flex-col justify-between relative overflow-hidden">
+          {/* Technology Center Card */}
+          <div className="bg-gradient-to-br from-amber-700 via-amber-600 to-amber-800 p-6 md:p-7 rounded-3xl border border-amber-500/40 shadow-xl text-white flex flex-col justify-between relative overflow-hidden group">
             <div className="absolute -right-8 -bottom-8 w-40 h-40 bg-white/10 rounded-full blur-2xl pointer-events-none" />
             <div>
               <div className="flex items-center mb-4">
-                <div className="w-12 h-12 bg-white/20 backdrop-blur-md rounded-2xl flex items-center justify-center mr-4 border border-white/30 shadow-lg">
+                <div className="w-12 h-12 bg-white/20 backdrop-blur-md rounded-2xl flex items-center justify-center mr-4 border border-white/30 shadow-lg shrink-0 group-hover:scale-105 transition-transform">
                   <Globe className="w-6 h-6 text-white" />
                 </div>
                 <div>
@@ -730,10 +762,10 @@ export const Dashboard: React.FC = () => {
               href="https://sites.google.com/view/bgpolicetechnologycenter" 
               target="_blank" 
               rel="noopener noreferrer"
-              className="inline-flex items-center justify-center px-5 py-3 bg-white hover:bg-amber-50 text-slate-950 rounded-xl font-extrabold text-sm transition shadow-lg shadow-black/10 active:scale-[0.98] w-fit"
+              className="inline-flex items-center justify-center px-5 py-3 bg-white hover:bg-amber-50 text-slate-950 rounded-xl font-black text-xs uppercase tracking-wider transition shadow-lg shadow-black/10 active:scale-[0.98] w-full sm:w-fit"
             >
-              Visit Portal / ድረ-ገጹን ይጎብኙ
-              <ExternalLink className="w-4 h-4 ml-2 text-amber-700" />
+              Visit Portal / ይጎብኙ
+              <ExternalLink className="w-3.5 h-3.5 ml-2 text-amber-700" />
             </a>
           </div>
         </div>
@@ -2353,6 +2385,27 @@ export const Dashboard: React.FC = () => {
                 active={activeTab === 'settings'} 
                 onClick={() => setActiveTab('settings')} 
               />
+
+              {/* Official YouTube Channel Sidebar Link */}
+              <div className="pt-2">
+                <a
+                  href="https://www.youtube.com/channel/UCiai-rT4Ei1G0KmSxX8n4UA"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="w-full flex items-center justify-between px-4 py-3 rounded-2xl bg-gradient-to-r from-red-950/60 to-red-900/40 hover:from-red-900/80 hover:to-red-800/60 border border-red-500/30 text-red-200 hover:text-white transition-all shadow-md active:scale-[0.98] group"
+                >
+                  <div className="flex items-center space-x-3">
+                    <div className="w-8 h-8 rounded-xl bg-red-600 flex items-center justify-center text-white shadow-sm group-hover:scale-110 transition-transform">
+                      <Youtube className="w-4 h-4" />
+                    </div>
+                    <div className="text-left">
+                      <p className="text-xs font-black leading-tight text-white">YouTube ቻናል</p>
+                      <p className="text-[10px] text-red-300 font-bold">Subscribe / ቤተሰብ ይሁኑ</p>
+                    </div>
+                  </div>
+                  <ExternalLink className="w-3.5 h-3.5 text-red-400 group-hover:translate-x-0.5 transition-transform" />
+                </a>
+              </div>
             </div>
 
             <div className="p-4 border-t border-slate-800/80 bg-slate-950/80">
