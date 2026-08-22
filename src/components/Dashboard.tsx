@@ -75,7 +75,6 @@ import imageCompression from 'browser-image-compression';
 import { auth, db, storage } from '../lib/firebase';
 import { useAuth } from '../lib/AuthContext';
 import { useSystemConfig } from '../lib/useSystemConfig';
-import { enhanceAndPrepareLogo } from '../lib/imageEnhancer';
 import { cn, handleFirestoreError, OperationType } from '../lib/utils';
 import { format } from 'date-fns';
 
@@ -155,15 +154,20 @@ export const Dashboard: React.FC = () => {
       setLogoUploading(true);
       setLogoSuccess(false);
 
-      // Enhance image: adjust clarity, balance brightness, clean haze without adding/removing graphics
-      const enhancedDataUrl = await enhanceAndPrepareLogo(file);
+      // Read exact original image without ANY alteration, filter, or distortion
+      const reader = new FileReader();
+      reader.onload = async (event) => {
+        const exactDataUrl = event.target?.result as string;
+        if (exactDataUrl) {
+          // Instantly save the exact original logo to Firestore & local storage
+          await saveLogo(exactDataUrl, user?.email || 'admin');
+        }
+      };
+      reader.readAsDataURL(file);
 
-      // Save directly to Firestore and LocalStorage instantly
-      await saveLogo(enhancedDataUrl, user?.email || 'admin');
-
-      // Also attempt storage upload in background without blocking UI
+      // Also attempt background upload of the exact original file to Firebase Storage
       try {
-        const storageRef = ref(storage, `system_logo/official_police_logo_${Date.now()}.png`);
+        const storageRef = ref(storage, `system_logo/official_police_logo_${Date.now()}_${file.name}`);
         uploadBytes(storageRef, file).then(async (snap) => {
           const downloadUrl = await getDownloadURL(snap.ref);
           if (downloadUrl) {
@@ -177,13 +181,12 @@ export const Dashboard: React.FC = () => {
       }
 
       setLogoSuccess(true);
-      setTimeout(() => setLogoSuccess(false), 5000);
+      setTimeout(() => setLogoSuccess(false), 4000);
     } catch (err: any) {
       console.error('Logo upload failed:', err);
-      alert('ሎጎውን ማስተካከል አልተቻለም: ' + (err.message || 'Error'));
+      alert('ሎጎውን ማስገባት አልተቻለም: ' + (err.message || 'Error'));
     } finally {
       setLogoUploading(false);
-      // Reset input value so same file can be re-selected if needed
       e.target.value = '';
     }
   };
@@ -1386,7 +1389,6 @@ export const Dashboard: React.FC = () => {
                     src={config.logoUrl}
                     alt="Official Logo"
                     className="w-full h-full object-contain"
-                    style={{ imageRendering: 'crisp-edges' }}
                     referrerPolicy="no-referrer"
                   />
                 ) : (
@@ -1716,7 +1718,6 @@ export const Dashboard: React.FC = () => {
                       src={config.logoUrl}
                       alt="Police Logo"
                       className="w-full h-full object-contain"
-                      style={{ imageRendering: 'crisp-edges' }}
                       referrerPolicy="no-referrer"
                     />
                   ) : (
@@ -1884,7 +1885,6 @@ export const Dashboard: React.FC = () => {
                       src={config.logoUrl}
                       alt="Official Police Logo"
                       className="w-full h-full object-contain"
-                      style={{ imageRendering: 'crisp-edges' }}
                       referrerPolicy="no-referrer"
                     />
                   ) : (
@@ -2427,7 +2427,6 @@ export const Dashboard: React.FC = () => {
                         src={config.logoUrl}
                         alt="Police Logo"
                         className="w-full h-full object-contain"
-                        style={{ imageRendering: 'crisp-edges' }}
                         referrerPolicy="no-referrer"
                       />
                     ) : (

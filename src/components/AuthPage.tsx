@@ -316,7 +316,6 @@ export const AuthPage: React.FC = () => {
                   src={config.logoUrl} 
                   alt="Benishangul Gumuz Police Commission Logo" 
                   className="w-full h-full object-contain rounded-xl"
-                  style={{ imageRendering: 'crisp-edges' }}
                   referrerPolicy="no-referrer"
                 />
               ) : (
