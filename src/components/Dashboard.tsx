@@ -40,7 +40,14 @@ import {
   Key,
   Copy,
   Sparkles,
-  Award
+  Award,
+  Trash2,
+  Send,
+  RefreshCw,
+  EyeOff,
+  Share2,
+  CheckCheck,
+  UserCheck
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { 
@@ -129,9 +136,18 @@ export const Dashboard: React.FC = () => {
   const [enlargedImage, setEnlargedImage] = useState<string | null>(null);
   const [policeUsers, setPoliceUsers] = useState<any[]>([]);
   const [allUsers, setAllUsers] = useState<any[]>([]);
+  const [preRegisteredList, setPreRegisteredList] = useState<any[]>([]);
   const [selectedHotelFolder, setSelectedHotelFolder] = useState<any>(null);
   const [selectedHotelCredentials, setSelectedHotelCredentials] = useState<any | null>(null);
   const [copiedPassword, setCopiedPassword] = useState(false);
+  const [copiedMessage, setCopiedMessage] = useState(false);
+  const [copiedField, setCopiedField] = useState<string | null>(null);
+  const [userSearchQuery, setUserSearchQuery] = useState('');
+  const [userRoleFilter, setUserRoleFilter] = useState<'all' | 'police' | 'receptionist' | 'pre_registered'>('all');
+  const [editingPasswordMode, setEditingPasswordMode] = useState(false);
+  const [newPasswordInput, setNewPasswordInput] = useState('');
+  const [isUpdatingPassword, setIsUpdatingPassword] = useState(false);
+  const [showClearPasswordMap, setShowClearPasswordMap] = useState<Record<string, boolean>>({});
   const [logoUploading, setLogoUploading] = useState(false);
   const [logoSuccess, setLogoSuccess] = useState(false);
   const [unreadCount, setUnreadCount] = useState(0);
@@ -341,10 +357,18 @@ export const Dashboard: React.FC = () => {
       handleFirestoreError(error, OperationType.LIST, 'users');
     });
 
+    const unsubPreUsers = onSnapshot(collection(db, 'pre_registered_users'), (snapshot) => {
+      const preData = snapshot.docs.map(doc => ({ id: doc.id, isPreRegistered: true, ...doc.data() }));
+      setPreRegisteredList(preData);
+    }, (error) => {
+      console.warn('pre_registered_users listener:', error);
+    });
+
     return () => {
       unsubReports();
       unsubWanted();
       unsubUsers();
+      unsubPreUsers();
     };
   }, [profile, user]);
 
@@ -682,95 +706,454 @@ export const Dashboard: React.FC = () => {
 
   const renderUserManagement = () => {
     const receptionists = allUsers.filter(u => u.role === 'receptionist');
-    const police = allUsers.filter(u => ['zone_police', 'city_police', 'wereda_police'].includes(u.role));
+    const police = allUsers.filter(u => ['zone_police', 'city_police', 'wereda_police', 'regional_police'].includes(u.role));
+    
+    // Filter by search query
+    const filterUser = (u: any) => {
+      if (!userSearchQuery.trim()) return true;
+      const q = userSearchQuery.toLowerCase();
+      const name = (u.fullName || '').toLowerCase();
+      const email = (u.email || '').toLowerCase();
+      const phone = (u.phoneNumber || '').toLowerCase();
+      const hotel = (u.hotelName || '').toLowerCase();
+      const loc = `${u.hotelAddress?.zone || ''} ${u.hotelAddress?.city || ''} ${u.hotelAddress?.wereda || ''} ${u.policeJurisdiction?.zone || ''} ${u.policeJurisdiction?.city || ''} ${u.jurisdiction?.zone || ''} ${u.jurisdiction?.city || ''} ${u.jurisdiction?.wereda || ''}`.toLowerCase();
+      return name.includes(q) || email.includes(q) || phone.includes(q) || hotel.includes(q) || loc.includes(q);
+    };
+
+    const filteredPolice = police.filter(filterUser);
+    const filteredReceptionists = receptionists.filter(filterUser);
+    const filteredPreRegistered = preRegisteredList.filter(filterUser);
 
     return (
       <div className="space-y-6">
-        <div className="flex items-center justify-between mb-8">
-          <h3 className="text-2xl font-bold text-slate-800">User Management / ተጠቃሚዎች መቆጣጠሪያ</h3>
+        {/* Header and Add Button */}
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div>
+            <h3 className="text-2xl font-bold text-slate-800">User Management / የተጠቃሚዎች መቆጣጠሪያ</h3>
+            <p className="text-sm text-slate-500 mt-0.5">
+              የሁሉንም ፖሊሶችና የሆቴል ሪሴፕሽኖች መለያና የይለፍ ቃል ይመልከቱ፣ ኮፒ አድርገው ለጠፋባቸው ይላኩ።
+            </p>
+          </div>
           <button 
             onClick={() => setShowUserModal(true)}
-            className="flex items-center px-6 py-3 bg-amber-600 text-white rounded-xl hover:bg-amber-700 transition font-bold shadow-lg shadow-amber-100"
+            className="flex items-center justify-center px-5 py-3 bg-amber-600 hover:bg-amber-700 text-white rounded-xl transition font-bold shadow-lg shadow-amber-100 shrink-0"
           >
             <Plus className="w-5 h-5 mr-2" />
             Pre-register Police / ፖሊስ አስቀድመህ መዝግብ
           </button>
         </div>
 
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
-          {/* Police Users */}
-          <div className="bg-white rounded-2xl border border-slate-100 shadow-sm overflow-hidden">
-            <div className="p-6 border-b border-slate-50 bg-slate-50/50">
-              <h4 className="font-bold text-slate-800 flex items-center">
-                <Shield className="w-5 h-5 mr-2 text-amber-600" />
-                Police Officers / የፖሊስ አባላት ({police.length})
-              </h4>
-            </div>
-            <div className="divide-y divide-slate-50 max-h-[600px] overflow-y-auto">
-              {police.map((u: any) => (
-                <div key={u.id} className="p-4 hover:bg-slate-50 transition flex items-center justify-between">
-                  <div className="flex items-center">
-                    <div className="w-10 h-10 bg-amber-100 rounded-lg flex items-center justify-center mr-3">
-                      <UserIcon className="w-5 h-5 text-amber-600" />
-                    </div>
-                    <div>
-                      <p className="font-bold text-slate-800 text-sm">{u.fullName}</p>
-                      <p className="text-xs text-slate-500 uppercase font-bold">{u.role?.replace('_', ' ')}</p>
-                      <p className="text-[10px] text-slate-400">
-                        {u.policeJurisdiction?.zone} {u.policeJurisdiction?.city || u.policeJurisdiction?.wereda}
-                      </p>
-                    </div>
-                  </div>
-                  <div className="text-right">
-                    <p className="text-xs font-bold text-slate-700">{u.email}</p>
-                    <p className="text-[10px] text-slate-400">{u.phoneNumber}</p>
-                  </div>
-                </div>
-              ))}
-            </div>
+        {/* Search & Filter Bar */}
+        <div className="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-sm flex flex-col md:flex-row items-stretch md:items-center justify-between gap-4">
+          <div className="relative flex-1">
+            <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+            <input 
+              type="text"
+              placeholder="ስም፣ ሆቴል፣ ኢሜል፣ ስልክ ወይም አካባቢ ፈልግ (Search by name, hotel, email, phone)..."
+              value={userSearchQuery}
+              onChange={(e) => setUserSearchQuery(e.target.value)}
+              className="w-full pl-10 pr-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm outline-none focus:ring-2 focus:ring-amber-500 focus:bg-white transition"
+            />
+            {userSearchQuery && (
+              <button 
+                onClick={() => setUserSearchQuery('')}
+                className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
           </div>
 
-          {/* Receptionists */}
-          <div className="bg-white rounded-2xl border border-slate-100 shadow-sm overflow-hidden">
-            <div className="p-6 border-b border-slate-50 bg-slate-50/50">
-              <h4 className="font-bold text-slate-800 flex items-center">
-                <Building2 className="w-5 h-5 mr-2 text-amber-600" />
-                Hotel Receptionists / የሆቴል ሪሴፕሽኖች ({receptionists.length})
-              </h4>
-            </div>
-            <div className="divide-y divide-slate-50 max-h-[600px] overflow-y-auto">
-              {receptionists.map((u: any) => (
-                <div key={u.id} className="p-4 hover:bg-amber-50/50 transition flex items-center justify-between group">
-                  <div className="flex items-center min-w-0 pr-2">
-                    <div className="w-10 h-10 bg-amber-100/80 rounded-xl flex items-center justify-center mr-3 shrink-0">
-                      <Building2 className="w-5 h-5 text-amber-700" />
-                    </div>
-                    <div className="min-w-0">
-                      <p className="font-bold text-slate-800 text-sm truncate">{u.hotelName || u.fullName}</p>
-                      <p className="text-xs text-slate-500 truncate">{u.fullName}</p>
-                      <p className="text-[10px] text-slate-400 truncate">
-                        {u.hotelAddress?.zone || u.hotelAddress?.city}, {u.hotelAddress?.wereda}{u.hotelAddress?.kebele ? `, Kebele ${u.hotelAddress.kebele}` : ''}
-                      </p>
-                    </div>
-                  </div>
-                  <div className="flex items-center space-x-3 shrink-0">
-                    <div className="text-right hidden sm:block">
-                      <p className="text-xs font-bold text-slate-700">{u.email}</p>
-                      <p className="text-[10px] text-slate-400">{u.phoneNumber}</p>
-                    </div>
-                    <button
-                      onClick={() => setSelectedHotelCredentials(u)}
-                      className="px-3 py-1.5 bg-amber-100 hover:bg-amber-600 text-amber-800 hover:text-white rounded-lg text-xs font-bold transition flex items-center shadow-sm"
-                      title="View Credentials & Profile / መረጃና የይለፍ ቃል እይ"
-                    >
-                      <Key className="w-3.5 h-3.5 mr-1" />
-                      <span>የይለፍ ቃል/መረጃ</span>
-                    </button>
-                  </div>
+          {/* Filter Pills */}
+          <div className="flex flex-wrap items-center gap-1.5 p-1 bg-slate-100 rounded-xl">
+            <button
+              onClick={() => setUserRoleFilter('all')}
+              className={cn(
+                "px-3 py-1.5 rounded-lg text-xs font-bold transition",
+                userRoleFilter === 'all' ? "bg-white text-slate-800 shadow-sm" : "text-slate-600 hover:text-slate-900"
+              )}
+            >
+              ሁሉም ({allUsers.length + preRegisteredList.length})
+            </button>
+            <button
+              onClick={() => setUserRoleFilter('police')}
+              className={cn(
+                "px-3 py-1.5 rounded-lg text-xs font-bold transition",
+                userRoleFilter === 'police' ? "bg-white text-amber-700 shadow-sm" : "text-slate-600 hover:text-slate-900"
+              )}
+            >
+              የፖሊስ አባላት ({police.length})
+            </button>
+            <button
+              onClick={() => setUserRoleFilter('receptionist')}
+              className={cn(
+                "px-3 py-1.5 rounded-lg text-xs font-bold transition",
+                userRoleFilter === 'receptionist' ? "bg-white text-amber-700 shadow-sm" : "text-slate-600 hover:text-slate-900"
+              )}
+            >
+              ሆቴሎች/ሪሴፕሽኖች ({receptionists.length})
+            </button>
+            {preRegisteredList.length > 0 && (
+              <button
+                onClick={() => setUserRoleFilter('pre_registered')}
+                className={cn(
+                  "px-3 py-1.5 rounded-lg text-xs font-bold transition flex items-center",
+                  userRoleFilter === 'pre_registered' ? "bg-orange-600 text-white shadow-sm" : "text-orange-700 hover:bg-orange-100"
+                )}
+              >
+                ቅድመ-ምዝገባ ({preRegisteredList.length})
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Pre-Registered Police Section (Pending Activation) */}
+        {(userRoleFilter === 'all' || userRoleFilter === 'pre_registered') && filteredPreRegistered.length > 0 && (
+          <div className="bg-amber-50/60 border-2 border-amber-200 rounded-2xl p-5 space-y-4">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center space-x-2">
+                <div className="w-8 h-8 rounded-lg bg-amber-500 text-white flex items-center justify-center font-bold">
+                  <Clock className="w-4 h-4" />
                 </div>
-              ))}
+                <div>
+                  <h4 className="font-bold text-amber-950 text-base">
+                    ማረጋገጫ የሚጠብቁ ቅድመ-የተመዘገቡ የፖሊስ አባላት ({filteredPreRegistered.length})
+                  </h4>
+                  <p className="text-xs text-amber-800/80">
+                    እነዚህ አባላት ወደ ሲስተሙ ገብተው እስኪያረጋግጡ ድረስ የይለፍ ቃላቸውን ኮፒ አድርገው ይላኩላቸው።
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {filteredPreRegistered.map((u: any) => {
+                const pw = u.password || u.initialPassword || '';
+                const isPwCopied = copiedField === `pw-${u.id}`;
+                const isMsgCopied = copiedField === `msg-${u.id}`;
+
+                return (
+                  <div key={u.id} className="bg-white rounded-xl p-4 border border-amber-200 shadow-sm space-y-3">
+                    <div className="flex items-start justify-between">
+                      <div>
+                        <div className="flex items-center space-x-2">
+                          <span className="font-bold text-slate-900 text-sm">{u.fullName}</span>
+                          <span className="px-2 py-0.5 bg-orange-100 text-orange-800 text-[10px] font-extrabold rounded-full">
+                            Pending / በመጠባበቅ ላይ
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-500 font-semibold">{u.role?.replace('_', ' ')} • {u.jurisdiction?.zone || u.jurisdiction?.city || u.jurisdiction?.wereda}</p>
+                        <p className="text-xs text-slate-400 mt-0.5">{u.phoneNumber || 'No phone'}</p>
+                      </div>
+                      <button
+                        onClick={() => handleDeletePreRegistered(u.id)}
+                        className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition"
+                        title="Delete Pre-registration / ቅድመ-ምዝገባን ሰርዝ"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+
+                    <div className="bg-slate-50 rounded-lg p-2.5 border border-slate-200 space-y-1.5 text-xs">
+                      <div className="flex items-center justify-between">
+                        <span className="text-slate-500 font-medium">ኢሜል:</span>
+                        <div className="flex items-center space-x-1.5">
+                          <span className="font-mono font-bold text-slate-800">{u.email}</span>
+                          <button 
+                            onClick={() => handleCopyEmail(u.email, u.id)}
+                            className="p-1 text-slate-400 hover:text-amber-600 rounded"
+                            title="Copy Email"
+                          >
+                            <Copy className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Password Row */}
+                      <div className="flex items-center justify-between pt-1 border-t border-slate-200/60">
+                        <span className="text-amber-900 font-bold flex items-center">
+                          <Key className="w-3.5 h-3.5 mr-1 text-amber-600" />
+                          የይለፍ ቃል:
+                        </span>
+                        <div className="flex items-center space-x-1.5">
+                          <span className="font-mono text-sm font-extrabold px-2 py-0.5 bg-amber-100 text-amber-950 rounded border border-amber-300">
+                            {pw || '---'}
+                          </span>
+                          <button 
+                            onClick={() => handleCopyPassword(pw, u.id)}
+                            className={cn(
+                              "px-2 py-1 rounded text-xs font-bold flex items-center transition shadow-sm",
+                              isPwCopied ? "bg-green-600 text-white" : "bg-amber-600 hover:bg-amber-700 text-white"
+                            )}
+                            title="Copy Password / የይለፍ ቃል ኮፒ"
+                          >
+                            {isPwCopied ? <Check className="w-3 h-3 mr-1" /> : <Copy className="w-3 h-3 mr-1" />}
+                            {isPwCopied ? "ተገልብጧል" : "ኮፒ"}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center space-x-2 pt-1">
+                      <button
+                        onClick={() => handleCopyFormattedMessage(u, u.id)}
+                        className={cn(
+                          "flex-1 py-2 rounded-lg text-xs font-bold transition flex items-center justify-center border",
+                          isMsgCopied 
+                            ? "bg-green-50 border-green-300 text-green-700" 
+                            : "bg-amber-50 hover:bg-amber-100 border-amber-200 text-amber-900"
+                        )}
+                      >
+                        {isMsgCopied ? <Check className="w-3.5 h-3.5 mr-1.5" /> : <Send className="w-3.5 h-3.5 mr-1.5 text-amber-600" />}
+                        {isMsgCopied ? "መረጃው ተገልብጧል (Send SMS)" : "ሙሉ መረጃ ለተጠቃሚው ኮፒ አድርግ"}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           </div>
+        )}
+
+        {/* Main Users Grid */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
+          {/* Police Users */}
+          {(userRoleFilter === 'all' || userRoleFilter === 'police') && (
+            <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden flex flex-col">
+              <div className="p-5 border-b border-slate-100 bg-gradient-to-r from-slate-900 to-slate-800 text-white flex items-center justify-between">
+                <h4 className="font-bold flex items-center text-sm md:text-base">
+                  <Shield className="w-5 h-5 mr-2 text-amber-400" />
+                  Police Officers / የፖሊስ አባላት ({filteredPolice.length})
+                </h4>
+                <span className="text-xs text-slate-300">አካውንት ያላቸው</span>
+              </div>
+
+              <div className="divide-y divide-slate-100 max-h-[650px] overflow-y-auto flex-1 custom-scrollbar">
+                {filteredPolice.map((u: any) => {
+                  const pw = u.password || u.initialPassword || '';
+                  const isPwCopied = copiedField === `pw-${u.id}`;
+                  const isMsgCopied = copiedField === `msg-${u.id}`;
+                  const isEmailCopied = copiedField === `email-${u.id}`;
+
+                  return (
+                    <div key={u.id} className="p-4 hover:bg-slate-50/80 transition space-y-3">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex items-center min-w-0">
+                          <div className="w-10 h-10 bg-amber-100 rounded-xl flex items-center justify-center mr-3 shrink-0 text-amber-700 font-bold">
+                            <Shield className="w-5 h-5" />
+                          </div>
+                          <div className="min-w-0">
+                            <p className="font-bold text-slate-900 text-sm truncate">{u.fullName}</p>
+                            <span className="inline-block px-2 py-0.5 bg-amber-50 text-amber-700 text-[10px] font-bold rounded uppercase">
+                              {u.role?.replace('_', ' ')}
+                            </span>
+                            <p className="text-[11px] text-slate-500 truncate mt-0.5">
+                              {u.policeJurisdiction?.zone} {u.policeJurisdiction?.city || u.policeJurisdiction?.wereda || ''}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="text-right shrink-0">
+                          <a href={`tel:${u.phoneNumber}`} className="text-xs font-bold text-amber-700 hover:underline block">
+                            {u.phoneNumber || 'No phone'}
+                          </a>
+                        </div>
+                      </div>
+
+                      {/* Credentials Display Row */}
+                      <div className="bg-slate-50 rounded-xl p-3 border border-slate-200/70 space-y-2">
+                        {/* Email */}
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="text-slate-500 font-medium">ኢሜል (Email):</span>
+                          <div className="flex items-center space-x-1.5">
+                            <span className="font-mono font-bold text-slate-800 truncate max-w-[190px]">{u.email}</span>
+                            <button
+                              onClick={() => handleCopyEmail(u.email, u.id)}
+                              className="p-1 text-slate-400 hover:text-amber-600 rounded"
+                              title="Copy Email"
+                            >
+                              {isEmailCopied ? <Check className="w-3.5 h-3.5 text-green-600" /> : <Copy className="w-3.5 h-3.5" />}
+                            </button>
+                          </div>
+                        </div>
+
+                        {/* Password */}
+                        <div className="flex items-center justify-between pt-1.5 border-t border-slate-200/60 text-xs">
+                          <span className="text-slate-700 font-bold flex items-center">
+                            <Key className="w-3.5 h-3.5 mr-1 text-amber-600" />
+                            የይለፍ ቃል (Password):
+                          </span>
+                          <div className="flex items-center space-x-1.5">
+                            <span className="font-mono text-sm font-extrabold px-2.5 py-0.5 bg-amber-100/80 text-amber-950 rounded-md border border-amber-300/80 shadow-inner tracking-wider">
+                              {pw || '••••••••'}
+                            </span>
+                            <button
+                              onClick={() => handleCopyPassword(pw, u.id)}
+                              className={cn(
+                                "px-2.5 py-1 rounded-md text-xs font-bold flex items-center transition shadow-sm",
+                                isPwCopied ? "bg-green-600 text-white" : "bg-amber-600 hover:bg-amber-700 text-white"
+                              )}
+                              title="Copy Password / የይለፍ ቃል ኮፒ"
+                            >
+                              {isPwCopied ? <Check className="w-3.5 h-3.5 mr-1" /> : <Copy className="w-3.5 h-3.5 mr-1" />}
+                              {isPwCopied ? "ተገልብጧል" : "ኮፒ"}
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Action buttons */}
+                      <div className="flex items-center space-x-2 pt-1">
+                        <button
+                          onClick={() => setSelectedHotelCredentials(u)}
+                          className="flex-1 py-1.5 px-3 bg-white hover:bg-amber-50 border border-slate-200 hover:border-amber-300 text-slate-700 hover:text-amber-800 rounded-lg text-xs font-bold transition flex items-center justify-center shadow-sm"
+                        >
+                          <Key className="w-3.5 h-3.5 mr-1.5 text-amber-600" />
+                          መረጃና የይለፍ ቃል እይ
+                        </button>
+                        <button
+                          onClick={() => handleCopyFormattedMessage(u, u.id)}
+                          className={cn(
+                            "py-1.5 px-3 rounded-lg text-xs font-bold transition flex items-center shadow-sm border",
+                            isMsgCopied 
+                              ? "bg-green-50 border-green-300 text-green-700" 
+                              : "bg-slate-100 hover:bg-slate-200 border-slate-200 text-slate-700"
+                          )}
+                          title="Copy Full Login Info to Send / ሙሉ መረጃ ኮፒ"
+                        >
+                          {isMsgCopied ? <Check className="w-3.5 h-3.5 mr-1" /> : <Send className="w-3.5 h-3.5 mr-1 text-slate-500" />}
+                          {isMsgCopied ? "ተገልብጧል" : "መልዕክት ላክ"}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+                {filteredPolice.length === 0 && (
+                  <div className="p-8 text-center text-slate-400 text-sm">
+                    ምንም የፖሊስ አባል አልተገኘም / No police users found
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Hotel Receptionists */}
+          {(userRoleFilter === 'all' || userRoleFilter === 'receptionist') && (
+            <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden flex flex-col">
+              <div className="p-5 border-b border-slate-100 bg-gradient-to-r from-amber-700 to-amber-900 text-white flex items-center justify-between">
+                <h4 className="font-bold flex items-center text-sm md:text-base">
+                  <Building2 className="w-5 h-5 mr-2 text-amber-300" />
+                  Hotel Receptionists / የሆቴል ሪሴፕሽኖች ({filteredReceptionists.length})
+                </h4>
+                <span className="text-xs text-amber-200">የተመዘገቡ አልጋ ቤቶች</span>
+              </div>
+
+              <div className="divide-y divide-slate-100 max-h-[650px] overflow-y-auto flex-1 custom-scrollbar">
+                {filteredReceptionists.map((u: any) => {
+                  const pw = u.password || u.initialPassword || '';
+                  const isPwCopied = copiedField === `pw-${u.id}`;
+                  const isMsgCopied = copiedField === `msg-${u.id}`;
+                  const isEmailCopied = copiedField === `email-${u.id}`;
+
+                  return (
+                    <div key={u.id} className="p-4 hover:bg-amber-50/40 transition space-y-3 group">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex items-center min-w-0">
+                          <div className="w-10 h-10 bg-amber-100/80 rounded-xl flex items-center justify-center mr-3 shrink-0 text-amber-700 font-bold">
+                            <Building2 className="w-5 h-5" />
+                          </div>
+                          <div className="min-w-0">
+                            <p className="font-bold text-slate-900 text-sm truncate">{u.hotelName || u.fullName}</p>
+                            <p className="text-xs text-slate-600 truncate">ኃላፊ/ሪሴፕሽን: {u.fullName}</p>
+                            <p className="text-[11px] text-slate-400 truncate mt-0.5">
+                              {u.hotelAddress?.zone || u.hotelAddress?.city}, {u.hotelAddress?.wereda}{u.hotelAddress?.kebele ? `, ቀበሌ ${u.hotelAddress.kebele}` : ''}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="text-right shrink-0">
+                          <a href={`tel:${u.phoneNumber}`} className="text-xs font-bold text-amber-700 hover:underline block">
+                            {u.phoneNumber || 'No phone'}
+                          </a>
+                        </div>
+                      </div>
+
+                      {/* Credentials Display Row */}
+                      <div className="bg-slate-50 rounded-xl p-3 border border-slate-200/70 space-y-2">
+                        {/* Email */}
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="text-slate-500 font-medium">መለያ (Email):</span>
+                          <div className="flex items-center space-x-1.5">
+                            <span className="font-mono font-bold text-slate-800 truncate max-w-[190px]">{u.email}</span>
+                            <button
+                              onClick={() => handleCopyEmail(u.email, u.id)}
+                              className="p-1 text-slate-400 hover:text-amber-600 rounded"
+                              title="Copy Email"
+                            >
+                              {isEmailCopied ? <Check className="w-3.5 h-3.5 text-green-600" /> : <Copy className="w-3.5 h-3.5" />}
+                            </button>
+                          </div>
+                        </div>
+
+                        {/* Password */}
+                        <div className="flex items-center justify-between pt-1.5 border-t border-slate-200/60 text-xs">
+                          <span className="text-slate-700 font-bold flex items-center">
+                            <Key className="w-3.5 h-3.5 mr-1 text-amber-600" />
+                            የይለፍ ቃል (Password):
+                          </span>
+                          <div className="flex items-center space-x-1.5">
+                            <span className="font-mono text-sm font-extrabold px-2.5 py-0.5 bg-amber-100/90 text-amber-950 rounded-md border border-amber-300 shadow-inner tracking-wider">
+                              {pw || '••••••••'}
+                            </span>
+                            <button
+                              onClick={() => handleCopyPassword(pw, u.id)}
+                              className={cn(
+                                "px-2.5 py-1 rounded-md text-xs font-bold flex items-center transition shadow-sm",
+                                isPwCopied ? "bg-green-600 text-white" : "bg-amber-600 hover:bg-amber-700 text-white"
+                              )}
+                              title="Copy Password / የይለፍ ቃል ኮፒ"
+                            >
+                              {isPwCopied ? <Check className="w-3.5 h-3.5 mr-1" /> : <Copy className="w-3.5 h-3.5 mr-1" />}
+                              {isPwCopied ? "ተገልብጧል" : "ኮፒ"}
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Action buttons */}
+                      <div className="flex items-center space-x-2 pt-1">
+                        <button
+                          onClick={() => setSelectedHotelCredentials(u)}
+                          className="flex-1 py-1.5 px-3 bg-white hover:bg-amber-50 border border-slate-200 hover:border-amber-300 text-slate-700 hover:text-amber-800 rounded-lg text-xs font-bold transition flex items-center justify-center shadow-sm"
+                        >
+                          <Key className="w-3.5 h-3.5 mr-1.5 text-amber-600" />
+                          መረጃና የይለፍ ቃል እይ
+                        </button>
+                        <button
+                          onClick={() => handleCopyFormattedMessage(u, u.id)}
+                          className={cn(
+                            "py-1.5 px-3 rounded-lg text-xs font-bold transition flex items-center shadow-sm border",
+                            isMsgCopied 
+                              ? "bg-green-50 border-green-300 text-green-700" 
+                              : "bg-slate-100 hover:bg-slate-200 border-slate-200 text-slate-700"
+                          )}
+                          title="Copy Full Login Info to Send / ሙሉ መረጃ ኮፒ"
+                        >
+                          {isMsgCopied ? <Check className="w-3.5 h-3.5 mr-1" /> : <Send className="w-3.5 h-3.5 mr-1 text-slate-500" />}
+                          {isMsgCopied ? "ተገልብጧል" : "መልዕክት ላክ"}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+                {filteredReceptionists.length === 0 && (
+                  <div className="p-8 text-center text-slate-400 text-sm">
+                    ምንም የተመዘገበ ሆቴል አልተገኘም / No hotel receptionists found
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
         </div>
       </div>
     );
@@ -1689,6 +2072,108 @@ export const Dashboard: React.FC = () => {
     }
   };
 
+  const handleCopyPassword = (pw: string, id?: string) => {
+    if (!pw) {
+      alert("ምንም የተመዘገበ የይለፍ ቃል የለም! / No password found!");
+      return;
+    }
+    navigator.clipboard.writeText(pw);
+    if (id) {
+      setCopiedField(`pw-${id}`);
+      setTimeout(() => setCopiedField(null), 2500);
+    } else {
+      setCopiedPassword(true);
+      setTimeout(() => setCopiedPassword(false), 2500);
+    }
+  };
+
+  const handleCopyEmail = (email: string, id?: string) => {
+    if (!email) return;
+    navigator.clipboard.writeText(email);
+    if (id) {
+      setCopiedField(`email-${id}`);
+      setTimeout(() => setCopiedField(null), 2500);
+    }
+  };
+
+  const generateShareMessage = (u: any) => {
+    const isHotel = u.role === 'receptionist';
+    const roleTitle = isHotel 
+      ? `የሆቴል/ማረፊያ ሪሴፕሽን (${u.hotelName || u.fullName})` 
+      : `የፖሊስ አባል (${u.role?.replace('_', ' ') || 'Police'})`;
+    const loc = isHotel
+      ? `${u.hotelAddress?.zone || u.hotelAddress?.city || ''}, ${u.hotelAddress?.wereda || ''}`
+      : `${u.policeJurisdiction?.zone || u.policeJurisdiction?.city || u.jurisdiction?.zone || u.jurisdiction?.city || u.jurisdiction?.wereda || 'Benishangul-Gumuz'}`;
+    const pw = u.password || u.initialPassword || '(የይለፍ ቃል አልተገኘም)';
+
+    return `👮‍♂️ የቤንሻንጉል ጉሙዝ ክልል ፖሊስ ኮሚሽን
+የእንግዶችና ተፈላጊዎች መቆጣጠሪያ ሲስተም
+━━━━━━━━━━━━━━━━━━━━
+👤 ስም: ${u.fullName}
+🏢 ድርሻ/ተቋም: ${roleTitle}
+📍 አድራሻ/ክልል: ${loc}
+📞 ስልክ: ${u.phoneNumber || 'N/A'}
+🌐 መግቢያ ድረ-ገጽ: ${window.location.origin}
+📧 መለያ (Email): ${u.email}
+🔑 የይለፍ ቃል (Password): ${pw}
+━━━━━━━━━━━━━━━━━━━━
+⚠️ ማሳሰቢያ፡ ይህንን መረጃ ተጠቅመው ወደ ሲስተሙ በመግባት ስራዎን ማከናወን ይችላሉ።`;
+  };
+
+  const handleCopyFormattedMessage = (u: any, id?: string) => {
+    const text = generateShareMessage(u);
+    navigator.clipboard.writeText(text);
+    if (id) {
+      setCopiedField(`msg-${id}`);
+      setTimeout(() => setCopiedField(null), 3000);
+    } else {
+      setCopiedMessage(true);
+      setTimeout(() => setCopiedMessage(false), 3000);
+    }
+  };
+
+  const handleUpdateUserPassword = async (targetUser: any, newPass: string) => {
+    if (!newPass || newPass.trim().length < 6) {
+      alert("የይለፍ ቃል ቢያንስ 6 ፊደላት/ቁጥሮች መሆን አለበት! / Password must be at least 6 characters!");
+      return;
+    }
+    try {
+      setIsUpdatingPassword(true);
+      const cleanPass = newPass.trim();
+      if (targetUser.isPreRegistered) {
+        await updateDoc(doc(db, 'pre_registered_users', targetUser.id), {
+          password: cleanPass,
+          initialPassword: cleanPass
+        });
+      } else {
+        await updateDoc(doc(db, 'users', targetUser.id), {
+          password: cleanPass,
+          initialPassword: cleanPass,
+          updatedAt: new Date().toISOString()
+        });
+      }
+      setSelectedHotelCredentials((prev: any) => prev ? { ...prev, password: cleanPass, initialPassword: cleanPass } : null);
+      alert("የይለፍ ቃል በተሳካ ሁኔታ ተቀይሯል! / Password updated successfully!");
+      setEditingPasswordMode(false);
+      setNewPasswordInput('');
+    } catch (err: any) {
+      console.error(err);
+      alert("የይለፍ ቃል መቀየር አልተቻለም: " + (err.message || 'Error'));
+    } finally {
+      setIsUpdatingPassword(false);
+    }
+  };
+
+  const handleDeletePreRegistered = async (id: string) => {
+    if (!window.confirm('ይህንን ቅድመ-ምዝገባ መሰረዝ እርግጠኛ ነዎት? / Are you sure you want to delete this pre-registration?')) return;
+    try {
+      await deleteDoc(doc(db, 'pre_registered_users', id));
+    } catch (err: any) {
+      console.error(err);
+      alert('መሰረዝ አልተቻለም: ' + err.message);
+    }
+  };
+
   return (
 
     <div className="min-h-screen bg-slate-50 flex">
@@ -2522,7 +3007,7 @@ export const Dashboard: React.FC = () => {
         )}
       </AnimatePresence>
 
-      {/* Hotel Credentials & Password Recovery Modal */}
+      {/* User Credentials & Password Recovery Modal */}
       <AnimatePresence>
         {selectedHotelCredentials && (
           <div className="fixed inset-0 z-[100] flex items-center justify-center p-4">
@@ -2530,147 +3015,258 @@ export const Dashboard: React.FC = () => {
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
-              onClick={() => setSelectedHotelCredentials(null)}
-              className="absolute inset-0 bg-slate-900/60 backdrop-blur-sm"
+              onClick={() => {
+                setSelectedHotelCredentials(null);
+                setEditingPasswordMode(false);
+                setNewPasswordInput('');
+              }}
+              className="absolute inset-0 bg-slate-900/70 backdrop-blur-sm"
             />
             <motion.div 
               initial={{ opacity: 0, scale: 0.95, y: 20 }}
               animate={{ opacity: 1, scale: 1, y: 0 }}
               exit={{ opacity: 0, scale: 0.95, y: 20 }}
-              className="relative w-full max-w-lg bg-white rounded-2xl shadow-2xl overflow-hidden max-h-[90vh] flex flex-col"
+              className="relative w-full max-w-lg bg-white rounded-3xl shadow-2xl overflow-hidden max-h-[92vh] flex flex-col border border-slate-200"
             >
-              <div className="p-6 border-b border-slate-100 bg-gradient-to-r from-slate-900 to-amber-950 text-white flex items-center justify-between shrink-0">
+              {/* Modal Header */}
+              <div className="p-6 border-b border-slate-100 bg-gradient-to-r from-slate-950 via-slate-900 to-amber-950 text-white flex items-center justify-between shrink-0">
                 <div className="flex items-center space-x-3">
-                  <div className="w-10 h-10 rounded-xl bg-amber-500/20 border border-amber-400/30 flex items-center justify-center">
-                    <Key className="w-5 h-5 text-amber-300" />
+                  <div className="w-12 h-12 rounded-2xl bg-amber-500/20 border border-amber-400/30 flex items-center justify-center text-amber-400">
+                    <Key className="w-6 h-6" />
                   </div>
                   <div>
-                    <h3 className="text-lg font-bold text-white">የሆቴል መረጃና የይለፍ ቃል</h3>
-                    <p className="text-xs text-amber-200/80">Credentials & Account Details</p>
+                    <h3 className="text-lg font-bold text-white">
+                      {selectedHotelCredentials.role === 'receptionist' ? 'የሆቴል መረጃና የይለፍ ቃል' : 'የፖሊስ አባል መረጃና የይለፍ ቃል'}
+                    </h3>
+                    <p className="text-xs text-amber-200/80">Account Credentials & Access Recovery</p>
                   </div>
                 </div>
                 <button 
-                  onClick={() => setSelectedHotelCredentials(null)} 
-                  className="p-2 hover:bg-white/10 rounded-lg text-white/80 hover:text-white transition"
+                  onClick={() => {
+                    setSelectedHotelCredentials(null);
+                    setEditingPasswordMode(false);
+                    setNewPasswordInput('');
+                  }} 
+                  className="p-2 hover:bg-white/10 rounded-xl text-white/80 hover:text-white transition"
                 >
                   <X className="w-6 h-6" />
                 </button>
               </div>
 
-              <div className="p-6 space-y-6 overflow-y-auto flex-1 touch-pan-y">
-                {/* Notice */}
-                <div className="bg-amber-50 border border-amber-200 rounded-xl p-3.5 text-xs text-amber-900">
-                  <p className="font-bold mb-0.5">የአድሚን ማሳሰቢያ / Admin Notice:</p>
-                  <p className="opacity-90">
-                    ሪሴፕሽኑ የይለፍ ቃል ከረሳ ወይም አዲስ መግቢያ ከፈለገ ይህንን የይለፍ ቃል እና የተመዘገበውን ኢሜል ተጠቅመው እንዲገቡ ያግዟቸው።
+              <div className="p-6 space-y-6 overflow-y-auto flex-1 touch-pan-y custom-scrollbar">
+                {/* Admin Notice */}
+                <div className="bg-amber-50 border border-amber-200/80 rounded-2xl p-4 text-xs text-amber-950 space-y-1">
+                  <p className="font-bold flex items-center text-amber-900">
+                    <Sparkles className="w-4 h-4 mr-1.5 text-amber-600" />
+                    የአድሚን መመሪያ / Admin Notice:
+                  </p>
+                  <p className="text-slate-700 leading-relaxed">
+                    ተጠቃሚው የይለፍ ቃል ከረሳ ወይም አዲስ መግቢያ ከፈለገ ይህንን የይለፍ ቃል እና የተመዘገበውን ኢሜል ተጠቅመው እንዲገቡ ያግዟቸው። ወይም ከታች ያለውን <b>"ሙሉ መረጃውን ኮፒ አድርግ"</b> በመጫን በቴሌግራም/SMS ይላኩላቸው።
                   </p>
                 </div>
 
-                {/* Hotel & Manager Profile */}
-                <div className="bg-slate-50 rounded-xl p-4 space-y-2.5 border border-slate-100">
-                  <div className="flex justify-between items-center text-xs">
-                    <span className="text-slate-500 font-bold">የሆቴሉ / ማረፊያው ስም:</span>
-                    <span className="font-bold text-slate-800">{selectedHotelCredentials.hotelName || selectedHotelCredentials.fullName}</span>
+                {/* Profile Information Box */}
+                <div className="bg-slate-50 rounded-2xl p-4 space-y-3 border border-slate-200/80">
+                  <div className="flex justify-between items-center text-xs pb-2 border-b border-slate-200/60">
+                    <span className="text-slate-500 font-bold">
+                      {selectedHotelCredentials.role === 'receptionist' ? 'የሆቴሉ / ማረፊያው ስም:' : 'የተጠቃሚው ሙሉ ስም:'}
+                    </span>
+                    <span className="font-bold text-slate-900">
+                      {selectedHotelCredentials.hotelName || selectedHotelCredentials.fullName}
+                    </span>
                   </div>
-                  <div className="flex justify-between items-center text-xs">
-                    <span className="text-slate-500 font-bold">የኃላፊው / ሪሴፕሽኑ ሙሉ ስም:</span>
-                    <span className="font-bold text-slate-800">{selectedHotelCredentials.fullName}</span>
+
+                  {selectedHotelCredentials.role === 'receptionist' && selectedHotelCredentials.hotelName && (
+                    <div className="flex justify-between items-center text-xs pb-2 border-b border-slate-200/60">
+                      <span className="text-slate-500 font-bold">የኃላፊው / ሪሴፕሽኑ ስም:</span>
+                      <span className="font-bold text-slate-800">{selectedHotelCredentials.fullName}</span>
+                    </div>
+                  )}
+
+                  <div className="flex justify-between items-center text-xs pb-2 border-b border-slate-200/60">
+                    <span className="text-slate-500 font-bold">ድርሻ / Role:</span>
+                    <span className="font-bold px-2 py-0.5 bg-amber-100 text-amber-900 rounded text-[11px] uppercase">
+                      {selectedHotelCredentials.role?.replace('_', ' ')}
+                    </span>
                   </div>
-                  <div className="flex justify-between items-center text-xs">
+
+                  <div className="flex justify-between items-center text-xs pb-2 border-b border-slate-200/60">
                     <span className="text-slate-500 font-bold">ስልክ ቁጥር:</span>
                     <a href={`tel:${selectedHotelCredentials.phoneNumber}`} className="font-bold text-amber-700 hover:underline">
-                      {selectedHotelCredentials.phoneNumber || 'Not provided'}
+                      {selectedHotelCredentials.phoneNumber || 'ያልተሞላ'}
                     </a>
                   </div>
+
                   <div className="flex justify-between items-center text-xs">
                     <span className="text-slate-500 font-bold">አድራሻ / Location:</span>
                     <span className="font-bold text-slate-700">
-                      {selectedHotelCredentials.hotelAddress?.zone || selectedHotelCredentials.hotelAddress?.city}, {selectedHotelCredentials.hotelAddress?.wereda} {selectedHotelCredentials.hotelAddress?.kebele ? `(ቀበሌ ${selectedHotelCredentials.hotelAddress.kebele})` : ''}
+                      {selectedHotelCredentials.role === 'receptionist'
+                        ? `${selectedHotelCredentials.hotelAddress?.zone || selectedHotelCredentials.hotelAddress?.city || ''}, ${selectedHotelCredentials.hotelAddress?.wereda || ''} ${selectedHotelCredentials.hotelAddress?.kebele ? `(ቀበሌ ${selectedHotelCredentials.hotelAddress.kebele})` : ''}`
+                        : `${selectedHotelCredentials.policeJurisdiction?.zone || selectedHotelCredentials.policeJurisdiction?.city || selectedHotelCredentials.jurisdiction?.zone || selectedHotelCredentials.jurisdiction?.city || selectedHotelCredentials.jurisdiction?.wereda || 'Benishangul-Gumuz'}`
+                      }
                     </span>
                   </div>
                 </div>
 
                 {/* Login Credentials Box */}
-                <div className="space-y-3">
-                  <h4 className="text-xs font-bold text-slate-400 uppercase tracking-widest">የመግቢያ መረጃዎች / Login Access</h4>
+                <div className="space-y-4">
+                  <h4 className="text-xs font-bold text-slate-500 uppercase tracking-widest">
+                    የመግቢያ መረጃዎች / Login Access Credentials
+                  </h4>
                   
-                  {/* Email */}
-                  <div className="p-3.5 bg-slate-50 rounded-xl border border-slate-200 flex items-center justify-between">
+                  {/* Email Box */}
+                  <div className="p-4 bg-slate-50 rounded-2xl border border-slate-200 flex items-center justify-between">
                     <div>
-                      <span className="text-[10px] text-slate-400 font-bold block uppercase">Username / Email (ኢሜል)</span>
-                      <span className="font-mono text-sm font-bold text-slate-800">{selectedHotelCredentials.email}</span>
+                      <span className="text-[10px] text-slate-400 font-bold block uppercase tracking-wider">
+                        Username / Email (ኢሜል መለያ)
+                      </span>
+                      <span className="font-mono text-sm font-bold text-slate-900">{selectedHotelCredentials.email}</span>
                     </div>
                     <button
-                      onClick={() => {
-                        navigator.clipboard.writeText(selectedHotelCredentials.email);
-                        alert("Email copied! / ኢሜል ተገልብጧል!");
-                      }}
-                      className="p-2 bg-white hover:bg-slate-100 rounded-lg text-slate-600 border border-slate-200 text-xs font-bold flex items-center shadow-sm"
+                      onClick={() => handleCopyEmail(selectedHotelCredentials.email)}
+                      className="px-3 py-1.5 bg-white hover:bg-slate-100 rounded-xl text-slate-700 border border-slate-200 text-xs font-bold flex items-center shadow-sm transition"
                       title="Copy Email"
                     >
-                      <Copy className="w-4 h-4 mr-1" />
+                      <Copy className="w-3.5 h-3.5 mr-1" />
                       ኮፒ
                     </button>
                   </div>
 
-                  {/* Password */}
-                  <div className="p-3.5 bg-amber-50/70 border-2 border-amber-400 rounded-xl flex items-center justify-between shadow-sm">
-                    <div>
-                      <span className="text-[10px] text-amber-800 font-bold block uppercase tracking-wider">የተመዘገበው የይለፍ ቃል (Registered Password)</span>
-                      <span className="font-mono text-base font-extrabold text-amber-950">
-                        {selectedHotelCredentials.initialPassword || selectedHotelCredentials.password || '••••••••'}
-                      </span>
+                  {/* Password Box */}
+                  <div className="p-4 bg-amber-50/80 border-2 border-amber-400 rounded-2xl flex flex-col space-y-3 shadow-sm">
+                    <div className="flex items-center justify-between">
+                      <div>
+                        <span className="text-[11px] text-amber-900 font-bold block uppercase tracking-wider flex items-center">
+                          <Key className="w-3.5 h-3.5 mr-1 text-amber-600" />
+                          የተመዘገበው የይለፍ ቃል (Registered Password)
+                        </span>
+                        <span className="font-mono text-xl font-extrabold text-amber-950 tracking-wider">
+                          {selectedHotelCredentials.initialPassword || selectedHotelCredentials.password || '••••••••'}
+                        </span>
+                      </div>
+                      <div className="flex items-center space-x-2">
+                        <button
+                          onClick={() => handleCopyPassword(selectedHotelCredentials.initialPassword || selectedHotelCredentials.password || '')}
+                          className={cn(
+                            "px-4 py-2 rounded-xl text-xs font-bold flex items-center shadow-md transition",
+                            copiedPassword ? "bg-green-600 text-white" : "bg-amber-600 hover:bg-amber-700 text-white"
+                          )}
+                        >
+                          {copiedPassword ? <Check className="w-4 h-4 mr-1.5" /> : <Copy className="w-4 h-4 mr-1.5" />}
+                          {copiedPassword ? "ተገልብጧል!" : "ኮፒ አድርግ"}
+                        </button>
+                      </div>
                     </div>
-                    {(selectedHotelCredentials.initialPassword || selectedHotelCredentials.password) && (
-                      <button
-                        onClick={() => {
-                          const pw = selectedHotelCredentials.initialPassword || selectedHotelCredentials.password;
-                          navigator.clipboard.writeText(pw);
-                          setCopiedPassword(true);
-                          setTimeout(() => setCopiedPassword(false), 2500);
-                        }}
-                        className="px-3 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-bold flex items-center shadow-md transition"
-                      >
-                        {copiedPassword ? <Check className="w-4 h-4 mr-1" /> : <Copy className="w-4 h-4 mr-1" />}
-                        {copiedPassword ? "ተገልብጧል!" : "ኮፒ አድርግ"}
-                      </button>
+
+                    {/* Quick Password Reset / Edit Section */}
+                    {!editingPasswordMode ? (
+                      <div className="pt-2 border-t border-amber-200/80 flex justify-end">
+                        <button
+                          onClick={() => {
+                            setEditingPasswordMode(true);
+                            setNewPasswordInput(selectedHotelCredentials.password || selectedHotelCredentials.initialPassword || '');
+                          }}
+                          className="text-xs text-amber-800 hover:text-amber-950 font-bold flex items-center hover:underline"
+                        >
+                          <Edit2 className="w-3.5 h-3.5 mr-1" />
+                          የይለፍ ቃል ቀይር / Reset Password
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="pt-3 border-t border-amber-300 space-y-2 bg-white/80 p-3 rounded-xl">
+                        <label className="text-xs font-bold text-slate-700 block">አዲስ የይለፍ ቃል ያስገቡ (New Password):</label>
+                        <div className="flex items-center space-x-2">
+                          <input 
+                            type="text"
+                            value={newPasswordInput}
+                            onChange={(e) => setNewPasswordInput(e.target.value)}
+                            placeholder="አዲስ የይለፍ ቃል..."
+                            className="flex-1 px-3 py-1.5 bg-white border border-slate-300 rounded-lg text-sm font-mono outline-none focus:ring-2 focus:ring-amber-500"
+                          />
+                          <button
+                            onClick={() => handleUpdateUserPassword(selectedHotelCredentials, newPasswordInput)}
+                            disabled={isUpdatingPassword}
+                            className="px-3 py-1.5 bg-amber-700 hover:bg-amber-800 text-white rounded-lg text-xs font-bold flex items-center shadow-sm disabled:opacity-50"
+                          >
+                            {isUpdatingPassword ? <Loader2 className="w-3.5 h-3.5 animate-spin mr-1" /> : <Save className="w-3.5 h-3.5 mr-1" />}
+                            አስቀምጥ
+                          </button>
+                          <button
+                            onClick={() => {
+                              setEditingPasswordMode(false);
+                              setNewPasswordInput('');
+                            }}
+                            className="px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-bold"
+                          >
+                            ሰርዝ
+                          </button>
+                        </div>
+                      </div>
                     )}
                   </div>
                 </div>
 
-                {/* Trade License & Registration Document */}
-                <div>
-                  <h4 className="text-xs font-bold text-slate-400 uppercase tracking-widest mb-2">የንግድ ፈቃድ / መመዝገቢያ ሰነድ (Trade License)</h4>
-                  {selectedHotelCredentials.tradeLicenseUrl ? (
-                    <div className="relative rounded-xl border border-slate-200 overflow-hidden bg-slate-50 group">
-                      <img 
-                        src={selectedHotelCredentials.tradeLicenseUrl} 
-                        alt="Trade License" 
-                        className="w-full h-48 object-cover"
-                        referrerPolicy="no-referrer"
-                      />
-                      <div className="absolute inset-0 bg-slate-900/40 opacity-0 group-hover:opacity-100 transition flex items-center justify-center space-x-2">
-                        <button
-                          onClick={() => setEnlargedImage(selectedHotelCredentials.tradeLicenseUrl)}
-                          className="px-4 py-2 bg-white text-slate-900 font-bold text-xs rounded-lg shadow-lg flex items-center"
-                        >
-                          <ZoomIn className="w-4 h-4 mr-1" />
-                          ሙሉ መጠን እይ (Full Preview)
-                        </button>
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl text-center text-xs text-slate-400">
-                      ምንም የተያያዘ የንግድ ፈቃድ ሰነድ የለም / No document uploaded
-                    </div>
-                  )}
+                {/* Big Share CTA Button */}
+                <div className="pt-2">
+                  <button
+                    onClick={() => handleCopyFormattedMessage(selectedHotelCredentials)}
+                    className={cn(
+                      "w-full py-3.5 px-4 rounded-2xl font-bold text-sm transition flex items-center justify-center shadow-md",
+                      copiedMessage 
+                        ? "bg-green-600 text-white shadow-green-100" 
+                        : "bg-slate-900 hover:bg-slate-800 text-white"
+                    )}
+                  >
+                    {copiedMessage ? <CheckCheck className="w-5 h-5 mr-2" /> : <Send className="w-5 h-5 mr-2 text-amber-400" />}
+                    {copiedMessage ? "ሙሉ መልዕክቱ ተገልብጧል! (Ready for SMS/Telegram)" : "መረጃውን ለተጠቃሚው ለመላክ ሙሉ ኮፒ አድርግ (Copy Formatted Message)"}
+                  </button>
+                  <p className="text-[11px] text-slate-400 text-center mt-1.5">
+                    ይህንን ኮፒ በማድረግ በቴሌግራም ወይም በሜሴጅ በቀላሉ መላክ ይችላሉ።
+                  </p>
                 </div>
+
+                {/* Trade License (if available) */}
+                {selectedHotelCredentials.role === 'receptionist' && (
+                  <div>
+                    <h4 className="text-xs font-bold text-slate-500 uppercase tracking-widest mb-2">
+                      የንግድ ፈቃድ / መመዝገቢያ ሰነድ (Trade License)
+                    </h4>
+                    {selectedHotelCredentials.tradeLicenseUrl ? (
+                      <div className="relative rounded-2xl border border-slate-200 overflow-hidden bg-slate-50 group">
+                        <img 
+                          src={selectedHotelCredentials.tradeLicenseUrl} 
+                          alt="Trade License" 
+                          className="w-full h-48 object-cover"
+                          referrerPolicy="no-referrer"
+                        />
+                        <div className="absolute inset-0 bg-slate-900/40 opacity-0 group-hover:opacity-100 transition flex items-center justify-center space-x-2">
+                          <button
+                            onClick={() => setEnlargedImage(selectedHotelCredentials.tradeLicenseUrl)}
+                            className="px-4 py-2 bg-white text-slate-900 font-bold text-xs rounded-xl shadow-lg flex items-center"
+                          >
+                            <ZoomIn className="w-4 h-4 mr-1" />
+                            ሙሉ መጠን እይ (Full Preview)
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="p-4 bg-slate-50 border border-slate-200 rounded-2xl text-center text-xs text-slate-400">
+                        ምንም የተያያዘ የንግድ ፈቃድ ሰነድ የለም / No document uploaded
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
 
+              {/* Modal Footer */}
               <div className="p-4 bg-slate-50 border-t border-slate-100 flex justify-end">
                 <button
-                  onClick={() => setSelectedHotelCredentials(null)}
-                  className="px-5 py-2 bg-slate-800 hover:bg-slate-900 text-white rounded-xl text-xs font-bold transition"
+                  onClick={() => {
+                    setSelectedHotelCredentials(null);
+                    setEditingPasswordMode(false);
+                    setNewPasswordInput('');
+                  }}
+                  className="px-6 py-2.5 bg-slate-800 hover:bg-slate-900 text-white rounded-xl text-xs font-bold transition shadow-sm"
                 >
                   ዝጋ / Close
                 </button>

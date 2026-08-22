@@ -13,6 +13,9 @@
         "hotelName": { "type": "string", "description": "Only for receptionists" },
         "hotelAddress": { "type": "object", "description": "Region, Zone, City, Wereda, Kebele" },
         "policeJurisdiction": { "type": "object", "description": "Region, Zone, City, Wereda" },
+        "initialPassword": { "type": "string" },
+        "password": { "type": "string" },
+        "tradeLicenseUrl": { "type": "string" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "email", "role"]

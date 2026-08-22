@@ -93,13 +93,13 @@ service cloud.firestore {
 
     function isValidUser(data) {
       let requiredFields = ['fullName', 'email', 'role'];
-      let allowedFields = ['uid', 'fullName', 'email', 'role', 'phoneNumber', 'hotelName', 'hotelAddress', 'policeJurisdiction', 'createdAt', 'updatedAt'];
+      let allowedFields = ['uid', 'fullName', 'email', 'role', 'phoneNumber', 'hotelName', 'hotelAddress', 'policeJurisdiction', 'createdAt', 'updatedAt', 'initialPassword', 'password', 'tradeLicenseUrl', 'licenseDocUrl'];
       return data.keys().hasAll(requiredFields) && 
              data.keys().hasOnly(allowedFields) &&
              data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 100 &&
              isValidEmail(data.email) &&
              data.role in ['receptionist', 'zone_police', 'city_police', 'wereda_police', 'regional_police'] &&
-             (!('phoneNumber' in data) || (data.phoneNumber is string && data.phoneNumber.size() <= 20)) &&
+             (!('phoneNumber' in data) || (data.phoneNumber is string && data.phoneNumber.size() <= 30)) &&
              (!('hotelName' in data) || (data.hotelName is string && data.hotelName.size() <= 100)) &&
              (!('createdAt' in data) || isValidDateString(data.createdAt)) &&
              (!('updatedAt' in data) || isValidDateString(data.updatedAt));
