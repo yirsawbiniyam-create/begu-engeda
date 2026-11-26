@@ -100,33 +100,92 @@ export function getBeguFlagDataUrl(): string {
   return cachedBeguFlag;
 }
 
-async function fetchAsDataUrl(src: string): Promise<{ dataUrl: string; format: 'PNG' | 'JPEG' } | null> {
-  try {
-    if (src.startsWith('data:image/')) {
-      const format = src.includes('image/png') ? 'PNG' : 'JPEG';
-      if (src.includes('image/webp')) {
-        // Convert WebP dataURL to PNG via canvas for full PPTX/PDF compatibility
-        return await convertSrcViaCanvas(src);
+async function downscaleDataUrl(
+  dataUrl: string,
+  maxWidth: number,
+  maxHeight: number,
+  outputFormat: 'PNG' | 'JPEG',
+  quality = 0.8
+): Promise<{ dataUrl: string; format: 'PNG' | 'JPEG' }> {
+  if (typeof document === 'undefined') {
+    return { dataUrl, format: outputFormat };
+  }
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      const srcW = img.naturalWidth || maxWidth;
+      const srcH = img.naturalHeight || maxHeight;
+      const scale = Math.min(1, maxWidth / srcW, maxHeight / srcH);
+      const dstW = Math.max(1, Math.round(srcW * scale));
+      const dstH = Math.max(1, Math.round(srcH * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = dstW;
+      canvas.height = dstH;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        resolve({ dataUrl, format: outputFormat });
+        return;
       }
-      return { dataUrl: src, format };
+      if (outputFormat === 'JPEG') {
+        ctx.fillStyle = '#0F172A';
+        ctx.fillRect(0, 0, dstW, dstH);
+      }
+      ctx.drawImage(img, 0, 0, dstW, dstH);
+      const mime = outputFormat === 'PNG' ? 'image/png' : 'image/jpeg';
+      resolve({
+        dataUrl: canvas.toDataURL(mime, outputFormat === 'JPEG' ? quality : undefined),
+        format: outputFormat,
+      });
+    };
+    img.onerror = () => resolve({ dataUrl, format: outputFormat });
+    img.src = dataUrl;
+  });
+}
+
+async function fetchAsDataUrl(
+  src: string,
+  maxWidth = 960,
+  maxHeight = 720,
+  preferFormat?: 'PNG' | 'JPEG'
+): Promise<{ dataUrl: string; format: 'PNG' | 'JPEG' } | null> {
+  try {
+    let rawDataUrl = '';
+    let detectedFormat: 'PNG' | 'JPEG' = 'JPEG';
+
+    if (src.startsWith('data:image/')) {
+      detectedFormat = src.includes('image/png') ? 'PNG' : 'JPEG';
+      if (src.includes('image/webp')) {
+        const converted = await convertSrcViaCanvas(src);
+        if (!converted) return null;
+        rawDataUrl = converted.dataUrl;
+        detectedFormat = converted.format;
+      } else {
+        rawDataUrl = src;
+      }
+    } else {
+      const resp = await fetch(src);
+      if (!resp.ok) return null;
+      const blob = await resp.blob();
+      if (blob.type.includes('webp') || blob.type.includes('svg')) {
+        const objUrl = URL.createObjectURL(blob);
+        const converted = await convertSrcViaCanvas(objUrl);
+        URL.revokeObjectURL(objUrl);
+        if (!converted) return null;
+        rawDataUrl = converted.dataUrl;
+        detectedFormat = converted.format;
+      } else {
+        rawDataUrl = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onloadend = () => resolve(reader.result as string);
+          reader.onerror = reject;
+          reader.readAsDataURL(blob);
+        });
+        detectedFormat = rawDataUrl.includes('image/png') ? 'PNG' : 'JPEG';
+      }
     }
-    const resp = await fetch(src);
-    if (!resp.ok) return null;
-    const blob = await resp.blob();
-    if (blob.type.includes('webp') || blob.type.includes('svg')) {
-      const objUrl = URL.createObjectURL(blob);
-      const converted = await convertSrcViaCanvas(objUrl);
-      URL.revokeObjectURL(objUrl);
-      return converted;
-    }
-    const dataUrl = await new Promise<string>((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onloadend = () => resolve(reader.result as string);
-      reader.onerror = reject;
-      reader.readAsDataURL(blob);
-    });
-    const format = dataUrl.includes('image/png') ? 'PNG' : 'JPEG';
-    return { dataUrl, format };
+
+    const targetFormat = preferFormat || detectedFormat;
+    return await downscaleDataUrl(rawDataUrl, maxWidth, maxHeight, targetFormat, 0.78);
   } catch {
     return null;
   }
@@ -153,21 +212,36 @@ async function convertSrcViaCanvas(src: string): Promise<{ dataUrl: string; form
   });
 }
 
-async function loadDocumentVisualAssets(customLogoUrl?: string | null) {
+export interface DocumentVisualAssets {
+  ethFlag: string;
+  beguFlag: string;
+  logo: string;
+  logoFormat: 'PNG' | 'JPEG';
+  commandCenter: string;
+  hotelCheckin: string;
+  mobileAlert: string;
+  coverBg: string;
+}
+
+async function loadDocumentVisualAssets(customLogoUrl?: string | null): Promise<DocumentVisualAssets> {
   const safeCustomLogo = isSafeImageSrc(customLogoUrl) ? customLogoUrl! : null;
-  const [logo, commandCenter, hotelCheckin, mobileAlert, coverBg] = await Promise.all([
-    fetchAsDataUrl(safeCustomLogo || SYSTEM_IMAGES.emblemFallback),
-    fetchAsDataUrl(SYSTEM_IMAGES.commandCenter),
-    fetchAsDataUrl(SYSTEM_IMAGES.hotelCheckin),
-    fetchAsDataUrl(SYSTEM_IMAGES.mobileAlert),
-    fetchAsDataUrl(SYSTEM_IMAGES.coverBg),
-  ]);
+  const [customLogoRes, fallbackLogoRes, commandCenter, hotelCheckin, mobileAlert, coverBg] =
+    await Promise.all([
+      safeCustomLogo ? fetchAsDataUrl(safeCustomLogo, 280, 280) : Promise.resolve(null),
+      fetchAsDataUrl(SYSTEM_IMAGES.emblemFallback, 280, 280, 'JPEG'),
+      fetchAsDataUrl(SYSTEM_IMAGES.commandCenter, 960, 600, 'JPEG'),
+      fetchAsDataUrl(SYSTEM_IMAGES.hotelCheckin, 800, 600, 'JPEG'),
+      fetchAsDataUrl(SYSTEM_IMAGES.mobileAlert, 800, 600, 'JPEG'),
+      fetchAsDataUrl(SYSTEM_IMAGES.coverBg, 1024, 576, 'JPEG'),
+    ]);
+
+  const logo = customLogoRes || fallbackLogoRes;
 
   return {
     ethFlag: getEthiopiaFlagDataUrl(),
     beguFlag: getBeguFlagDataUrl(),
     logo: logo?.dataUrl || '',
-    logoFormat: logo?.format || ('JPEG' as const),
+    logoFormat: logo?.format || 'JPEG',
     commandCenter: commandCenter?.dataUrl || '',
     hotelCheckin: hotelCheckin?.dataUrl || '',
     mobileAlert: mobileAlert?.dataUrl || '',
@@ -187,32 +261,47 @@ const SLIDE_TRANSITIONS = [
   '<p:transition spd="med" advClick="1"><p:split orient="vert" dir="out"/></p:transition>',
 ];
 
+function extractAnimatableShapeIds(slideXml: string): string[] {
+  // Match ONLY <p:sp> and <p:pic> shapes (skipping <p:graphicFrame> tables & <p:cxnSp> lines)
+  const spAndPicBlocks = slideXml.match(/<(?:p:sp|p:pic)\b[\s\S]*?<\/(?:p:sp|p:pic)>/g) || [];
+  const ids: string[] = [];
+  for (const block of spAndPicBlocks) {
+    const idMatch = block.match(/<p:cNvPr\b[^>]*\bid="(\d+)"/);
+    if (idMatch && idMatch[1] !== '1') {
+      ids.push(idMatch[1]);
+    }
+  }
+  return Array.from(new Set(ids));
+}
+
 function buildSlideTimingXml(shapeIds: string[]): string {
-  // Keep background & header bar immediately visible, and stagger entrance animations on content shapes
-  const animatedIds = shapeIds.slice(4, 16);
+  // Keep background & top header bar immediately visible; animate content cards & photos smoothly
+  const animatedIds = shapeIds.slice(4, 15);
   if (animatedIds.length === 0) return '';
 
-  let nextId = 3;
+  let nextId = 5;
   const animNodes = animatedIds
     .map((spid, index) => {
       const parId = nextId++;
       const cTnId = nextId++;
       const setParId = nextId++;
       const animParId = nextId++;
-      const delayMs = index * 120;
-      const useWipe = index % 2 === 1;
-      const presetId = useWipe ? '22' : '10'; // 22 = Wipe, 10 = Fade
-      const filterAttr = useWipe ? 'wipe(right)' : 'fade';
+      const delayMs = index * 110;
+      const nodeType = index === 0 ? 'afterEffect' : 'withEffect';
 
-      return `<p:par><p:cTn id="${parId}" fill="hold"><p:stCondLst><p:cond delay="${delayMs}"/></p:stCondLst><p:childTnLst><p:par><p:cTn id="${cTnId}" presetID="${presetId}" presetClass="entr" presetSubtype="0" fill="hold" nodeType="withEffect"><p:stCondLst><p:cond delay="0"/></p:stCondLst><p:childTnLst><p:set><p:cBhvr><p:cTn id="${setParId}" dur="1" fill="hold"><p:stCondLst><p:cond delay="0"/></p:stCondLst></p:cTn><p:tgtEl><p:spTgt spid="${spid}"/></p:tgtEl><p:attrNameLst><p:attrName>style.visibility</p:attrName></p:attrNameLst></p:cBhvr><p:to><p:strVal val="visible"/></p:to></p:set><p:animEffect transition="in" filter="${filterAttr}"><p:cBhvr><p:cTn id="${animParId}" dur="420"/><p:tgtEl><p:spTgt spid="${spid}"/></p:tgtEl></p:cBhvr></p:animEffect></p:childTnLst></p:cTn></p:par></p:childTnLst></p:par>`;
+      return `<p:par><p:cTn id="${parId}" fill="hold"><p:stCondLst><p:cond delay="${delayMs}"/></p:stCondLst><p:childTnLst><p:par><p:cTn id="${cTnId}" presetID="10" presetClass="entr" presetSubtype="0" fill="hold" grpId="0" nodeType="${nodeType}"><p:stCondLst><p:cond delay="0"/></p:stCondLst><p:childTnLst><p:set><p:cBhvr><p:cTn id="${setParId}" dur="1" fill="hold"><p:stCondLst><p:cond delay="0"/></p:stCondLst></p:cTn><p:tgtEl><p:spTgt spid="${spid}"/></p:tgtEl><p:attrNameLst><p:attrName>style.visibility</p:attrName></p:attrNameLst></p:cBhvr><p:to><p:strVal val="visible"/></p:to></p:set><p:animEffect transition="in" filter="fade"><p:cBhvr><p:cTn id="${animParId}" dur="420"/><p:tgtEl><p:spTgt spid="${spid}"/></p:tgtEl></p:cBhvr></p:animEffect></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:par>`;
     })
     .join('');
 
-  return `<p:timing><p:tnLst><p:par><p:cTn id="1" dur="indefinite" restart="never" nodeType="tmRoot"><p:childTnLst><p:seq concurrent="1" nextAc="seek"><p:cTn id="2" dur="indefinite" nodeType="mainSeq"><p:childTnLst><p:par><p:cTn id="${nextId++}" fill="hold"><p:stCondLst><p:cond delay="0"/></p:stCondLst><p:childTnLst>${animNodes}</p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn><p:prevCondLst><p:cond evt="onPrev" delay="0"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond></p:prevCondLst><p:nextCondLst><p:cond evt="onNext" delay="0"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond></p:nextCondLst></p:seq></p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>`;
+  const bldNodes = animatedIds
+    .map((spid) => `<p:bldP spid="${spid}" grpId="0" animBg="1"/>`)
+    .join('');
+
+  return `<p:timing><p:tnLst><p:par><p:cTn id="1" dur="indefinite" restart="never" nodeType="tmRoot"><p:childTnLst><p:seq concurrent="1" nextAc="seek"><p:cTn id="2" dur="indefinite" nodeType="mainSeq"><p:childTnLst><p:par><p:cTn id="3" fill="hold"><p:stCondLst><p:cond delay="indefinite"/></p:stCondLst><p:childTnLst><p:par><p:cTn id="4" fill="hold"><p:stCondLst><p:cond delay="0"/></p:stCondLst><p:childTnLst>${animNodes}</p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn><p:prevCondLst><p:cond evt="onPrev" delay="0"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond></p:prevCondLst><p:nextCondLst><p:cond evt="onNext" delay="0"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond></p:nextCondLst></p:seq></p:childTnLst></p:cTn></p:par></p:tnLst><p:bldLst>${bldNodes}</p:bldLst></p:timing>`;
 }
 
-async function injectPptxAnimations(rawBlob: Blob): Promise<Blob> {
-  const zip = await JSZip.loadAsync(rawBlob);
+export async function injectPptxAnimations(rawData: Blob | Uint8Array | ArrayBuffer): Promise<Blob> {
+  const zip = await JSZip.loadAsync(rawData);
   const slideFiles = Object.keys(zip.files)
     .filter((name) => /^ppt\/slides\/slide\d+\.xml$/.test(name))
     .sort((a, b) => {
@@ -225,15 +314,9 @@ async function injectPptxAnimations(rawBlob: Blob): Promise<Blob> {
     const fileName = slideFiles[i];
     let xml = await zip.file(fileName)!.async('string');
 
-    // Collect actual shape/picture IDs from <p:cNvPr id="..."/> inside <p:spTree> (skipping id="1" root group)
-    const idMatches = Array.from(xml.matchAll(/<p:cNvPr\s+id="(\d+)"/g))
-      .map((m) => m[1])
-      .filter((id) => id !== '1');
-    const uniqueIds = Array.from(new Set(idMatches));
-
-    // Skip inserting heavy timing on slides if already present, inject transition + entrance animations cleanly before </p:sld>
+    const shapeIds = extractAnimatableShapeIds(xml);
     const transitionXml = SLIDE_TRANSITIONS[i % SLIDE_TRANSITIONS.length];
-    const timingXml = buildSlideTimingXml(uniqueIds);
+    const timingXml = buildSlideTimingXml(shapeIds);
 
     if (xml.includes('</p:sld>') && !xml.includes('<p:timing>')) {
       xml = xml.replace('</p:sld>', `${transitionXml}${timingXml}</p:sld>`);
@@ -244,6 +327,8 @@ async function injectPptxAnimations(rawBlob: Blob): Promise<Blob> {
   return await zip.generateAsync({
     type: 'blob',
     mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    compression: 'DEFLATE',
+    compressionOptions: { level: 6 },
   });
 }
 
@@ -357,8 +442,7 @@ function addSlideHeaderBar(
   });
 }
 
-export async function generateSystemPptx(customLogoUrl?: string | null): Promise<void> {
-  const assets = await loadDocumentVisualAssets(customLogoUrl);
+function createPptxPresentation(assets: DocumentVisualAssets): PptxGenJS {
   const pptx = new PptxGenJS();
   pptx.layout = 'LAYOUT_WIDE'; // 13.333 x 7.5 in
   pptx.author = SYSTEM_DOC_META.organizationEn;
@@ -1197,12 +1281,12 @@ export async function generateSystemPptx(customLogoUrl?: string | null): Promise
   });
 
   const benefitTiles = [
-    ['⚡ ቅጽበታዊ ፍጥነት', 'ሪፖርቶች በሰከንዶች ውስጥ ለፖሊስ ስለሚደርሱ ወንጀለኞችን በጊዜ ለመያዝ ያስችላል።', '1D4ED8'],
-    ['🔍 ፈጣን ፍለጋና ታሪክ', 'በስም፣ በቀንና በመታወቂያ ቁጥር የወራት መረጃን በአንድ ሰከንድ መፈለግ ይቻላል።', '047857'],
-    ['🚨 የተፈላጊዎች ማንቂያ', 'በሕግ የሚፈለግ ሰው ሲገባ ወዲያውኑ ቀይ ማስጠንቀቂያና የድምፅ ምልክት ይሰጣል።', 'DC2626'],
-    ['📊 በየቀኑ የተሰበሰበ እይታ', 'በየቀኑ የገቡ እንግዶችን ብዛት በቻርትና በላይቭ ሰንጠረዥ በግልጽ ያሳያል።', 'B45309'],
-    ['📱 ዝቅተኛ ዳታና ሁሉም ስልክ', 'ምስሎችን ስለሚያሳንስ ኢንተርኔት አይፈጅም፤ በሁሉም ስልኮች ስክሪን በጥራት ይሰራል።', '7C3AED'],
-    ['💰 የወረቀትና የወጪ ቁጠባ', 'የወረቀት መዝገብ፣ የነዳጅና የፖሊስ የአካል ጉዞ ወጪን በእጅጉ ይቀንሳል።', '0F766E'],
+    ['01 • ቅጽበታዊ ፍጥነት', 'ሪፖርቶች በሰከንዶች ውስጥ ለፖሊስ ስለሚደርሱ ወንጀለኞችን በጊዜ ለመያዝ ያስችላል።', '1D4ED8'],
+    ['02 • ፈጣን ፍለጋና ታሪክ', 'በስም፣ በቀንና በመታወቂያ ቁጥር የወራት መረጃን በአንድ ሰከንድ መፈለግ ይቻላል።', '047857'],
+    ['03 • የተፈላጊዎች ማንቂያ', 'በሕግ የሚፈለግ ሰው ሲገባ ወዲያውኑ ቀይ ማስጠንቀቂያና የድምፅ ምልክት ይሰጣል።', 'DC2626'],
+    ['04 • በየቀኑ የተሰበሰበ እይታ', 'በየቀኑ የገቡ እንግዶችን ብዛት በቻርትና በላይቭ ሰንጠረዥ በግልጽ ያሳያል።', 'B45309'],
+    ['05 • ዝቅተኛ ዳታና ሁሉም ስልክ', 'ምስሎችን ስለሚያሳንስ ኢንተርኔት አይፈጅም፤ በሁሉም ስልኮች ስክሪን በጥራት ይሰራል።', '7C3AED'],
+    ['06 • የወረቀትና የወጪ ቁጠባ', 'የወረቀት መዝገብ፣ የነዳጅና የፖሊስ የአካል ጉዞ ወጪን በእጅጉ ይቀንሳል።', '0F766E'],
   ];
 
   benefitTiles.forEach(([title, body, colHex], idx) => {
@@ -1296,10 +1380,10 @@ export async function generateSystemPptx(customLogoUrl?: string | null): Promise
   });
 
   const secItems = [
-    ['🔒 የመዳረሻ ቁጥጥር (Access Control)', 'የፖሊስ መለያዎች በክልል አድሚን ብቻ ይከፈታሉ፤ ማንም ሰው በራሱ ምዝገባ የፖሊስ ስልጣን መውሰድ አይችልም።'],
-    ['🗺️ የክልል/ቀበሌ ወሰን ጥበቃ', 'እያንዳንዱ ፖሊስ በዳታቤዝ ሕግ በተመደበበት ቀበሌ፣ ወረዳ፣ ከተማ ወይም ዞን ውስጥ ያለውን ሪፖርት ብቻ ያያል።'],
-    ['🛡️ የምስልና የጽሑፍ ማጣሪያ', 'የሚጫኑ የመታወቂያ ፎቶዎች፣ ሎጎዎችና የስልክ ቁጥሮች ደህንነታቸው ተጣርቶ እንዲቀመጡ ተደርጓል።'],
-    ['⚡ ፈጣን አከፋፈት (Code Splitting)', 'ሲስተሙ ሲከፈት አላስፈላጊ ክፍሎችን ሳይጭን በፍጥነት ይከፍታል፤ ፎቶዎችንም በማሳነስ ዳታ ይቆጥባል።'],
+    ['01 • የመዳረሻ ቁጥጥር (Access Control)', 'የፖሊስ መለያዎች በክልል አድሚን ብቻ ይከፈታሉ፤ ማንም ሰው በራሱ ምዝገባ የፖሊስ ስልጣን መውሰድ አይችልም።'],
+    ['02 • የክልል/ቀበሌ ወሰን ጥበቃ', 'እያንዳንዱ ፖሊስ በዳታቤዝ ሕግ በተመደበበት ቀበሌ፣ ወረዳ፣ ከተማ ወይም ዞን ውስጥ ያለውን ሪፖርት ብቻ ያያል።'],
+    ['03 • የምስልና የጽሑፍ ማጣሪያ', 'የሚጫኑ የመታወቂያ ፎቶዎች፣ ሎጎዎችና የስልክ ቁጥሮች ደህንነታቸው ተጣርቶ እንዲቀመጡ ተደርጓል።'],
+    ['04 • ፈጣን አከፋፈት (Code Splitting)', 'ሲስተሙ ሲከፈት አላስፈላጊ ክፍሎችን ሳይጭን በፍጥነት ይከፍታል፤ ፎቶዎችንም በማሳነስ ዳታ ይቆጥባል።'],
   ];
 
   secItems.forEach(([head, body], idx) => {
@@ -1455,23 +1539,66 @@ export async function generateSystemPptx(customLogoUrl?: string | null): Promise
     align: 'center',
   });
 
-  const rawBlob = (await pptx.write({ outputType: 'blob' })) as Blob;
-  const animatedBlob = await injectPptxAnimations(rawBlob);
+  return pptx;
+}
 
-  // Trigger browser download
-  const url = URL.createObjectURL(animatedBlob);
+export interface GeneratedDownloadResult {
+  url: string;
+  filename: string;
+  sizeKb: number;
+}
+
+export async function buildPptxBlobFromAssets(assets: DocumentVisualAssets): Promise<Blob> {
+  const pptx = createPptxPresentation(assets);
+  const rawBlob = (await pptx.write({ outputType: 'blob' })) as Blob;
+  return await injectPptxAnimations(rawBlob);
+}
+
+export async function buildPptxBufferFromAssets(assets: DocumentVisualAssets): Promise<Uint8Array> {
+  const pptx = createPptxPresentation(assets);
+  const rawBuf = (await pptx.write({ outputType: 'uint8array' })) as Uint8Array;
+  const animatedBlob = await injectPptxAnimations(rawBuf);
+  const ab = await animatedBlob.arrayBuffer();
+  return new Uint8Array(ab);
+}
+
+function triggerBlobDownload(blob: Blob, filename: string): GeneratedDownloadResult {
+  const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;
-  link.download = `Begu_Engeda_Full_Presentation_${new Date().toISOString().slice(0, 10)}.pptx`;
+  link.download = filename;
+  link.rel = 'noopener noreferrer';
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
-  setTimeout(() => URL.revokeObjectURL(url), 4000);
+  // Keep URL alive 2 minutes so Android DownloadManager / slow mobile connections finish cleanly
+  setTimeout(() => URL.revokeObjectURL(url), 120000);
+  return {
+    url,
+    filename,
+    sizeKb: Math.max(1, Math.round(blob.size / 1024)),
+  };
+}
+
+export async function generateSystemPptx(
+  customLogoUrl?: string | null
+): Promise<GeneratedDownloadResult> {
+  const assets = await loadDocumentVisualAssets(customLogoUrl);
+  const animatedBlob = await buildPptxBlobFromAssets(assets);
+  const filename = `Begu_Engeda_Presentation_${new Date().toISOString().slice(0, 10)}.pptx`;
+  return triggerBlobDownload(animatedBlob, filename);
 }
 
 // ============================================================================
-// 3. Official Multi-Page PDF Document Generator (NotoSansEthiopic + DejaVuSans)
+// 3. Official Multi-Page PDF & 16:9 Slides PDF Generators
 // ============================================================================
+
+export interface LoadedPdfFonts {
+  ethReg: string;
+  ethBold: string;
+  djReg: string;
+  djBold: string;
+}
 
 const fontBase64Cache: Record<string, string> = {};
 
@@ -1489,6 +1616,28 @@ async function loadFontBase64(path: string): Promise<string> {
   const b64 = btoa(binary);
   fontBase64Cache[path] = b64;
   return b64;
+}
+
+async function loadBrowserPdfFonts(): Promise<LoadedPdfFonts> {
+  const [ethReg, ethBold, djReg, djBold] = await Promise.all([
+    loadFontBase64('/fonts/NotoSansEthiopic-Regular.ttf'),
+    loadFontBase64('/fonts/NotoSansEthiopic-Bold.ttf'),
+    loadFontBase64('/fonts/DejaVuSans.ttf'),
+    loadFontBase64('/fonts/DejaVuSans-Bold.ttf'),
+  ]);
+  return { ethReg, ethBold, djReg, djBold };
+}
+
+function registerPdfFonts(doc: jsPDF, fonts: LoadedPdfFonts) {
+  doc.addFileToVFS('NotoSansEthiopic-Regular.ttf', fonts.ethReg);
+  doc.addFont('NotoSansEthiopic-Regular.ttf', 'NotoEthiopic', 'normal');
+  doc.addFileToVFS('NotoSansEthiopic-Bold.ttf', fonts.ethBold);
+  doc.addFont('NotoSansEthiopic-Bold.ttf', 'NotoEthiopic', 'bold');
+
+  doc.addFileToVFS('DejaVuSans.ttf', fonts.djReg);
+  doc.addFont('DejaVuSans.ttf', 'DejaVuSans', 'normal');
+  doc.addFileToVFS('DejaVuSans-Bold.ttf', fonts.djBold);
+  doc.addFont('DejaVuSans-Bold.ttf', 'DejaVuSans', 'bold');
 }
 
 const ETHIOPIC_RUN_RE = /([\u1200-\u139F\u2D80-\u2DDF\uAB00-\uAB2F]+)/g;
@@ -1536,7 +1685,6 @@ function wrapMixedLines(doc: jsPDF, text: string, maxWidth: number, fontSize: nu
         if (measureMixedWidth(doc, word, fontSize, bold) <= maxWidth) {
           current = word;
         } else {
-          // Break oversized unbroken token across lines
           let chunk = '';
           for (const ch of word) {
             if (measureMixedWidth(doc, chunk + ch, fontSize, bold) <= maxWidth) {
@@ -1578,39 +1726,19 @@ function drawMixedLine(
   }
 }
 
-export async function generateSystemPdf(customLogoUrl?: string | null): Promise<void> {
-  const [assets, ethReg, ethBold, djReg, djBold] = await Promise.all([
-    loadDocumentVisualAssets(customLogoUrl),
-    loadFontBase64('/fonts/NotoSansEthiopic-Regular.ttf'),
-    loadFontBase64('/fonts/NotoSansEthiopic-Bold.ttf'),
-    loadFontBase64('/fonts/DejaVuSans.ttf'),
-    loadFontBase64('/fonts/DejaVuSans-Bold.ttf'),
-  ]);
-
-  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
-
-  doc.addFileToVFS('NotoSansEthiopic-Regular.ttf', ethReg);
-  doc.addFont('NotoSansEthiopic-Regular.ttf', 'NotoEthiopic', 'normal');
-  doc.addFileToVFS('NotoSansEthiopic-Bold.ttf', ethBold);
-  doc.addFont('NotoSansEthiopic-Bold.ttf', 'NotoEthiopic', 'bold');
-
-  doc.addFileToVFS('DejaVuSans.ttf', djReg);
-  doc.addFont('DejaVuSans.ttf', 'DejaVuSans', 'normal');
-  doc.addFileToVFS('DejaVuSans-Bold.ttf', djBold);
-  doc.addFont('DejaVuSans-Bold.ttf', 'DejaVuSans', 'bold');
+export function buildSystemPdfDoc(assets: DocumentVisualAssets, fonts: LoadedPdfFonts): jsPDF {
+  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4', compress: true });
+  registerPdfFonts(doc, fonts);
 
   const pageW = 210;
   const pageH = 297;
   const marginX = 16;
   const contentW = pageW - marginX * 2;
 
-  // --------------------------------------------------------------------------
   // PAGE 1: OFFICIAL COVER PAGE
-  // --------------------------------------------------------------------------
   doc.setFillColor(11, 19, 43);
   doc.rect(0, 0, pageW, pageH, 'F');
 
-  // Top tricolor bar
   doc.setFillColor(7, 137, 48);
   doc.rect(0, 0, pageW / 3, 4, 'F');
   doc.setFillColor(252, 221, 9);
@@ -1618,17 +1746,15 @@ export async function generateSystemPdf(customLogoUrl?: string | null): Promise<
   doc.setFillColor(218, 18, 26);
   doc.rect((2 * pageW) / 3, 0, pageW / 3, 4, 'F');
 
-  // Flags top-left & top-right
-  if (assets.ethFlag) doc.addImage(assets.ethFlag, 'PNG', 16, 14, 28, 17);
-  if (assets.beguFlag) doc.addImage(assets.beguFlag, 'PNG', pageW - 44, 14, 28, 17);
+  if (assets.ethFlag) doc.addImage(assets.ethFlag, 'PNG', 16, 14, 28, 17, 'eth-flag', 'FAST');
+  if (assets.beguFlag) doc.addImage(assets.beguFlag, 'PNG', pageW - 44, 14, 28, 17, 'begu-flag', 'FAST');
 
-  // Police Logo centered
   if (assets.logo) {
     doc.setFillColor(15, 23, 42);
     doc.setDrawColor(245, 158, 11);
     doc.setLineWidth(0.8);
     doc.roundedRect(pageW / 2 - 20, 20, 40, 40, 5, 5, 'FD');
-    doc.addImage(assets.logo, assets.logoFormat, pageW / 2 - 17, 23, 34, 34);
+    doc.addImage(assets.logo, assets.logoFormat, pageW / 2 - 17, 23, 34, 34, 'police-logo', 'FAST');
   }
 
   doc.setTextColor(253, 230, 138);
@@ -1636,7 +1762,6 @@ export async function generateSystemPdf(customLogoUrl?: string | null): Promise<
   doc.setTextColor(245, 158, 11);
   drawMixedLine(doc, SYSTEM_DOC_META.organizationEn.toUpperCase(), pageW / 2, 82, 9.5, true, 'center');
 
-  // Title box
   doc.setFillColor(15, 23, 42);
   doc.setDrawColor(217, 119, 6);
   doc.setLineWidth(0.6);
@@ -1649,14 +1774,12 @@ export async function generateSystemPdf(customLogoUrl?: string | null): Promise<
   doc.setTextColor(203, 213, 225);
   drawMixedLine(doc, SYSTEM_DOC_META.subtitleAm, pageW / 2, 129, 10, false, 'center');
 
-  // Embedded Command Center Photo on cover
   if (assets.commandCenter) {
     doc.setDrawColor(245, 158, 11);
     doc.roundedRect(24, 148, pageW - 48, 86, 3, 3, 'D');
-    doc.addImage(assets.commandCenter, 'JPEG', 25, 149, pageW - 50, 84);
+    doc.addImage(assets.commandCenter, 'JPEG', 25, 149, pageW - 50, 84, 'cmd-center', 'FAST');
   }
 
-  // Motto & Footer
   doc.setFillColor(180, 83, 9);
   doc.roundedRect(36, 248, pageW - 72, 14, 3, 3, 'F');
   doc.setTextColor(254, 243, 199);
@@ -1666,9 +1789,6 @@ export async function generateSystemPdf(customLogoUrl?: string | null): Promise<
   drawMixedLine(doc, `${SYSTEM_DOC_META.centerAm} • ${SYSTEM_DOC_META.version}`, pageW / 2, 275, 9.5, true, 'center');
   drawMixedLine(doc, `Prepared on ${new Date().toISOString().slice(0, 10)}`, pageW / 2, 282, 8.5, false, 'center');
 
-  // --------------------------------------------------------------------------
-  // CONTENT PAGES (Running Header + All 14 Sections + System Photos + Tables)
-  // --------------------------------------------------------------------------
   let pageNumber = 1;
   let cursorY = 34;
 
@@ -1676,20 +1796,18 @@ export async function generateSystemPdf(customLogoUrl?: string | null): Promise<
     doc.addPage();
     pageNumber += 1;
 
-    // Header strip
     doc.setFillColor(15, 23, 42);
     doc.rect(0, 0, pageW, 20, 'F');
     doc.setFillColor(217, 119, 6);
     doc.rect(0, 20, pageW, 1.2, 'F');
 
-    if (assets.ethFlag) doc.addImage(assets.ethFlag, 'PNG', 14, 4.5, 15, 9.5);
-    if (assets.beguFlag) doc.addImage(assets.beguFlag, 'PNG', 31, 4.5, 15, 9.5);
-    if (assets.logo) doc.addImage(assets.logo, assets.logoFormat, pageW - 26, 3, 13, 13);
+    if (assets.ethFlag) doc.addImage(assets.ethFlag, 'PNG', 14, 4.5, 15, 9.5, 'eth-flag', 'FAST');
+    if (assets.beguFlag) doc.addImage(assets.beguFlag, 'PNG', 31, 4.5, 15, 9.5, 'begu-flag', 'FAST');
+    if (assets.logo) doc.addImage(assets.logo, assets.logoFormat, pageW - 26, 3, 13, 13, 'police-logo', 'FAST');
 
     doc.setTextColor(253, 230, 138);
     drawMixedLine(doc, 'ቤጉ እንግዳ | Begu Engeda — የሲስተም ሙሉ ሰነድ', 52, 11.5, 10.5, true, 'left');
 
-    // Footer
     doc.setDrawColor(226, 232, 240);
     doc.line(marginX, pageH - 14, pageW - marginX, pageH - 14);
     doc.setTextColor(100, 116, 139);
@@ -1710,7 +1828,6 @@ export async function generateSystemPdf(customLogoUrl?: string | null): Promise<
   for (const section of FULL_DOCUMENT_SECTIONS) {
     ensureSpace(34);
 
-    // Section Banner
     doc.setFillColor(248, 250, 252);
     doc.setDrawColor(203, 213, 225);
     doc.roundedRect(marginX, cursorY, contentW, 14, 2.5, 2.5, 'FD');
@@ -1727,7 +1844,6 @@ export async function generateSystemPdf(customLogoUrl?: string | null): Promise<
 
     cursorY += 19;
 
-    // Paragraphs
     for (const para of section.paragraphs) {
       const lines = wrapMixedLines(doc, para, contentW - 2, 10.2, false);
       for (const line of lines) {
@@ -1739,7 +1855,6 @@ export async function generateSystemPdf(customLogoUrl?: string | null): Promise<
       cursorY += 2;
     }
 
-    // Bullets
     if (section.bullets && section.bullets.length > 0) {
       for (const bullet of section.bullets) {
         const lines = wrapMixedLines(doc, bullet, contentW - 8, 9.8, false);
@@ -1756,20 +1871,222 @@ export async function generateSystemPdf(customLogoUrl?: string | null): Promise<
       }
     }
 
-    // Visual photos inserted cleanly on Usage & Workflow sections
     if (section.id === 'usage' && assets.hotelCheckin && assets.mobileAlert) {
       ensureSpace(54);
       doc.setDrawColor(203, 213, 225);
       doc.roundedRect(marginX, cursorY, 84, 50, 2, 2, 'D');
-      doc.addImage(assets.hotelCheckin, 'JPEG', marginX + 1, cursorY + 1, 82, 48);
+      doc.addImage(assets.hotelCheckin, 'JPEG', marginX + 1, cursorY + 1, 82, 48, 'hotel-checkin', 'FAST');
 
       doc.roundedRect(marginX + 90, cursorY, 84, 50, 2, 2, 'D');
-      doc.addImage(assets.mobileAlert, 'JPEG', marginX + 91, cursorY + 1, 82, 48);
+      doc.addImage(assets.mobileAlert, 'JPEG', marginX + 91, cursorY + 1, 82, 48, 'mobile-alert', 'FAST');
       cursorY += 56;
     }
 
     cursorY += 4;
   }
 
-  doc.save(`Begu_Engeda_Full_Documentation_${new Date().toISOString().slice(0, 10)}.pdf`);
+  return doc;
 }
+
+export async function generateSystemPdf(
+  customLogoUrl?: string | null
+): Promise<GeneratedDownloadResult> {
+  const [assets, fonts] = await Promise.all([
+    loadDocumentVisualAssets(customLogoUrl),
+    loadBrowserPdfFonts(),
+  ]);
+  const doc = buildSystemPdfDoc(assets, fonts);
+  const pdfBlob = doc.output('blob');
+  const filename = `Begu_Engeda_Full_Documentation_${new Date().toISOString().slice(0, 10)}.pdf`;
+  return triggerBlobDownload(pdfBlob, filename);
+}
+
+// ============================================================================
+// 4. Universal 16:9 Slide Deck PDF Generator (Opens on EVERY Phone Without PPT App)
+// ============================================================================
+
+export function buildSlidesPdfDoc(assets: DocumentVisualAssets, fonts: LoadedPdfFonts): jsPDF {
+  // 16:9 widescreen landscape PDF (297 x 167 mm) so every phone/tablet/PC opens all visual slides natively
+  const w = 297;
+  const h = 167;
+  const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: [w, h], compress: true });
+  registerPdfFonts(doc, fonts);
+
+  const drawSlideChrome = (slideNum: string, titleAm: string, subtitleEn: string, dark: boolean) => {
+    if (dark) {
+      doc.setFillColor(11, 19, 43);
+    } else {
+      doc.setFillColor(248, 250, 252);
+    }
+    doc.rect(0, 0, w, h, 'F');
+
+    // Top tricolor strip
+    doc.setFillColor(7, 137, 48);
+    doc.rect(0, 0, w / 3, 2.5, 'F');
+    doc.setFillColor(252, 221, 9);
+    doc.rect(w / 3, 0, w / 3, 2.5, 'F');
+    doc.setFillColor(218, 18, 26);
+    doc.rect((2 * w) / 3, 0, w / 3, 2.5, 'F');
+
+    // Badge
+    doc.setFillColor(217, 119, 6);
+    doc.roundedRect(12, 7, 14, 12, 2, 2, 'F');
+    doc.setTextColor(255, 255, 255);
+    drawMixedLine(doc, slideNum, 19, 15, 11, true, 'center');
+
+    // Title + Subtitle
+    doc.setTextColor(dark ? 252 : 15, dark ? 211 : 23, dark ? 77 : 42);
+    drawMixedLine(doc, titleAm, 30, 13.5, 15, true, 'left');
+    doc.setTextColor(dark ? 148 : 100, dark ? 163 : 116, dark ? 184 : 139);
+    drawMixedLine(doc, subtitleEn.toUpperCase(), 30, 19, 8.5, true, 'left');
+
+    // Flags + Logo top-right
+    if (assets.ethFlag) doc.addImage(assets.ethFlag, 'PNG', w - 58, 7, 15, 9, 'eth-flag', 'FAST');
+    if (assets.beguFlag) doc.addImage(assets.beguFlag, 'PNG', w - 41, 7, 15, 9, 'begu-flag', 'FAST');
+    if (assets.logo) doc.addImage(assets.logo, assets.logoFormat, w - 23, 5.5, 13, 13, 'police-logo', 'FAST');
+
+    // Divider
+    doc.setDrawColor(dark ? 30 : 226, dark ? 41 : 232, dark ? 59 : 240);
+    doc.line(12, 23, w - 12, 23);
+
+    // Footer
+    doc.setTextColor(100, 116, 139);
+    drawMixedLine(doc, `${SYSTEM_DOC_META.organizationAm} • ቤጉ እንግዳ | Begu Engeda`, 12, h - 6, 8.5, false, 'left');
+    drawMixedLine(doc, `Slide ${slideNum}`, w - 12, h - 6, 8.5, true, 'right');
+  };
+
+  // SLIDE 1: Cover
+  doc.setFillColor(7, 13, 31);
+  doc.rect(0, 0, w, h, 'F');
+  if (assets.coverBg) {
+    doc.addImage(assets.coverBg, 'JPEG', 0, 0, w, h, 'cover-bg', 'FAST');
+    doc.setFillColor(7, 13, 31);
+  }
+  doc.setFillColor(7, 137, 48);
+  doc.rect(0, 0, w / 3, 2.8, 'F');
+  doc.setFillColor(252, 221, 9);
+  doc.rect(w / 3, 0, w / 3, 2.8, 'F');
+  doc.setFillColor(218, 18, 26);
+  doc.rect((2 * w) / 3, 0, w / 3, 2.8, 'F');
+
+  if (assets.ethFlag) doc.addImage(assets.ethFlag, 'PNG', 14, 10, 30, 18, 'eth-flag', 'FAST');
+  if (assets.beguFlag) doc.addImage(assets.beguFlag, 'PNG', w - 44, 10, 30, 18, 'begu-flag', 'FAST');
+  if (assets.logo) {
+    doc.setFillColor(11, 19, 43);
+    doc.setDrawColor(251, 191, 36);
+    doc.roundedRect(w / 2 - 17, 12, 34, 34, 4, 4, 'FD');
+    doc.addImage(assets.logo, assets.logoFormat, w / 2 - 14.5, 14.5, 29, 29, 'police-logo', 'FAST');
+  }
+
+  doc.setFillColor(11, 19, 43);
+  doc.roundedRect(36, 49, w - 72, 20, 3, 3, 'F');
+  doc.setTextColor(253, 230, 138);
+  drawMixedLine(doc, SYSTEM_DOC_META.organizationAm, w / 2, 57, 18, true, 'center');
+  doc.setTextColor(245, 158, 11);
+  drawMixedLine(doc, SYSTEM_DOC_META.organizationEn.toUpperCase(), w / 2, 65, 10, true, 'center');
+
+  doc.setFillColor(15, 23, 42);
+  doc.setDrawColor(217, 119, 6);
+  doc.roundedRect(24, 74, w - 48, 44, 4, 4, 'FD');
+  doc.setTextColor(255, 255, 255);
+  drawMixedLine(doc, 'ቤጉ እንግዳ | BEGU ENGEDA', w / 2, 90, 22, true, 'center');
+  doc.setTextColor(252, 211, 77);
+  drawMixedLine(doc, 'ዲጂታል የሆቴሎችና የእንግዶች መቆጣጠሪያ ሲስተም — ሙሉ ሰነድ', w / 2, 102, 13.5, true, 'center');
+  doc.setTextColor(203, 213, 225);
+  drawMixedLine(doc, SYSTEM_DOC_META.subtitleAm, w / 2, 111, 10, false, 'center');
+
+  doc.setFillColor(180, 83, 9);
+  doc.roundedRect(w / 2 - 65, 128, 130, 13, 4, 4, 'F');
+  doc.setTextColor(254, 243, 199);
+  drawMixedLine(doc, SYSTEM_DOC_META.mottoAm, w / 2, 136.5, 11.5, true, 'center');
+  doc.setTextColor(203, 213, 225);
+  drawMixedLine(doc, `${SYSTEM_DOC_META.centerAm} • ${SYSTEM_DOC_META.version}`, w / 2, 153, 10, true, 'center');
+
+  // Render all 14 structured document sections cleanly onto widescreen presentation slides
+  FULL_DOCUMENT_SECTIONS.forEach((sec, idx) => {
+    doc.addPage([w, h], 'landscape');
+    const dark = idx % 2 === 1;
+    drawSlideChrome(sec.number, sec.amharicTitle, sec.englishTitle, dark);
+
+    const hasPhoto = sec.id === 'introduction' || sec.id === 'usage' || sec.id === 'workflow';
+    const textBoxW = hasPhoto ? 155 : w - 24;
+
+    doc.setFillColor(dark ? 19 : 255, dark ? 32 : 255, dark ? 67 : 255);
+    doc.setDrawColor(dark ? 245 : 203, dark ? 158 : 213, dark ? 11 : 225);
+    doc.roundedRect(12, 28, textBoxW, h - 42, 3.5, 3.5, 'FD');
+
+    let y = 37;
+    doc.setTextColor(dark ? 251 : 180, dark ? 191 : 83, dark ? 36 : 9);
+    drawMixedLine(doc, sec.summary, 18, y, 11, true, 'left');
+    y += 8;
+
+    for (const para of sec.paragraphs) {
+      const lines = wrapMixedLines(doc, para, textBoxW - 14, 10.5, false);
+      for (const line of lines) {
+        if (y > h - 20) break;
+        doc.setTextColor(dark ? 241 : 30, dark ? 245 : 41, dark ? 249 : 59);
+        drawMixedLine(doc, line, 18, y, 10.5, false, 'left');
+        y += 5.8;
+      }
+      y += 2;
+    }
+
+    if (sec.bullets) {
+      for (const b of sec.bullets) {
+        const lines = wrapMixedLines(doc, b, textBoxW - 20, 10, false);
+        if (y > h - 20) break;
+        doc.setFillColor(217, 119, 6);
+        doc.circle(19, y - 1.3, 1.1, 'F');
+        for (const line of lines) {
+          if (y > h - 20) break;
+          doc.setTextColor(dark ? 226 : 51, dark ? 232 : 65, dark ? 240 : 85);
+          drawMixedLine(doc, line, 23, y, 10, false, 'left');
+          y += 5.4;
+        }
+        y += 1.5;
+      }
+    }
+
+    if (hasPhoto) {
+      const photoX = 173;
+      const photoW = w - photoX - 12;
+      if (sec.id === 'introduction' && assets.commandCenter) {
+        doc.setDrawColor(217, 119, 6);
+        doc.roundedRect(photoX, 28, photoW, 74, 3, 3, 'D');
+        doc.addImage(assets.commandCenter, 'JPEG', photoX + 1, 29, photoW - 2, 72, 'cmd-center', 'FAST');
+      } else if (sec.id === 'usage' && assets.hotelCheckin) {
+        doc.setDrawColor(5, 150, 105);
+        doc.roundedRect(photoX, 28, photoW, 74, 3, 3, 'D');
+        doc.addImage(assets.hotelCheckin, 'JPEG', photoX + 1, 29, photoW - 2, 72, 'hotel-checkin', 'FAST');
+      } else if (sec.id === 'workflow' && assets.mobileAlert) {
+        doc.setDrawColor(56, 189, 248);
+        doc.roundedRect(photoX, 28, photoW, 74, 3, 3, 'D');
+        doc.addImage(assets.mobileAlert, 'JPEG', photoX + 1, 29, photoW - 2, 72, 'mobile-alert', 'FAST');
+      }
+
+      doc.setFillColor(15, 23, 42);
+      doc.roundedRect(photoX, 106, photoW, 47, 3, 3, 'F');
+      doc.setTextColor(251, 191, 36);
+      drawMixedLine(doc, 'ቤጉ እንግዳ | BEGU ENGEDA', photoX + photoW / 2, 120, 12, true, 'center');
+      doc.setTextColor(226, 232, 240);
+      drawMixedLine(doc, SYSTEM_DOC_META.mottoAm, photoX + photoW / 2, 132, 10, false, 'center');
+      drawMixedLine(doc, SYSTEM_DOC_META.organizationAm, photoX + photoW / 2, 142, 9.5, true, 'center');
+    }
+  });
+
+  return doc;
+}
+
+export async function generateSlidesPdf(
+  customLogoUrl?: string | null
+): Promise<GeneratedDownloadResult> {
+  const [assets, fonts] = await Promise.all([
+    loadDocumentVisualAssets(customLogoUrl),
+    loadBrowserPdfFonts(),
+  ]);
+  const doc = buildSlidesPdfDoc(assets, fonts);
+  const pdfBlob = doc.output('blob');
+  const filename = `Begu_Engeda_Slides_Deck_${new Date().toISOString().slice(0, 10)}.pdf`;
+  return triggerBlobDownload(pdfBlob, filename);
+}
+

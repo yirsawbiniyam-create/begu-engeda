@@ -12,6 +12,10 @@ import {
   BookOpen,
   Award,
   Sparkles,
+  ExternalLink,
+  Maximize2,
+  Minimize2,
+  FileSpreadsheet,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
@@ -22,10 +26,15 @@ import {
 import {
   generateSystemPptx,
   generateSystemPdf,
+  generateSlidesPdf,
   getEthiopiaFlagDataUrl,
   getBeguFlagDataUrl,
 } from '../lib/documentGenerators';
 import { cn, isSafeImageSrc } from '../lib/utils';
+
+const STATIC_PPTX_URL = '/docs/Begu_Engeda_Presentation.pptx';
+const STATIC_FULL_PDF_URL = '/docs/Begu_Engeda_Full_Documentation.pdf';
+const STATIC_SLIDES_PDF_URL = '/docs/Begu_Engeda_Slides_Deck.pdf';
 
 interface SystemDocumentationProps {
   logoUrl?: string | null;
@@ -167,14 +176,18 @@ export const SystemDocumentation: React.FC<SystemDocumentationProps> = ({ logoUr
   const [viewMode, setViewMode] = useState<'slides' | 'document'>('slides');
   const [currentSlide, setCurrentSlide] = useState(0);
   const [isAutoPlaying, setIsAutoPlaying] = useState(false);
+  const [isFullScreen, setIsFullScreen] = useState(false);
   const [exportingPptx, setExportingPptx] = useState(false);
   const [exportingPdf, setExportingPdf] = useState(false);
+  const [exportingSlidesPdf, setExportingSlidesPdf] = useState(false);
   const [exportSuccess, setExportSuccess] = useState<string | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
+  const [lastDownload, setLastDownload] = useState<{ url: string; filename: string; isPdf?: boolean } | null>(null);
 
   const ethFlag = getEthiopiaFlagDataUrl();
   const beguFlag = getBeguFlagDataUrl();
-  const activeLogo = isSafeImageSrc(logoUrl) ? logoUrl! : SYSTEM_IMAGES.emblemFallback;
+  const hasCustomLogo = isSafeImageSrc(logoUrl);
+  const activeLogo = hasCustomLogo ? logoUrl! : SYSTEM_IMAGES.emblemFallback;
 
   useEffect(() => {
     if (!isAutoPlaying || viewMode !== 'slides') return;
@@ -184,17 +197,49 @@ export const SystemDocumentation: React.FC<SystemDocumentationProps> = ({ logoUr
     return () => clearInterval(timer);
   }, [isAutoPlaying, viewMode]);
 
+  useEffect(() => {
+    if (viewMode !== 'slides') return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && isFullScreen) {
+        setIsFullScreen(false);
+      } else if (isFullScreen && e.key === 'ArrowRight') {
+        setCurrentSlide((prev) => (prev + 1) % SLIDE_PREVIEWS.length);
+      } else if (isFullScreen && e.key === 'ArrowLeft') {
+        setCurrentSlide((prev) => (prev - 1 + SLIDE_PREVIEWS.length) % SLIDE_PREVIEWS.length);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [viewMode, isFullScreen]);
+
+  const triggerStaticDownload = (url: string, filename: string, isPdf = false) => {
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    link.rel = 'noopener noreferrer';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    setLastDownload({ url, filename, isPdf });
+  };
+
   const handleDownloadPptx = async () => {
     try {
       setExportingPptx(true);
       setExportSuccess(null);
       setExportError(null);
-      await generateSystemPptx(logoUrl);
-      setExportSuccess('የፓወርፖይንት ሰነድ (.pptx) ከአኒሜሽን፣ ከባንዲራዎችና ከፖሊስ ሎጎ ጋር በተሳካ ሁኔታ ወርዷል!');
-      setTimeout(() => setExportSuccess(null), 6000);
+      if (!hasCustomLogo) {
+        triggerStaticDownload(STATIC_PPTX_URL, 'Begu_Engeda_Presentation.pptx', false);
+        setExportSuccess('የፓወርፖይንት ሰነድ (.pptx — 14 ስላይዶች ከአኒሜሽን፣ ከባንዲራዎችና ከሎጎ ጋር) በመውረድ ላይ ነው!');
+      } else {
+        const res = await generateSystemPptx(logoUrl);
+        setLastDownload({ url: res.url, filename: res.filename, isPdf: false });
+        setExportSuccess(`የፓወርፖይንት ሰነድ (${res.sizeKb} KB) በተሳካ ሁኔታ ተዘጋጅቷል!`);
+      }
     } catch (err) {
       console.error('PPTX export error:', err);
-      setExportError('PPTX ማውረድ አልተቻለም። እባክዎ ደግመው ይሞክሩ።');
+      setExportError('PPTX ማውረድ አልተቻለም። ከታች ያለውን ቀጥታ መክፈቻ ይጠቀሙ።');
+      setLastDownload({ url: STATIC_PPTX_URL, filename: 'Begu_Engeda_Presentation.pptx', isPdf: false });
     } finally {
       setExportingPptx(false);
     }
@@ -205,14 +250,42 @@ export const SystemDocumentation: React.FC<SystemDocumentationProps> = ({ logoUr
       setExportingPdf(true);
       setExportSuccess(null);
       setExportError(null);
-      await generateSystemPdf(logoUrl);
-      setExportSuccess('ሙሉ የሲስተም ፒዲኤፍ ሰነድ (.pdf) በአማርኛ ጽሑፍና በፎቶዎች ተዘጋጅቶ ወርዷል!');
-      setTimeout(() => setExportSuccess(null), 6000);
+      if (!hasCustomLogo) {
+        triggerStaticDownload(STATIC_FULL_PDF_URL, 'Begu_Engeda_Full_Documentation.pdf', true);
+        setExportSuccess('ሙሉ የ14 ክፍሎች የአማርኛ PDF ሰነድ በመውረድ ላይ ነው! (በማንኛውም ስልክ ይከፍታል)');
+      } else {
+        const res = await generateSystemPdf(logoUrl);
+        setLastDownload({ url: res.url, filename: res.filename, isPdf: true });
+        setExportSuccess(`ሙሉ የሲስተም PDF ሰነድ (${res.sizeKb} KB) ተዘጋጅቷል!`);
+      }
     } catch (err) {
       console.error('PDF export error:', err);
-      setExportError('PDF ማውረድ አልተቻለም። እባክዎ ደግመው ይሞክሩ።');
+      setExportError('PDF ማውረድ አልተቻለም። ከታች ያለውን ቀጥታ መክፈቻ ይጠቀሙ።');
+      setLastDownload({ url: STATIC_FULL_PDF_URL, filename: 'Begu_Engeda_Full_Documentation.pdf', isPdf: true });
     } finally {
       setExportingPdf(false);
+    }
+  };
+
+  const handleDownloadSlidesPdf = async () => {
+    try {
+      setExportingSlidesPdf(true);
+      setExportSuccess(null);
+      setExportError(null);
+      if (!hasCustomLogo) {
+        triggerStaticDownload(STATIC_SLIDES_PDF_URL, 'Begu_Engeda_Slides_Deck.pdf', true);
+        setExportSuccess('የስላይዶች PDF (PowerPoint ባይኖርም በሁሉም ስልክ የሚከፍት) በመውረድ ላይ ነው!');
+      } else {
+        const res = await generateSlidesPdf(logoUrl);
+        setLastDownload({ url: res.url, filename: res.filename, isPdf: true });
+        setExportSuccess(`የስላይዶች PDF (${res.sizeKb} KB) ተዘጋጅቷል!`);
+      }
+    } catch (err) {
+      console.error('Slides PDF export error:', err);
+      setExportError('Slides PDF ማውረድ አልተቻለም። ከታች ያለውን ቀጥታ መክፈቻ ይጠቀሙ።');
+      setLastDownload({ url: STATIC_SLIDES_PDF_URL, filename: 'Begu_Engeda_Slides_Deck.pdf', isPdf: true });
+    } finally {
+      setExportingSlidesPdf(false);
     }
   };
 
@@ -222,7 +295,7 @@ export const SystemDocumentation: React.FC<SystemDocumentationProps> = ({ logoUr
     <div className="space-y-6">
       {/* Executive Header with Flags, Police Logo & Download Controls */}
       <div className="bg-gradient-to-br from-slate-950 via-slate-900 to-amber-950 rounded-3xl p-5 sm:p-7 text-white border border-amber-500/30 shadow-xl relative overflow-hidden">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-6 relative z-10">
+        <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-5 relative z-10">
           <div className="flex items-start sm:items-center gap-4">
             <div className="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl bg-slate-950 border-2 border-amber-400/60 flex items-center justify-center overflow-hidden shrink-0 shadow-lg p-1">
               <img
@@ -264,12 +337,12 @@ export const SystemDocumentation: React.FC<SystemDocumentationProps> = ({ logoUr
           </div>
 
           {/* Primary Export Buttons */}
-          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3 shrink-0">
+          <div className="flex flex-wrap items-stretch sm:items-center gap-2.5 shrink-0">
             <button
               type="button"
               onClick={handleDownloadPptx}
               disabled={exportingPptx}
-              className="flex items-center justify-center px-5 py-3 bg-gradient-to-r from-amber-500 to-yellow-500 hover:from-amber-400 hover:to-yellow-400 text-slate-950 rounded-2xl font-black text-xs sm:text-sm shadow-lg shadow-amber-500/25 transition active:scale-[0.98] disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
+              className="flex-1 sm:flex-none flex items-center justify-center px-4 py-3 bg-gradient-to-r from-amber-500 to-yellow-500 hover:from-amber-400 hover:to-yellow-400 text-slate-950 rounded-2xl font-black text-xs sm:text-sm shadow-lg shadow-amber-500/25 transition active:scale-[0.98] disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
             >
               {exportingPptx ? (
                 <Loader2 className="w-4 h-4 mr-2 animate-spin" />
@@ -281,30 +354,115 @@ export const SystemDocumentation: React.FC<SystemDocumentationProps> = ({ logoUr
 
             <button
               type="button"
+              onClick={handleDownloadSlidesPdf}
+              disabled={exportingSlidesPdf}
+              className="flex-1 sm:flex-none flex items-center justify-center px-4 py-3 bg-emerald-500 hover:bg-emerald-400 text-slate-950 rounded-2xl font-black text-xs sm:text-sm shadow-lg transition active:scale-[0.98] disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
+              title="PowerPoint ባይኖርም በሁሉም ስልክ የሚከፍት የስላይዶች PDF"
+            >
+              {exportingSlidesPdf ? (
+                <Loader2 className="w-4 h-4 mr-2 animate-spin" />
+              ) : (
+                <FileSpreadsheet className="w-4 h-4 mr-2" />
+              )}
+              {exportingSlidesPdf ? 'በመዘጋጀት ላይ...' : 'Slides PDF (ለሁሉም ስልክ)'}
+            </button>
+
+            <button
+              type="button"
               onClick={handleDownloadPdf}
               disabled={exportingPdf}
-              className="flex items-center justify-center px-5 py-3 bg-white hover:bg-slate-100 text-slate-900 rounded-2xl font-black text-xs sm:text-sm shadow-lg transition active:scale-[0.98] disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
+              className="flex-1 sm:flex-none flex items-center justify-center px-4 py-3 bg-white hover:bg-slate-100 text-slate-900 rounded-2xl font-black text-xs sm:text-sm shadow-lg transition active:scale-[0.98] disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
             >
               {exportingPdf ? (
                 <Loader2 className="w-4 h-4 mr-2 animate-spin text-amber-600" />
               ) : (
                 <Download className="w-4 h-4 mr-2 text-rose-600" />
               )}
-              {exportingPdf ? 'በመዘጋጀት ላይ...' : 'Download PDF (.pdf)'}
+              {exportingPdf ? 'በመዘጋጀት ላይ...' : 'Full Doc PDF (.pdf)'}
             </button>
           </div>
         </div>
 
+        {/* Universal Direct-Link Fallback Helper (guarantees opening on all phones / WebViews / iFrames) */}
+        <div className="mt-4 pt-3.5 border-t border-white/10 flex flex-wrap items-center justify-between gap-3 relative z-10 text-xs">
+          <p className="text-slate-300 font-medium">
+            ስልክዎ ላይ PowerPoint አፕ ከሌለ <strong className="text-emerald-300">«Slides PDF (ለሁሉም ስልክ)»</strong> ወይም <strong className="text-white">«Full Doc PDF»</strong> በቀጥታ ይከፍታል።
+          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <a
+              href={STATIC_PPTX_URL}
+              download="Begu_Engeda_Presentation.pptx"
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-amber-300 font-bold transition whitespace-nowrap"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Direct PPTX
+            </a>
+            <a
+              href={STATIC_SLIDES_PDF_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-emerald-300 font-bold transition whitespace-nowrap"
+            >
+              <ExternalLink className="w-3.5 h-3.5" />
+              Open Slides PDF
+            </a>
+            <a
+              href={STATIC_FULL_PDF_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-white font-bold transition whitespace-nowrap"
+            >
+              <ExternalLink className="w-3.5 h-3.5" />
+              Open Full PDF
+            </a>
+          </div>
+        </div>
+
         {exportSuccess && (
-          <div className="mt-4 p-3.5 bg-emerald-500/20 border border-emerald-400/50 rounded-2xl text-emerald-100 text-xs font-bold flex items-center gap-2">
-            <Check className="w-4 h-4 text-emerald-300 shrink-0" />
-            <span>{exportSuccess}</span>
+          <div className="mt-4 p-3.5 bg-emerald-500/20 border border-emerald-400/50 rounded-2xl text-emerald-100 text-xs font-bold flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Check className="w-4 h-4 text-emerald-300 shrink-0" />
+              <span>{exportSuccess}</span>
+            </div>
+            {lastDownload && (
+              <div className="flex items-center gap-2">
+                <a
+                  href={lastDownload.url}
+                  download={lastDownload.filename}
+                  className="px-3 py-1.5 rounded-xl bg-emerald-400 text-slate-950 font-black hover:bg-emerald-300 transition whitespace-nowrap"
+                >
+                  ዳግም አውርድ / Save File
+                </a>
+                {lastDownload.isPdf && (
+                  <a
+                    href={lastDownload.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="px-3 py-1.5 rounded-xl bg-white/15 text-white font-black hover:bg-white/25 transition whitespace-nowrap"
+                  >
+                    በብራውዘር ክፈት / Open
+                  </a>
+                )}
+              </div>
+            )}
           </div>
         )}
         {exportError && (
-          <div className="mt-4 p-3.5 bg-rose-500/20 border border-rose-400/50 rounded-2xl text-rose-100 text-xs font-bold flex items-center gap-2">
-            <Shield className="w-4 h-4 text-rose-300 shrink-0" />
-            <span>{exportError}</span>
+          <div className="mt-4 p-3.5 bg-rose-500/20 border border-rose-400/50 rounded-2xl text-rose-100 text-xs font-bold flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Shield className="w-4 h-4 text-rose-300 shrink-0" />
+              <span>{exportError}</span>
+            </div>
+            {lastDownload && (
+              <a
+                href={lastDownload.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="px-3 py-1.5 rounded-xl bg-white text-slate-900 font-black whitespace-nowrap"
+              >
+                በቀጥታ ክፈት / Open Direct
+              </a>
+            )}
           </div>
         )}
       </div>
@@ -347,9 +505,22 @@ export const SystemDocumentation: React.FC<SystemDocumentationProps> = ({ logoUr
       </div>
 
       {viewMode === 'slides' ? (
-        <div className="bg-white rounded-3xl border border-slate-200/90 shadow-sm p-4 sm:p-6 space-y-5">
+        <div
+          className={cn(
+            isFullScreen
+              ? 'fixed inset-0 z-[120] bg-slate-950 p-3 sm:p-6 flex flex-col justify-between gap-4 overflow-y-auto'
+              : 'bg-white rounded-3xl border border-slate-200/90 shadow-sm p-4 sm:p-6 space-y-5'
+          )}
+        >
           {/* Animated 16:9 Presentation Stage */}
-          <div className="relative rounded-2xl overflow-hidden border border-slate-300 shadow-xl bg-slate-950 min-h-[380px] sm:min-h-[460px]">
+          <div
+            className={cn(
+              'relative rounded-2xl overflow-hidden border shadow-xl bg-slate-950',
+              isFullScreen
+                ? 'flex-1 min-h-[420px] sm:min-h-[540px] border-amber-500/40 flex flex-col'
+                : 'border-slate-300 min-h-[380px] sm:min-h-[460px]'
+            )}
+          >
             <AnimatePresence mode="wait">
               <motion.div
                 key={slide.id}
@@ -358,7 +529,8 @@ export const SystemDocumentation: React.FC<SystemDocumentationProps> = ({ logoUr
                 exit={{ opacity: 0, x: -24 }}
                 transition={{ duration: 0.38 }}
                 className={cn(
-                  'w-full h-full min-h-[380px] sm:min-h-[460px] flex flex-col justify-between relative p-5 sm:p-8',
+                  'w-full h-full flex flex-col justify-between relative p-5 sm:p-8',
+                  isFullScreen ? 'flex-1 min-h-[420px] sm:min-h-[540px]' : 'min-h-[380px] sm:min-h-[460px]',
                   slide.variant === 'cover' || slide.variant === 'closing'
                     ? 'text-white bg-slate-950'
                     : slide.variant === 'dark-cards' || slide.variant === 'workflow'
@@ -571,13 +743,18 @@ export const SystemDocumentation: React.FC<SystemDocumentationProps> = ({ logoUr
 
           {/* Slide Navigation Controls */}
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 onClick={() =>
                   setCurrentSlide((prev) => (prev - 1 + SLIDE_PREVIEWS.length) % SLIDE_PREVIEWS.length)
                 }
-                className="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold flex items-center gap-1 transition"
+                className={cn(
+                  'px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1 transition cursor-pointer',
+                  isFullScreen
+                    ? 'bg-slate-800 hover:bg-slate-700 text-white'
+                    : 'bg-slate-100 hover:bg-slate-200 text-slate-800'
+                )}
               >
                 <ChevronLeft className="w-4 h-4" />
                 ቀዳሚ / Prev
@@ -586,10 +763,12 @@ export const SystemDocumentation: React.FC<SystemDocumentationProps> = ({ logoUr
                 type="button"
                 onClick={() => setIsAutoPlaying((prev) => !prev)}
                 className={cn(
-                  'px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 transition',
+                  'px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 transition cursor-pointer',
                   isAutoPlaying
                     ? 'bg-amber-600 text-white'
-                    : 'bg-slate-900 text-white hover:bg-slate-800'
+                    : isFullScreen
+                      ? 'bg-slate-800 text-white hover:bg-slate-700'
+                      : 'bg-slate-900 text-white hover:bg-slate-800'
                 )}
               >
                 {isAutoPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
@@ -598,10 +777,37 @@ export const SystemDocumentation: React.FC<SystemDocumentationProps> = ({ logoUr
               <button
                 type="button"
                 onClick={() => setCurrentSlide((prev) => (prev + 1) % SLIDE_PREVIEWS.length)}
-                className="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold flex items-center gap-1 transition"
+                className={cn(
+                  'px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1 transition cursor-pointer',
+                  isFullScreen
+                    ? 'bg-slate-800 hover:bg-slate-700 text-white'
+                    : 'bg-slate-100 hover:bg-slate-200 text-slate-800'
+                )}
               >
                 ቀጣይ / Next
                 <ChevronRight className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setIsFullScreen((prev) => !prev)}
+                className={cn(
+                  'px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 transition cursor-pointer',
+                  isFullScreen
+                    ? 'bg-rose-600 hover:bg-rose-500 text-white'
+                    : 'bg-amber-100 hover:bg-amber-200 text-amber-900'
+                )}
+              >
+                {isFullScreen ? (
+                  <>
+                    <Minimize2 className="w-3.5 h-3.5" />
+                    ዝጋ / Exit Full
+                  </>
+                ) : (
+                  <>
+                    <Maximize2 className="w-3.5 h-3.5" />
+                    Full Screen
+                  </>
+                )}
               </button>
             </div>
 
@@ -612,8 +818,12 @@ export const SystemDocumentation: React.FC<SystemDocumentationProps> = ({ logoUr
                   type="button"
                   onClick={() => setCurrentSlide(idx)}
                   className={cn(
-                    'h-2.5 rounded-full transition-all',
-                    currentSlide === idx ? 'w-7 bg-amber-600' : 'w-2.5 bg-slate-300 hover:bg-slate-400'
+                    'h-2.5 rounded-full transition-all cursor-pointer',
+                    currentSlide === idx
+                      ? 'w-7 bg-amber-500'
+                      : isFullScreen
+                        ? 'w-2.5 bg-slate-700 hover:bg-slate-500'
+                        : 'w-2.5 bg-slate-300 hover:bg-slate-400'
                   )}
                   aria-label={`Go to slide ${idx + 1}`}
                 />
