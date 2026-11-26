@@ -47,7 +47,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         'policeregion551@gmail.com'
       ];
       
-      if (user.email && adminEmails.includes(user.email)) {
+      if (user.email && adminEmails.includes(user.email.toLowerCase().trim())) {
         setProfile({
           fullName: 'Regional Police Admin / የክልል ፖሊስ ተቆጣጣሪ',
           role: 'regional_police',

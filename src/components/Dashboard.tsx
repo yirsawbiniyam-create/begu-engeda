@@ -70,6 +70,8 @@ import {
   collection, 
   query, 
   where, 
+  orderBy,
+  limit,
   onSnapshot, 
   addDoc, 
   setDoc,
@@ -84,7 +86,7 @@ import imageCompression from 'browser-image-compression';
 import { auth, db, storage, getSecondaryAuth } from '../lib/firebase';
 import { useAuth } from '../lib/AuthContext';
 import { useSystemConfig } from '../lib/useSystemConfig';
-import { cn, handleFirestoreError, OperationType } from '../lib/utils';
+import { cn, handleFirestoreError, OperationType, isSafeImageSrc, sanitizePhoneHref, playAlertChime } from '../lib/utils';
 import { AddressSelector } from './AddressSelector';
 import {
   REGION_NAME,
@@ -92,6 +94,8 @@ import {
   doesAddressMatchJurisdiction,
   formatAddressSummary,
   getCityConfig,
+  isSpecialWeredaZone,
+  isWeredaRequiredForAddress,
   canonicalizeKebeleInput
 } from '../lib/locations';
 import { format } from 'date-fns';
@@ -119,14 +123,14 @@ const SidebarItem = ({ icon: Icon, label, active, onClick, badge }: any) => (
 );
 
 const StatCard = ({ label, value, icon: Icon, color, subtext }: any) => (
-  <div className="bg-white p-5 md:p-6 rounded-3xl border border-slate-200/90 shadow-sm hover:shadow-md hover:border-amber-400/50 transition-all duration-200 group flex items-center justify-between">
-    <div className="space-y-1 min-w-0 pr-3">
-      <p className="text-xs font-bold text-slate-500 uppercase tracking-wider truncate">{label}</p>
-      <p className="text-2xl md:text-3xl font-extrabold text-slate-900 tracking-tight">{value}</p>
+  <div className="bg-white p-4 sm:p-5 md:p-6 rounded-2xl sm:rounded-3xl border border-slate-200/90 shadow-sm hover:shadow-md hover:border-amber-400/50 transition-all duration-200 group flex items-center justify-between gap-2">
+    <div className="space-y-0.5 sm:space-y-1 min-w-0">
+      <p className="text-[11px] sm:text-xs font-bold text-slate-500 uppercase tracking-wider line-clamp-2 leading-tight">{label}</p>
+      <p className="text-xl sm:text-2xl md:text-3xl font-extrabold text-slate-900 tracking-tight">{value}</p>
       {subtext && <p className="text-[11px] text-slate-400 font-medium truncate">{subtext}</p>}
     </div>
-    <div className={cn("w-14 h-14 rounded-2xl flex items-center justify-center shrink-0 shadow-md group-hover:scale-105 transition-transform", color)}>
-      <Icon className="w-7 h-7 text-white" />
+    <div className={cn("w-11 h-11 sm:w-14 sm:h-14 rounded-xl sm:rounded-2xl flex items-center justify-center shrink-0 shadow-md group-hover:scale-105 transition-transform", color)}>
+      <Icon className="w-5 h-5 sm:w-7 sm:h-7 text-white" />
     </div>
   </div>
 );
@@ -138,9 +142,18 @@ export const Dashboard: React.FC = () => {
   const { config, saveLogo } = useSystemConfig();
   const [activeTab, setActiveTab] = useState('overview');
   const [reports, setReports] = useState<any[]>([]);
+  const [reportFetchLimit, setReportFetchLimit] = useState(150);
   const [wantedPersons, setWantedPersons] = useState<any[]>([]);
   const [notifications, setNotifications] = useState<any[]>([]);
-  const [isSidebarOpen, setIsSidebarOpen] = useState(true);
+  const [isSidebarOpen, setIsSidebarOpen] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
+  );
+  const selectTab = (tab: string) => {
+    setActiveTab(tab);
+    if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+      setIsSidebarOpen(false);
+    }
+  };
   const [showReportModal, setShowReportModal] = useState(false);
   const [selectedReport, setSelectedReport] = useState<any>(null);
   const [isUploading, setIsUploading] = useState(false);
@@ -206,6 +219,11 @@ export const Dashboard: React.FC = () => {
   const handleLogoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (!file.type.startsWith('image/') || file.type.toLowerCase().includes('svg')) {
+      alert('እባክዎ PNG፣ JPG ወይም WebP ፎቶ ብቻ ይምረጡ! / Please select a PNG, JPG, or WebP image.');
+      e.target.value = '';
+      return;
+    }
     try {
       setLogoUploading(true);
       setLogoSuccess(false);
@@ -320,11 +338,21 @@ export const Dashboard: React.FC = () => {
         updatedAt: new Date().toISOString(),
       };
       if (profile?.role === 'receptionist') {
+        const ha = editProfileData.hotelAddress;
+        const normalizedKebele = canonicalizeKebeleInput(ha.kebele);
+        if (isWeredaRequiredForAddress(ha) && !ha.wereda.trim()) {
+          alert('እባክዎ ወረዳውን ይምረጡ ወይም ይጻፉ / Please select or enter the Wereda');
+          return;
+        }
+        if (!normalizedKebele) {
+          alert('እባክዎ ቀበሌውን ይምረጡ ወይም ይጻፉ / Please select or enter the Kebele');
+          return;
+        }
         updatePayload.hotelName = editProfileData.hotelName.trim();
         updatePayload.hotelAddress = {
-          ...editProfileData.hotelAddress,
-          wereda: editProfileData.hotelAddress.wereda.trim(),
-          kebele: canonicalizeKebeleInput(editProfileData.hotelAddress.kebele),
+          ...ha,
+          wereda: ha.wereda.trim(),
+          kebele: normalizedKebele,
         };
       }
       await updateDoc(doc(db, 'users', user.uid), updatePayload);
@@ -361,7 +389,11 @@ export const Dashboard: React.FC = () => {
         where('receptionistUid', '==', user?.uid)
       );
     } else if (profile.role === 'regional_police') {
-      reportsQuery = query(collection(db, 'reports'));
+      reportsQuery = query(
+        collection(db, 'reports'),
+        orderBy('createdAt', 'desc'),
+        limit(reportFetchLimit)
+      );
     } else {
       // Zone/City/Wereda/Kebele Police - query by primary single-field scope to avoid composite index issues,
       // then enforce exact hierarchical address match (including wereda & kebele) on snapshot.
@@ -433,8 +465,7 @@ export const Dashboard: React.FC = () => {
       seenReportIdsRef.current = new Set(sortedData.map((r: any) => r.id));
 
       if (!isFirstLoad.current && newlyAdded.length > 0) {
-        const audio = new Audio('https://assets.mixkit.co/active_storage/sfx/2357/2357-preview.mp3');
-        audio.play().catch(e => console.log('Audio play failed:', e));
+        playAlertChime();
 
         if (profile.role !== 'receptionist') {
           const latestReport = newlyAdded[0];
@@ -474,7 +505,7 @@ export const Dashboard: React.FC = () => {
     });
 
     let unsubUsers = () => {};
-    if (['regional_police', 'zone_police', 'city_police', 'wereda_police', 'kebele_police'].includes(profile.role)) {
+    if (profile.role === 'regional_police') {
       unsubUsers = onSnapshot(query(collection(db, 'users')), (snapshot) => {
         const usersData = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
         setAllUsers(usersData);
@@ -482,6 +513,18 @@ export const Dashboard: React.FC = () => {
       }, (error) => {
         handleFirestoreError(error, OperationType.LIST, 'users');
       });
+    } else if (['zone_police', 'city_police', 'wereda_police', 'kebele_police'].includes(profile.role)) {
+      // Non-regional police only need receptionist/hotel directory entries in their scope, saving mobile bandwidth & protecting credentials
+      unsubUsers = onSnapshot(
+        query(collection(db, 'users'), where('role', '==', 'receptionist')),
+        (snapshot) => {
+          const usersData = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+          setAllUsers(usersData);
+        },
+        (error) => {
+          handleFirestoreError(error, OperationType.LIST, 'users');
+        }
+      );
     }
 
     let unsubPreUsers = () => {};
@@ -503,19 +546,24 @@ export const Dashboard: React.FC = () => {
         clearTimeout(toastTimerRef.current);
       }
     };
-  }, [profile, user]);
+  }, [profile, user, reportFetchLimit]);
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file || !user) return;
+    if (!file.type.startsWith('image/') || file.type.toLowerCase().includes('svg')) {
+      alert('እባክዎ ትክክለኛ የመታወቂያ ፎቶ (PNG/JPG/WebP) ይምረጡ! / Please choose a valid PNG/JPG/WebP photo.');
+      return;
+    }
 
     try {
       setIsUploading(true);
       
-      // Compress image heavily to fit in Firestore (target < 300KB)
+      // Lightweight mobile-friendly compression (< 160KB) to save bandwidth & speed up sync
       const options = {
-        maxSizeMB: 0.3,
-        maxWidthOrHeight: 800,
+        maxSizeMB: 0.16,
+        maxWidthOrHeight: 720,
+        initialQuality: 0.78,
         useWebWorker: true
       };
       const compressedFile = await imageCompression(file, options);
@@ -537,6 +585,10 @@ export const Dashboard: React.FC = () => {
 
   const handleAddReport = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!formData.idCardUrl) {
+      alert('እባክዎ የእንግዳውን መታወቂያ ፎቶ ያንሱ ወይም ይጫኑ! / Please upload the guest ID card photo.');
+      return;
+    }
     try {
       // Check for wanted match
       const isWanted = wantedPersons.some(p => 
@@ -568,6 +620,7 @@ export const Dashboard: React.FC = () => {
       });
     } catch (err) {
       console.error(err);
+      alert('ሪፖርቱን መላክ አልተቻለም። እባክዎ ኢንተርኔትዎን ያረጋግጡና በድጋሚ ይሞክሩ። / Could not submit report. Please check your connection and try again.');
     }
   };
 
@@ -631,7 +684,7 @@ export const Dashboard: React.FC = () => {
 
     return (
       <div className="space-y-6">
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 xl:grid-cols-5 gap-4">
+        <div className="grid grid-cols-2 lg:grid-cols-4 xl:grid-cols-5 gap-3 sm:gap-4">
           <StatCard 
             label="Total Reports / ጠቅላላ ሪፖርቶች" 
             value={<span className="tabular-nums">{reports.length}</span>} 
@@ -748,7 +801,7 @@ export const Dashboard: React.FC = () => {
               </div>
             </div>
 
-            <div className="h-80 w-full min-h-[320px]">
+            <div className="h-64 sm:h-80 w-full min-h-[250px]">
               <ResponsiveContainer width="100%" height="100%">
                 {chartType === 'area' ? (
                   <AreaChart data={chartData} margin={{ top: 10, right: 12, left: -12, bottom: 0 }}>
@@ -905,7 +958,59 @@ export const Dashboard: React.FC = () => {
               </button>
             )}
           </div>
-          <div className="overflow-x-auto scrollbar-hide touch-pan-x">
+          {/* Mobile Cards for Recent Activity (< md) */}
+          <div className="md:hidden divide-y divide-slate-100">
+            {reports.slice(0, 10).map((report) => (
+              <div key={report.id} className="p-4 space-y-3 hover:bg-amber-50/30 transition">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-center min-w-0">
+                    <div className={cn(
+                      "w-10 h-10 rounded-xl flex items-center justify-center mr-3 font-black text-white shadow-sm shrink-0",
+                      (report.isWantedMatch && profile?.role !== 'receptionist') ? "bg-rose-600" : "bg-slate-800"
+                    )}>
+                      {report.guestName?.[0] || 'G'}
+                    </div>
+                    <div className="min-w-0">
+                      <p className="font-extrabold text-slate-900 text-sm truncate">{report.guestName}</p>
+                      <p className="text-xs text-slate-500 font-semibold tabular-nums">{report.phoneNumber || 'No phone'}</p>
+                    </div>
+                  </div>
+                  {(report.isWantedMatch && profile?.role !== 'receptionist') ? (
+                    <span className="inline-flex items-center px-2 py-0.5 bg-rose-50 border border-rose-200 text-rose-700 text-[10px] font-extrabold rounded-full uppercase shrink-0">
+                      Wanted
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center px-2 py-0.5 bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px] font-extrabold rounded-full uppercase shrink-0">
+                      Clear
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center justify-between gap-2 text-xs text-slate-600">
+                  <div className="min-w-0">
+                    <p className="font-bold text-slate-800 truncate">{report.hotelName}</p>
+                    <p className="text-[11px] text-slate-400 truncate">{formatAddressSummary(report.hotelAddress)}</p>
+                  </div>
+                  <div className="text-right shrink-0 tabular-nums text-[11px] text-slate-500">
+                    <p className="font-semibold">{format(new Date(report.createdAt), 'MMM dd')}</p>
+                    <p>{format(new Date(report.createdAt), 'HH:mm')}</p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedReport(report);
+                    if (profile.role !== 'receptionist') markAsRead(report.id);
+                  }}
+                  className="w-full py-2 px-3 bg-slate-100 hover:bg-amber-50 text-slate-800 hover:text-amber-800 border border-slate-200 rounded-xl text-xs font-bold flex items-center justify-center transition"
+                >
+                  <Eye className="w-3.5 h-3.5 mr-1.5" />
+                  View Details / ዝርዝር እይ
+                </button>
+              </div>
+            ))}
+          </div>
+
+          <div className="hidden md:block overflow-x-auto scrollbar-hide touch-pan-x">
             <table className="w-full text-left border-collapse min-w-[800px]">
               <thead>
                 <tr className="bg-slate-950 text-slate-200 text-xs font-extrabold uppercase tracking-wider">
@@ -1322,7 +1427,7 @@ export const Dashboard: React.FC = () => {
                         </div>
 
                         <div className="text-right shrink-0">
-                          <a href={`tel:${u.phoneNumber}`} className="text-xs font-bold text-amber-700 hover:underline block">
+                          <a href={`tel:${sanitizePhoneHref(u.phoneNumber)}`} className="text-xs font-bold text-amber-700 hover:underline block">
                             {u.phoneNumber || 'No phone'}
                           </a>
                           {u.username && (
@@ -1443,7 +1548,7 @@ export const Dashboard: React.FC = () => {
                         </div>
 
                         <div className="text-right shrink-0">
-                          <a href={`tel:${u.phoneNumber}`} className="text-xs font-bold text-amber-700 hover:underline block">
+                          <a href={`tel:${sanitizePhoneHref(u.phoneNumber)}`} className="text-xs font-bold text-amber-700 hover:underline block">
                             {u.phoneNumber || 'No phone'}
                           </a>
                         </div>
@@ -1673,14 +1778,16 @@ export const Dashboard: React.FC = () => {
                               </div>
                             </div>
                             <div className="flex items-center space-x-1.5 shrink-0">
-                              <button 
-                                onClick={() => setSelectedHotelCredentials(hotel)}
-                                className="flex items-center justify-center px-2.5 py-1.5 rounded-xl bg-amber-50 text-amber-800 hover:bg-amber-100 border border-amber-200/60 text-[11px] font-extrabold transition active:scale-95 shadow-2xs"
-                                title="View Credentials / መረጃና የይለፍ ቃል"
-                              >
-                                <Key className="w-3.5 h-3.5 mr-1" />
-                                <span>መረጃ</span>
-                              </button>
+                              {profile?.role === 'regional_police' && (
+                                <button 
+                                  onClick={() => setSelectedHotelCredentials(hotel)}
+                                  className="flex items-center justify-center px-2.5 py-1.5 rounded-xl bg-amber-50 text-amber-800 hover:bg-amber-100 border border-amber-200/60 text-[11px] font-extrabold transition active:scale-95 shadow-2xs"
+                                  title="View Credentials / መረጃና የይለፍ ቃል"
+                                >
+                                  <Key className="w-3.5 h-3.5 mr-1" />
+                                  <span>መረጃ</span>
+                                </button>
+                              )}
                               <button 
                                 onClick={() => setSelectedHotelFolder(hotel)}
                                 className="flex items-center justify-center w-8 h-8 rounded-xl bg-amber-600 text-white hover:bg-amber-700 transition shadow-sm active:scale-95"
@@ -1742,7 +1849,7 @@ export const Dashboard: React.FC = () => {
           >
             <div>
               <div className="aspect-[4/3] bg-slate-900 relative overflow-hidden flex items-center justify-center">
-                {person.photoUrl ? (
+                {isSafeImageSrc(person.photoUrl) ? (
                   <img 
                     src={person.photoUrl} 
                     alt={person.fullName} 
@@ -2036,7 +2143,88 @@ export const Dashboard: React.FC = () => {
         </div>
 
         <div className="bg-white rounded-3xl border border-slate-200/90 shadow-sm overflow-hidden">
-          <div className="overflow-x-auto scrollbar-hide touch-pan-x">
+          {/* Mobile Guest Cards (< md) */}
+          <div className="md:hidden divide-y divide-slate-100">
+            {filteredReports.map((report) => (
+              <div key={report.id} className="p-4 space-y-3 hover:bg-amber-50/30 transition">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-center min-w-0">
+                    <div className={cn(
+                      "w-10 h-10 rounded-xl flex items-center justify-center mr-3 font-black text-white shadow-sm shrink-0",
+                      (report.isWantedMatch && profile?.role !== 'receptionist') ? "bg-rose-600" : "bg-slate-800"
+                    )}>
+                      {report.guestName?.[0] || 'G'}
+                    </div>
+                    <div className="min-w-0">
+                      <p className="font-extrabold text-slate-900 text-sm truncate">{report.guestName}</p>
+                      <p className="text-xs text-slate-500 font-semibold tabular-nums">{report.phoneNumber || 'No phone'}</p>
+                    </div>
+                  </div>
+                  {(report.isWantedMatch && profile?.role !== 'receptionist') ? (
+                    <span className="inline-flex items-center px-2 py-0.5 bg-rose-50 border border-rose-200 text-rose-700 text-[10px] font-extrabold rounded-full uppercase shrink-0">
+                      Wanted
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center px-2 py-0.5 bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px] font-extrabold rounded-full uppercase shrink-0">
+                      Clear
+                    </span>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-2 gap-2 bg-slate-50 rounded-xl p-2.5 border border-slate-100 text-xs">
+                  <div className="min-w-0">
+                    <span className="text-[10px] text-slate-400 font-bold uppercase block">ID Number</span>
+                    <span className="font-mono font-bold text-slate-800 truncate block tabular-nums">
+                      {report.idNumber || '—'}
+                    </span>
+                  </div>
+                  <div className="min-w-0 text-right tabular-nums">
+                    <span className="text-[10px] text-slate-400 font-bold uppercase block">Date</span>
+                    <span className="font-semibold text-slate-700">
+                      {format(new Date(report.createdAt), 'MMM dd, HH:mm')}
+                    </span>
+                  </div>
+                  <div className="col-span-2 min-w-0 pt-1 border-t border-slate-200/60">
+                    <span className="font-bold text-slate-800 truncate block">{report.hotelName}</span>
+                    <span className="text-[11px] text-slate-500 truncate block">{formatAddressSummary(report.hotelAddress)}</span>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedReport(report);
+                    if (profile.role !== 'receptionist') markAsRead(report.id);
+                  }}
+                  className="w-full py-2.5 px-3 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold flex items-center justify-center transition"
+                >
+                  <Eye className="w-4 h-4 mr-1.5 text-amber-400" />
+                  View Guest Details / ዝርዝር እይ
+                </button>
+              </div>
+            ))}
+            {filteredReports.length === 0 && (
+              <div className="px-6 py-10 text-center text-slate-400">
+                <FileText className="w-10 h-10 mx-auto mb-3 opacity-20" />
+                <p className="font-bold text-sm">
+                  {hasActiveReportFilters
+                    ? 'በዚህ መስፈርት የተመዘገበ እንግዳ አልተገኘም / No matching guest records found'
+                    : 'No reports found / ምንም ሪፖርት አልተገኘም'}
+                </p>
+                {hasActiveReportFilters && (
+                  <button
+                    type="button"
+                    onClick={clearReportFilters}
+                    className="mt-3 px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-bold transition"
+                  >
+                    Clear Filters / ማጣሪያውን አጽዳ
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div className="hidden md:block overflow-x-auto scrollbar-hide touch-pan-x">
             <table className="w-full text-left border-collapse min-w-[880px]">
               <thead>
                 <tr className="bg-slate-950 text-slate-200 text-xs font-extrabold uppercase tracking-wider">
@@ -2137,6 +2325,17 @@ export const Dashboard: React.FC = () => {
               </tbody>
             </table>
           </div>
+          {profile?.role === 'regional_police' && reports.length >= reportFetchLimit && (
+            <div className="p-4 border-t border-slate-100 bg-slate-50/60 flex justify-center">
+              <button
+                type="button"
+                onClick={() => setReportFetchLimit((prev) => prev + 150)}
+                className="px-5 py-2 rounded-xl bg-white hover:bg-amber-50 border border-slate-200 hover:border-amber-300 text-xs font-extrabold text-slate-700 transition shadow-2xs"
+              >
+                Load Older Reports / ተጨማሪ ሪፖርቶች ጫን
+              </button>
+            </div>
+          )}
         </div>
       </div>
     );
@@ -2229,7 +2428,8 @@ export const Dashboard: React.FC = () => {
                         })
                       }
                       theme="light"
-                      requireWereda={editProfileData.hotelAddress.city === 'አሶሳ ከተማ' || editProfileData.hotelAddress.locationType === 'zone'}
+                      requireWereda={isWeredaRequiredForAddress(editProfileData.hotelAddress)}
+                      requireKebele={true}
                     />
                   </div>
                 </>
@@ -2320,9 +2520,9 @@ export const Dashboard: React.FC = () => {
             {/* Logo Preview */}
             <div className="flex flex-col items-center justify-center p-6 bg-slate-50 rounded-2xl border-2 border-dashed border-slate-200">
               <div className="w-32 h-32 rounded-2xl bg-white shadow-sm border border-slate-200 flex items-center justify-center overflow-hidden p-2 relative group">
-                {config.logoUrl ? (
+                {isSafeImageSrc(config.logoUrl) ? (
                   <img
-                    src={config.logoUrl}
+                    src={config.logoUrl!}
                     alt="Official Logo"
                     className="w-full h-full object-contain"
                     referrerPolicy="no-referrer"
@@ -2368,7 +2568,7 @@ export const Dashboard: React.FC = () => {
                   <span>{logoUploading ? "በመጫን ላይ..." : "ሎጎ ከጋለሪ ምረጥ / Choose from Gallery"}</span>
                   <input
                     type="file"
-                    accept="image/*"
+                    accept="image/png,image/jpeg,image/webp,image/gif"
                     onChange={handleLogoUpload}
                     disabled={logoUploading}
                     className="hidden"
@@ -2827,14 +3027,14 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
               initial={{ x: -280 }}
               animate={{ x: 0 }}
               exit={{ x: -280 }}
-              className="fixed lg:relative z-50 w-72 h-screen bg-slate-950 border-r border-slate-800/80 flex flex-col shadow-2xl text-slate-200"
+              className="fixed lg:relative z-50 w-72 max-w-[85vw] h-[100dvh] bg-slate-950 border-r border-slate-800/80 flex flex-col shadow-2xl text-slate-200"
             >
-            <div className="p-6 border-b border-slate-800/80 bg-slate-950/60">
+            <div className="p-5 sm:p-6 border-b border-slate-800/80 bg-slate-950/60">
               <div className="flex items-center space-x-3 mb-2">
                 <div className="w-12 h-12 rounded-2xl bg-amber-500/15 border border-amber-400/30 flex items-center justify-center overflow-hidden shrink-0 shadow-inner">
-                  {config.logoUrl ? (
+                  {isSafeImageSrc(config.logoUrl) ? (
                     <img
-                      src={config.logoUrl}
+                      src={config.logoUrl!}
                       alt="Police Logo"
                       className="w-full h-full object-contain"
                       referrerPolicy="no-referrer"
@@ -2862,13 +3062,13 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                 icon={LayoutDashboard} 
                 label="Dashboard" 
                 active={activeTab === 'overview'} 
-                onClick={() => setActiveTab('overview')} 
+                onClick={() => selectTab('overview')} 
               />
               <SidebarItem 
                 icon={FileText} 
                 label="Reports / ሪፖርቶች" 
                 active={activeTab === 'reports'} 
-                onClick={() => setActiveTab('reports')} 
+                onClick={() => selectTab('reports')} 
                 badge={notifications.length > 0 ? notifications.length : undefined}
               />
               {profile?.role !== 'receptionist' && (
@@ -2878,14 +3078,14 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                       icon={Users} 
                       label="User Management / ተጠቃሚዎች" 
                       active={activeTab === 'users'} 
-                      onClick={() => setActiveTab('users')} 
+                      onClick={() => selectTab('users')} 
                     />
                   )}
                   <SidebarItem 
                     icon={Building2} 
                     label="Hotel Directory / ሆቴሎች" 
                     active={activeTab === 'hotels'} 
-                    onClick={() => setActiveTab('hotels')} 
+                    onClick={() => selectTab('hotels')} 
                   />
                 </>
               )}
@@ -2894,20 +3094,20 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                   icon={ShieldAlert} 
                   label="Wanted List / ተፈላጊዎች" 
                   active={activeTab === 'wanted'} 
-                  onClick={() => setActiveTab('wanted')} 
+                  onClick={() => selectTab('wanted')} 
                 />
               )}
               <SidebarItem 
                 icon={BookOpen} 
                 label="Manual / መመሪያ" 
                 active={activeTab === 'manual'} 
-                onClick={() => setActiveTab('manual')} 
+                onClick={() => selectTab('manual')} 
               />
               <SidebarItem 
                 icon={Settings} 
                 label="Settings / ሴቲንግ" 
                 active={activeTab === 'settings'} 
-                onClick={() => setActiveTab('settings')} 
+                onClick={() => selectTab('settings')} 
               />
 
               {/* Official YouTube Channel Sidebar Link */}
@@ -2956,19 +3156,19 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
       </AnimatePresence>
 
       {/* Main Content */}
-      <main className="flex-1 flex flex-col h-screen overflow-hidden bg-slate-100/60">
+      <main className="flex-1 flex flex-col h-[100dvh] overflow-hidden bg-slate-100/60 min-w-0">
         {/* Header */}
-        <header className="h-20 bg-white/95 backdrop-blur-md border-b border-slate-200/90 px-6 md:px-8 flex items-center justify-between shrink-0 shadow-xs z-20">
-          <div className="flex items-center space-x-3">
+        <header className="h-16 sm:h-20 bg-white/95 backdrop-blur-md border-b border-slate-200/90 px-3 sm:px-6 md:px-8 flex items-center justify-between gap-2 shrink-0 shadow-xs z-20">
+          <div className="flex items-center space-x-2.5 sm:space-x-3 min-w-0">
             <button 
               onClick={() => setIsSidebarOpen(!isSidebarOpen)}
-              className="p-2.5 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-xl transition border border-slate-200/80 shadow-2xs active:scale-[0.98]"
+              className="p-2.5 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-xl transition border border-slate-200/80 shadow-2xs active:scale-[0.98] shrink-0"
               title="Toggle Menu"
             >
               {isSidebarOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
             </button>
-            <div>
-              <h2 className="text-lg md:text-xl font-extrabold text-slate-900 capitalize tracking-tight flex items-center">
+            <div className="min-w-0">
+              <h2 className="text-sm sm:text-lg md:text-xl font-extrabold text-slate-900 capitalize tracking-tight truncate">
                 {activeTab === 'overview' && 'Dashboard Overview / አጠቃላይ እይታ'}
                 {activeTab === 'reports' && 'Guest Reports / የእንግዶች ሪፖርቶች'}
                 {activeTab === 'users' && 'User Management / የተጠቃሚዎች መቆጣጠሪያ'}
@@ -3147,16 +3347,16 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
             <div className="mb-6 bg-gradient-to-r from-slate-950 via-slate-900 to-amber-950 rounded-3xl p-5 md:p-7 text-white shadow-xl border border-amber-500/30 flex flex-col md:flex-row items-center justify-between gap-5 relative overflow-hidden">
               <div className="absolute right-0 top-0 w-96 h-full bg-gradient-to-l from-amber-500/10 to-transparent pointer-events-none" />
               <div className="flex items-center space-x-4 relative z-10">
-                <div className="w-16 h-16 rounded-2xl bg-amber-500/20 border-2 border-amber-400/40 flex items-center justify-center overflow-hidden shrink-0 shadow-lg">
-                  {config.logoUrl ? (
+                <div className="w-14 h-14 sm:w-16 sm:h-16 rounded-2xl bg-amber-500/20 border-2 border-amber-400/40 flex items-center justify-center overflow-hidden shrink-0 shadow-lg">
+                  {isSafeImageSrc(config.logoUrl) ? (
                     <img
-                      src={config.logoUrl}
+                      src={config.logoUrl!}
                       alt="Official Police Logo"
                       className="w-full h-full object-contain"
                       referrerPolicy="no-referrer"
                     />
                   ) : (
-                    <Shield className="w-9 h-9 text-amber-400" />
+                    <Shield className="w-8 h-8 sm:w-9 sm:h-9 text-amber-400" />
                   )}
                 </div>
                 <div>
@@ -3342,13 +3542,13 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
               exit={{ opacity: 0, scale: 0.95, y: 20 }}
               className="relative w-full max-w-2xl bg-white rounded-2xl shadow-2xl overflow-hidden max-h-[90vh] flex flex-col"
             >
-              <div className="p-6 border-b border-slate-100 flex items-center justify-between shrink-0">
-                <h3 className="text-xl font-bold text-slate-800">New Guest Registration / አዲስ እንግዳ መመዝገቢያ</h3>
-                <button onClick={() => setShowReportModal(false)} className="p-2 hover:bg-slate-50 rounded-lg">
-                  <X className="w-6 h-6 text-slate-400" />
+              <div className="p-4 sm:p-6 border-b border-slate-100 flex items-center justify-between shrink-0 gap-2">
+                <h3 className="text-base sm:text-xl font-bold text-slate-800 truncate">New Guest Registration / አዲስ እንግዳ መመዝገቢያ</h3>
+                <button onClick={() => setShowReportModal(false)} className="p-2 hover:bg-slate-50 rounded-lg shrink-0">
+                  <X className="w-5 h-5 sm:w-6 sm:h-6 text-slate-400" />
                 </button>
               </div>
-              <form onSubmit={handleAddReport} className="p-6 space-y-4 overflow-y-auto flex-1 touch-pan-y">
+              <form onSubmit={handleAddReport} className="p-4 sm:p-6 space-y-4 overflow-y-auto flex-1 touch-pan-y">
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   <div className="space-y-1">
                     <label className="text-xs font-bold text-slate-500 uppercase">Guest Name / የእንግዳ ስም</label>
@@ -3423,7 +3623,7 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                 <div className="space-y-2">
                   <label className="text-xs font-bold text-slate-500 uppercase">ID Card Photo / የመታወቂያ ፎቶ</label>
                   <div className="flex flex-col items-center justify-center border-2 border-dashed border-slate-200 rounded-2xl p-6 bg-slate-50 hover:bg-slate-100 transition-all group relative overflow-hidden">
-                    {formData.idCardUrl ? (
+                    {isSafeImageSrc(formData.idCardUrl) ? (
                       <div className="relative w-full aspect-video rounded-xl overflow-hidden">
                         <img 
                           src={formData.idCardUrl} 
@@ -3520,15 +3720,15 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
               exit={{ opacity: 0, scale: 0.95, y: 20 }}
               className="relative w-full max-w-lg bg-white rounded-2xl shadow-2xl overflow-hidden max-h-[90vh] flex flex-col"
             >
-              <div className="p-6 border-b border-slate-100 flex items-center justify-between shrink-0">
-                <h3 className="text-xl font-bold text-slate-800">
+              <div className="p-4 sm:p-6 border-b border-slate-100 flex items-center justify-between shrink-0 gap-2">
+                <h3 className="text-base sm:text-xl font-bold text-slate-800 truncate">
                   {editingWantedId ? 'Edit Wanted Person / ተፈላጊን ቀይር' : 'Add Wanted Person / ተፈላጊ ጨምር'}
                 </h3>
-                <button onClick={() => setShowWantedModal(false)} className="p-2 hover:bg-slate-50 rounded-lg">
-                  <X className="w-6 h-6 text-slate-400" />
+                <button onClick={() => setShowWantedModal(false)} className="p-2 hover:bg-slate-50 rounded-lg shrink-0">
+                  <X className="w-5 h-5 sm:w-6 sm:h-6 text-slate-400" />
                 </button>
               </div>
-              <form onSubmit={handleAddWanted} className="p-6 space-y-4 overflow-y-auto flex-1 touch-pan-y">
+              <form onSubmit={handleAddWanted} className="p-4 sm:p-6 space-y-4 overflow-y-auto flex-1 touch-pan-y">
                 <div className="space-y-1">
                   <label className="text-xs font-bold text-slate-500 uppercase">Full Name / ሙሉ ስም</label>
                   <input 
@@ -3552,8 +3752,8 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                 </div>
                 <div className="space-y-1">
                   <label className="text-xs font-bold text-slate-500 uppercase">Photo / ፎቶ</label>
-                  <div className="flex flex-col items-center justify-center border-2 border-dashed border-slate-200 rounded-2xl p-6 bg-slate-50 hover:bg-slate-100 transition-all group relative overflow-hidden">
-                    {wantedFormData.photoUrl ? (
+                  <div className="flex flex-col items-center justify-center border-2 border-dashed border-slate-200 rounded-2xl p-4 sm:p-6 bg-slate-50 hover:bg-slate-100 transition-all group relative overflow-hidden">
+                    {isSafeImageSrc(wantedFormData.photoUrl) ? (
                       <div className="relative w-full aspect-square rounded-xl overflow-hidden">
                         <img 
                           src={wantedFormData.photoUrl} 
@@ -3593,13 +3793,18 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                               onChange={async (e) => {
                                 const file = e.target.files?.[0];
                                 if (!file || !user) return;
+                                if (!file.type.startsWith('image/') || file.type.toLowerCase().includes('svg')) {
+                                  alert('እባክዎ ትክክለኛ ፎቶ (PNG/JPG/WebP) ይምረጡ! / Please choose a valid PNG/JPG/WebP image.');
+                                  return;
+                                }
                                 try {
                                   setIsUploading(true);
                                   
-                                  // Compress image
+                                  // Lightweight mobile-friendly compression
                                   const options = {
-                                    maxSizeMB: 0.3,
-                                    maxWidthOrHeight: 800,
+                                    maxSizeMB: 0.18,
+                                    maxWidthOrHeight: 720,
+                                    initialQuality: 0.78,
                                     useWebWorker: true
                                   };
                                   const compressedFile = await imageCompression(file, options);
@@ -3663,16 +3868,16 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
               exit={{ opacity: 0, scale: 0.95, y: 20 }}
               className="relative w-full max-w-xl bg-white rounded-2xl shadow-2xl overflow-hidden max-h-[92vh] flex flex-col"
             >
-              <div className="p-6 border-b border-slate-100 flex items-center justify-between shrink-0 bg-slate-950 text-white">
-                <div>
-                  <h3 className="text-lg font-extrabold text-white">የፖሊስ ተጠቃሚ መመዝገቢያ / Register Police User</h3>
-                  <p className="text-xs text-amber-300 font-medium mt-0.5">ዩዘርኔም፣ ፓስዎርድና የስራ አድራሻ በመምረጥ ቀጥታ አካውንት ይክፈቱ</p>
+              <div className="p-4 sm:p-6 border-b border-slate-100 flex items-center justify-between shrink-0 bg-slate-950 text-white gap-2">
+                <div className="min-w-0">
+                  <h3 className="text-base sm:text-lg font-extrabold text-white truncate">የፖሊስ ተጠቃሚ መመዝገቢያ / Register Police User</h3>
+                  <p className="text-[11px] sm:text-xs text-amber-300 font-medium mt-0.5 truncate">ዩዘርኔም፣ ፓስዎርድና የስራ አድራሻ በመምረጥ ቀጥታ አካውንት ይክፈቱ</p>
                 </div>
-                <button onClick={() => setShowUserModal(false)} className="p-2 hover:bg-white/10 rounded-lg text-slate-300">
-                  <X className="w-6 h-6" />
+                <button onClick={() => setShowUserModal(false)} className="p-2 hover:bg-white/10 rounded-lg text-slate-300 shrink-0">
+                  <X className="w-5 h-5 sm:w-6 sm:h-6" />
                 </button>
               </div>
-              <form onSubmit={handleRegisterPolice} className="p-6 space-y-4 overflow-y-auto flex-1 touch-pan-y">
+              <form onSubmit={handleRegisterPolice} className="p-4 sm:p-6 space-y-4 overflow-y-auto flex-1 touch-pan-y">
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div className="space-y-1">
                     <label className="text-xs font-bold text-slate-600 uppercase">Full Name / ሙሉ ስም *</label>
@@ -3726,19 +3931,21 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                         )}
                       >
                         {userFormData.jurisdiction.locationType === 'zone'
-                          ? 'የዞን ፖሊስ (Zone)'
+                          ? (isSpecialWeredaZone(userFormData.jurisdiction.zone)
+                            ? 'የልዩ ወረዳ ፖሊስ (Special Wereda)'
+                            : 'የዞን ፖሊስ (Zone)')
                           : 'የከተማ ፖሊስ (City)'}
                         <span className="block text-[10px] font-medium opacity-85 mt-0.5">
-                          ሙሉ ከተማ / ዞን
+                          {isSpecialWeredaZone(userFormData.jurisdiction.zone)
+                            ? 'ሙሉ ልዩ ወረዳ'
+                            : 'ሙሉ ከተማ / ዞን'}
                         </span>
                       </button>
 
                       <button
                         type="button"
                         onClick={() => {
-                          const hasWeredas =
-                            userFormData.jurisdiction.locationType === 'zone' ||
-                            Boolean(getCityConfig(userFormData.jurisdiction.city)?.hasWeredas);
+                          const hasWeredas = isWeredaRequiredForAddress(userFormData.jurisdiction);
                           setUserFormData({
                             ...userFormData,
                             role: hasWeredas ? 'wereda_police' : 'kebele_police',
@@ -3748,25 +3955,20 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                             }
                           });
                         }}
-                        disabled={
-                          userFormData.jurisdiction.locationType === 'city_admin' &&
-                          !getCityConfig(userFormData.jurisdiction.city)?.hasWeredas
-                        }
+                        disabled={!isWeredaRequiredForAddress(userFormData.jurisdiction)}
                         className={cn(
                           "py-2.5 px-3 rounded-xl border text-xs font-bold transition text-left",
                           userFormData.role === 'wereda_police'
                             ? "bg-amber-600 text-white border-amber-600 shadow-sm"
                             : "bg-white text-slate-700 border-slate-200 hover:border-amber-300",
-                          userFormData.jurisdiction.locationType === 'city_admin' &&
-                            !getCityConfig(userFormData.jurisdiction.city)?.hasWeredas &&
+                          !isWeredaRequiredForAddress(userFormData.jurisdiction) &&
                             "opacity-45 cursor-not-allowed"
                         )}
                       >
                         የወረዳ ፖሊስ (Wereda)
                         <span className="block text-[10px] font-medium opacity-85 mt-0.5">
-                          {userFormData.jurisdiction.locationType === 'city_admin' &&
-                          !getCityConfig(userFormData.jurisdiction.city)?.hasWeredas
-                            ? 'ወረዳ የለውም'
+                          {!isWeredaRequiredForAddress(userFormData.jurisdiction)
+                            ? (isSpecialWeredaZone(userFormData.jurisdiction.zone) ? 'ራሱ ልዩ ወረዳ ነው' : 'ወረዳ የለውም')
                             : 'በተመረጠው ወረዳ ብቻ'}
                         </span>
                       </button>
@@ -3798,9 +4000,7 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                     value={userFormData.jurisdiction}
                     onChange={(nextAddr) => {
                       let nextRole = userFormData.role;
-                      const nextHasWeredas =
-                        nextAddr.locationType === 'zone' ||
-                        Boolean(getCityConfig(nextAddr.city)?.hasWeredas);
+                      const nextHasWeredas = isWeredaRequiredForAddress(nextAddr);
 
                       if (nextRole === 'city_police' || nextRole === 'zone_police') {
                         nextRole = nextAddr.locationType === 'zone' ? 'zone_police' : 'city_police';
@@ -3819,8 +4019,7 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                     hideKebele={userFormData.role === 'wereda_police'}
                     requireWereda={
                       (userFormData.role === 'wereda_police' || userFormData.role === 'kebele_police') &&
-                      (userFormData.jurisdiction.locationType === 'zone' ||
-                        Boolean(getCityConfig(userFormData.jurisdiction.city)?.hasWeredas))
+                      isWeredaRequiredForAddress(userFormData.jurisdiction)
                     }
                     requireKebele={userFormData.role === 'kebele_police'}
                   />
@@ -3908,12 +4107,12 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
               exit={{ opacity: 0, scale: 0.95, y: 20 }}
               className="relative w-full max-w-2xl bg-white rounded-2xl shadow-2xl overflow-hidden max-h-[90vh] flex flex-col"
             >
-              <div className="p-6 border-b border-slate-100 flex items-center justify-between bg-slate-50 shrink-0">
-                <div className="flex items-center space-x-3">
+              <div className="p-4 sm:p-6 border-b border-slate-100 flex items-center justify-between bg-slate-50 shrink-0 gap-2">
+                <div className="flex items-center space-x-3 min-w-0">
                   <div className="w-10 h-10 rounded-xl bg-amber-500/10 border border-amber-500/20 flex items-center justify-center overflow-hidden shrink-0">
-                    {config.logoUrl ? (
+                    {isSafeImageSrc(config.logoUrl) ? (
                       <img
-                        src={config.logoUrl}
+                        src={config.logoUrl!}
                         alt="Police Logo"
                         className="w-full h-full object-contain"
                         referrerPolicy="no-referrer"
@@ -3922,9 +4121,9 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                       <Shield className="w-6 h-6 text-amber-600" />
                     )}
                   </div>
-                  <div>
-                    <h3 className="text-lg font-bold text-slate-800">የእንግዳ መረጃ ዝርዝር / Guest Details</h3>
-                    <p className="text-[11px] text-slate-500 font-medium">ቤንሻንጉል ጉሙዝ ክልል ፖሊስ ኮሚሽን • Report ID: {selectedReport.id}</p>
+                  <div className="min-w-0">
+                    <h3 className="text-base sm:text-lg font-bold text-slate-800 truncate">የእንግዳ መረጃ ዝርዝር / Guest Details</h3>
+                    <p className="text-[11px] text-slate-500 font-medium truncate">ቤንሻንጉል ጉሙዝ ክልል ፖሊስ ኮሚሽን • Report ID: {selectedReport.id}</p>
                   </div>
                 </div>
                 <div className="flex items-center space-x-2 no-print">
@@ -3972,8 +4171,11 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                 </div>
                 <div className="space-y-6">
                   <h4 className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-3">ID Document / መታወቂያ</h4>
-                  <div className="aspect-[4/3] bg-slate-100 rounded-2xl border-2 border-dashed border-slate-200 flex items-center justify-center overflow-hidden group relative">
-                    {selectedReport.idCardUrl ? (
+                  <div
+                    className="aspect-[4/3] bg-slate-100 rounded-2xl border-2 border-dashed border-slate-200 flex items-center justify-center overflow-hidden group relative cursor-pointer"
+                    onClick={() => isSafeImageSrc(selectedReport.idCardUrl) && setEnlargedImage(selectedReport.idCardUrl)}
+                  >
+                    {isSafeImageSrc(selectedReport.idCardUrl) ? (
                       <img 
                         src={selectedReport.idCardUrl} 
                         alt="ID Card" 
@@ -3986,15 +4188,21 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                         <p className="text-xs text-slate-400">No ID photo uploaded</p>
                       </div>
                     )}
-                    <div className="absolute inset-0 bg-slate-900/40 opacity-0 group-hover:opacity-100 transition flex items-center justify-center">
-                      <button 
-                        onClick={() => setEnlargedImage(selectedReport.idCardUrl)}
-                        className="px-4 py-2 bg-white text-slate-900 rounded-lg font-bold text-sm shadow-xl flex items-center"
-                      >
-                        <ZoomIn className="w-4 h-4 mr-2" />
-                        View Full Size
-                      </button>
-                    </div>
+                    {isSafeImageSrc(selectedReport.idCardUrl) && (
+                      <div className="absolute inset-x-0 bottom-3 flex justify-center md:inset-0 md:bottom-0 md:bg-slate-900/40 md:opacity-0 md:group-hover:opacity-100 transition md:items-center">
+                        <button 
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setEnlargedImage(selectedReport.idCardUrl);
+                          }}
+                          className="px-4 py-2 bg-white/95 text-slate-900 rounded-xl font-bold text-xs sm:text-sm shadow-xl flex items-center"
+                        >
+                          <ZoomIn className="w-4 h-4 mr-2" />
+                          View Full Size
+                        </button>
+                      </div>
+                    )}
                   </div>
                   {selectedReport.isWantedMatch && profile?.role !== 'receptionist' && (
                     <div className="p-4 bg-red-50 border border-red-100 rounded-2xl flex items-start">
@@ -4034,16 +4242,16 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
               className="relative w-full max-w-lg bg-white rounded-3xl shadow-2xl overflow-hidden max-h-[92vh] flex flex-col border border-slate-200"
             >
               {/* Modal Header */}
-              <div className="p-6 border-b border-slate-100 bg-gradient-to-r from-slate-950 via-slate-900 to-amber-950 text-white flex items-center justify-between shrink-0">
-                <div className="flex items-center space-x-3">
-                  <div className="w-12 h-12 rounded-2xl bg-amber-500/20 border border-amber-400/30 flex items-center justify-center text-amber-400">
-                    <Key className="w-6 h-6" />
+              <div className="p-4 sm:p-6 border-b border-slate-100 bg-gradient-to-r from-slate-950 via-slate-900 to-amber-950 text-white flex items-center justify-between shrink-0 gap-2">
+                <div className="flex items-center space-x-3 min-w-0">
+                  <div className="w-10 h-10 sm:w-12 sm:h-12 rounded-2xl bg-amber-500/20 border border-amber-400/30 flex items-center justify-center text-amber-400 shrink-0">
+                    <Key className="w-5 h-5 sm:w-6 sm:h-6" />
                   </div>
-                  <div>
-                    <h3 className="text-lg font-bold text-white">
+                  <div className="min-w-0">
+                    <h3 className="text-base sm:text-lg font-bold text-white truncate">
                       {selectedHotelCredentials.role === 'receptionist' ? 'የሆቴል መረጃና የይለፍ ቃል' : 'የፖሊስ አባል መረጃና የይለፍ ቃል'}
                     </h3>
-                    <p className="text-xs text-amber-200/80">Account Credentials & Access Recovery</p>
+                    <p className="text-[11px] sm:text-xs text-amber-200/80 truncate">Account Credentials & Access Recovery</p>
                   </div>
                 </div>
                 <button 
@@ -4052,13 +4260,13 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                     setEditingPasswordMode(false);
                     setNewPasswordInput('');
                   }} 
-                  className="p-2 hover:bg-white/10 rounded-xl text-white/80 hover:text-white transition"
+                  className="p-2 hover:bg-white/10 rounded-xl text-white/80 hover:text-white transition shrink-0"
                 >
-                  <X className="w-6 h-6" />
+                  <X className="w-5 h-5 sm:w-6 sm:h-6" />
                 </button>
               </div>
 
-              <div className="p-6 space-y-6 overflow-y-auto flex-1 touch-pan-y custom-scrollbar">
+              <div className="p-4 sm:p-6 space-y-5 overflow-y-auto flex-1 touch-pan-y custom-scrollbar">
                 {/* Admin Notice */}
                 <div className="bg-amber-50 border border-amber-200/80 rounded-2xl p-4 text-xs text-amber-950 space-y-1">
                   <p className="font-bold flex items-center text-amber-900">
@@ -4097,7 +4305,7 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
 
                   <div className="flex justify-between items-center text-xs pb-2 border-b border-slate-200/60">
                     <span className="text-slate-500 font-bold">ስልክ ቁጥር:</span>
-                    <a href={`tel:${selectedHotelCredentials.phoneNumber}`} className="font-bold text-amber-700 hover:underline">
+                    <a href={`tel:${sanitizePhoneHref(selectedHotelCredentials.phoneNumber)}`} className="font-bold text-amber-700 hover:underline">
                       {selectedHotelCredentials.phoneNumber || 'ያልተሞላ'}
                     </a>
                   </div>
@@ -4235,18 +4443,25 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                     <h4 className="text-xs font-bold text-slate-500 uppercase tracking-widest mb-2">
                       የንግድ ፈቃድ / መመዝገቢያ ሰነድ (Trade License)
                     </h4>
-                    {selectedHotelCredentials.tradeLicenseUrl ? (
-                      <div className="relative rounded-2xl border border-slate-200 overflow-hidden bg-slate-50 group">
+                    {isSafeImageSrc(selectedHotelCredentials.tradeLicenseUrl) ? (
+                      <div
+                        className="relative rounded-2xl border border-slate-200 overflow-hidden bg-slate-50 group cursor-pointer"
+                        onClick={() => setEnlargedImage(selectedHotelCredentials.tradeLicenseUrl)}
+                      >
                         <img 
                           src={selectedHotelCredentials.tradeLicenseUrl} 
                           alt="Trade License" 
                           className="w-full h-48 object-cover"
                           referrerPolicy="no-referrer"
                         />
-                        <div className="absolute inset-0 bg-slate-900/40 opacity-0 group-hover:opacity-100 transition flex items-center justify-center space-x-2">
+                        <div className="absolute inset-x-0 bottom-3 flex justify-center md:inset-0 md:bottom-0 md:bg-slate-900/40 md:opacity-0 md:group-hover:opacity-100 transition md:items-center">
                           <button
-                            onClick={() => setEnlargedImage(selectedHotelCredentials.tradeLicenseUrl)}
-                            className="px-4 py-2 bg-white text-slate-900 font-bold text-xs rounded-xl shadow-lg flex items-center"
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setEnlargedImage(selectedHotelCredentials.tradeLicenseUrl);
+                            }}
+                            className="px-4 py-2 bg-white/95 text-slate-900 font-bold text-xs rounded-xl shadow-lg flex items-center"
                           >
                             <ZoomIn className="w-4 h-4 mr-1" />
                             ሙሉ መጠን እይ (Full Preview)
@@ -4282,7 +4497,7 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
 
       {/* Image Enlargement Modal */}
       <AnimatePresence>
-        {enlargedImage && (
+        {isSafeImageSrc(enlargedImage) && (
           <motion.div 
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
@@ -4299,7 +4514,7 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
             <motion.img 
               initial={{ scale: 0.9 }}
               animate={{ scale: 1 }}
-              src={enlargedImage} 
+              src={enlargedImage!} 
               alt="Enlarged ID" 
               className="max-w-full max-h-full object-contain rounded-lg shadow-2xl"
               referrerPolicy="no-referrer"

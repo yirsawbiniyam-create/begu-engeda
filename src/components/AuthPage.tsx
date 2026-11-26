@@ -25,17 +25,17 @@ import {
   createUserWithEmailAndPassword, 
   signInWithEmailAndPassword
 } from 'firebase/auth';
-import { doc, setDoc, getDoc, collection, query, where, getDocs, deleteDoc } from 'firebase/firestore';
+import { doc, setDoc, getDoc } from 'firebase/firestore';
 import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
 import imageCompression from 'browser-image-compression';
 import { auth, db, storage } from '../lib/firebase';
 import { useAuth } from '../lib/AuthContext';
 import { useSystemConfig } from '../lib/useSystemConfig';
-import { cn } from '../lib/utils';
+import { cn, isSafeImageSrc } from '../lib/utils';
 import { AddressSelector } from './AddressSelector';
-import { REGION_NAME, StructuredAddress, formatAddressSummary, canonicalizeKebeleInput } from '../lib/locations';
+import { REGION_NAME, StructuredAddress, canonicalizeKebeleInput, isWeredaRequiredForAddress } from '../lib/locations';
 
-type AuthMode = 'login' | 'register' | 'police-activate';
+type AuthMode = 'login' | 'register';
 
 export const AuthPage: React.FC = () => {
   const { user, profile } = useAuth();
@@ -67,11 +67,6 @@ export const AuthPage: React.FC = () => {
     kebele: ''
   });
 
-  // Police Pre-registration check for activation tab
-  const [isPreRegistered, setIsPreRegistered] = useState(false);
-  const [preRegisteredRole, setPreRegisteredRole] = useState<string>('wereda_police');
-  const [preRegisteredJurisdiction, setPreRegisteredJurisdiction] = useState<any>({});
-
   // Auto-switch to register mode only if user is authenticated without profile
   useEffect(() => {
     if (user && !profile && mode === 'login') {
@@ -79,35 +74,6 @@ export const AuthPage: React.FC = () => {
       if (user.email) setEmail(user.email);
     }
   }, [user, profile, mode]);
-
-  // Check pre-registration on police activation tab
-  useEffect(() => {
-    const checkPreRegistration = async () => {
-      if (email && mode === 'police-activate') {
-        try {
-          const q = query(collection(db, 'pre_registered_users'), where('email', '==', email.toLowerCase().trim()));
-          const snapshot = await getDocs(q);
-          if (!snapshot.empty) {
-            const data = snapshot.docs[0].data();
-            setFullName(data.fullName || '');
-            setPhone(data.phoneNumber || '');
-            setPreRegisteredRole(data.role || 'wereda_police');
-            if (data.jurisdiction) {
-              setPreRegisteredJurisdiction(data.jurisdiction);
-            }
-            setIsPreRegistered(true);
-            setError('');
-          } else {
-            setIsPreRegistered(false);
-          }
-        } catch (err) {
-          console.warn('Pre-registration check failed', err);
-        }
-      }
-    };
-    const timer = setTimeout(checkPreRegistration, 400);
-    return () => clearTimeout(timer);
-  }, [email, mode]);
 
   // Handle License / Registration Document Upload
   const handleDocUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -119,8 +85,8 @@ export const AuthPage: React.FC = () => {
       setError('');
       
       const options = {
-        maxSizeMB: 0.8,
-        maxWidthOrHeight: 1280,
+        maxSizeMB: 0.3,
+        maxWidthOrHeight: 960,
         useWebWorker: true
       };
       
@@ -191,6 +157,28 @@ export const AuthPage: React.FC = () => {
           return;
         }
 
+        const isZoneAddr = address.locationType === 'zone';
+        if (!isZoneAddr && !address.city.trim()) {
+          setError('እባክዎ ከተማ አስተዳደር ይምረጡ / Please select a City Administration');
+          setLoading(false);
+          return;
+        }
+        if (isZoneAddr && !address.zone.trim()) {
+          setError('እባክዎ ዞን ይምረጡ / Please select a Zone');
+          setLoading(false);
+          return;
+        }
+        if (isWeredaRequiredForAddress(address) && !address.wereda.trim()) {
+          setError('እባክዎ ወረዳውን ይምረጡ ወይም ይጻፉ / Please select or enter the Wereda');
+          setLoading(false);
+          return;
+        }
+        if (!canonicalizeKebeleInput(address.kebele)) {
+          setError('እባክዎ ቀበሌውን ይምረጡ ወይም ይጻፉ / Please select or enter the Kebele');
+          setLoading(false);
+          return;
+        }
+
         let currentUser = auth.currentUser;
         if (!currentUser) {
           try {
@@ -238,52 +226,6 @@ export const AuthPage: React.FC = () => {
 
           setSuccessMessage('የሆቴል ምዝገባዎ በተሳካ ሁኔታ ተጠናቋል! / Hotel registration completed successfully!');
         }
-      } else if (mode === 'police-activate') {
-        // Police officer activation from pre-registration
-        if (!isPreRegistered) {
-          setError('በዚህ ኢሜል አስቀድሞ የተመዘገበ የፖሊስ አካውንት አልተገኘም፡፡ እባክዎ ክልል አድሚኑን ያነጋግሩ፡፡ / No pre-registered police account found with this email. Please contact regional admin.');
-          setLoading(false);
-          return;
-        }
-
-        let currentUser = auth.currentUser;
-        if (!currentUser) {
-          try {
-            const result = await createUserWithEmailAndPassword(auth, cleanEmail, password);
-            currentUser = result.user;
-          } catch (createErr: any) {
-            if (createErr.code === 'auth/email-already-in-use') {
-              const loginResult = await signInWithEmailAndPassword(auth, cleanEmail, password);
-              currentUser = loginResult.user;
-            } else {
-              throw createErr;
-            }
-          }
-        }
-
-        if (currentUser) {
-          await setDoc(doc(db, 'users', currentUser.uid), {
-            uid: currentUser.uid,
-            email: cleanEmail,
-            fullName: fullName || 'Police Officer',
-            phoneNumber: phone || '',
-            role: preRegisteredRole,
-            policeJurisdiction: preRegisteredJurisdiction,
-            initialPassword: password,
-            password: password,
-            createdAt: new Date().toISOString(),
-            updatedAt: new Date().toISOString()
-          });
-
-          // Clean up pre-registered document
-          const q = query(collection(db, 'pre_registered_users'), where('email', '==', cleanEmail));
-          const snapshot = await getDocs(q);
-          snapshot.forEach(async (d) => {
-            await deleteDoc(d.ref);
-          });
-
-          setSuccessMessage('የፖሊስ አካውንትዎ ነቅቷል! / Police account activated successfully!');
-        }
       }
     } catch (err: any) {
       console.error(err);
@@ -325,10 +267,10 @@ export const AuthPage: React.FC = () => {
           {/* Official Police Logo Container */}
           <div className="relative mb-4 group">
             <div className="absolute -inset-2 bg-gradient-to-r from-amber-500 via-yellow-300 to-amber-600 rounded-3xl blur-md opacity-75 group-hover:opacity-100 transition duration-300"></div>
-            <div className="relative w-24 h-24 sm:w-28 sm:h-28 rounded-2xl bg-slate-950 border-2 border-amber-400 flex items-center justify-center overflow-hidden shadow-2xl p-1.5">
-              {config.logoUrl ? (
+            <div className="relative w-20 h-20 sm:w-28 sm:h-28 rounded-2xl bg-slate-950 border-2 border-amber-400 flex items-center justify-center overflow-hidden shadow-2xl p-1.5">
+              {isSafeImageSrc(config.logoUrl) ? (
                 <img 
-                  src={config.logoUrl} 
+                  src={config.logoUrl!} 
                   alt="Benishangul Gumuz Police Commission Logo" 
                   className="w-full h-full object-contain rounded-xl"
                   referrerPolicy="no-referrer"
@@ -360,7 +302,7 @@ export const AuthPage: React.FC = () => {
         </div>
 
         {/* Content Body */}
-        <div className="p-6 sm:p-8">
+        <div className="p-4 sm:p-8">
           {error && (
             <motion.div 
               initial={{ opacity: 0, y: -8 }}
@@ -545,8 +487,8 @@ export const AuthPage: React.FC = () => {
                     value={address}
                     onChange={setAddress}
                     theme="dark"
-                    requireWereda={address.city === 'አሶሳ ከተማ' || address.locationType === 'zone'}
-                    requireKebele={false}
+                    requireWereda={isWeredaRequiredForAddress(address)}
+                    requireKebele={true}
                   />
                 </div>
 
@@ -644,97 +586,6 @@ export const AuthPage: React.FC = () => {
                     <>
                       <Hotel className="w-4 h-4 mr-1" />
                       <span>ይመዝገቡና ይግቡ / Complete Registration</span>
-                    </>
-                  )}
-                </button>
-              </motion.form>
-            )}
-
-            {/* 3. POLICE ACTIVATION TAB */}
-            {mode === 'police-activate' && (
-              <motion.form
-                key="police-form"
-                initial={{ opacity: 0, x: 10 }}
-                animate={{ opacity: 1, x: 0 }}
-                exit={{ opacity: 0, x: -10 }}
-                onSubmit={handleAuth}
-                className="space-y-4"
-              >
-                <div className="flex items-center justify-between bg-amber-500/10 p-3.5 rounded-2xl border border-amber-500/30 gap-2">
-                  <p className="text-xs text-amber-200 font-semibold flex items-center">
-                    <Shield className="w-4 h-4 mr-2 text-amber-400 shrink-0" />
-                    የፖሊስ አባላት በክልል አድሚን የተመዘገባችሁበትን ኢሜል በማስገባት አካውንታችሁን አረጋግጡ፡፡
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => { setMode('login'); setError(''); }}
-                    className="text-xs text-amber-400 hover:underline font-bold shrink-0"
-                  >
-                    ወደ ሎጊን ተመለስ
-                  </button>
-                </div>
-
-                <div className="space-y-1.5">
-                  <label className="text-xs font-bold text-slate-300 uppercase">Assigned Email / የተሰጣችሁ ኢሜል *</label>
-                  <div className="relative">
-                    <Mail className="absolute left-3.5 top-3.5 w-5 h-5 text-slate-400" />
-                    <input
-                      type="email"
-                      required
-                      placeholder="e.g. officer@bgpolice.gov.et"
-                      className="w-full pl-11 pr-4 py-3 bg-slate-950/90 border border-slate-700 rounded-xl text-white placeholder-slate-500 focus:ring-2 focus:ring-amber-500 outline-none text-sm"
-                      value={email}
-                      onChange={(e) => setEmail(e.target.value)}
-                    />
-                  </div>
-                </div>
-
-                {isPreRegistered && (
-                  <motion.div 
-                    initial={{ opacity: 0, scale: 0.97 }}
-                    animate={{ opacity: 1, scale: 1 }}
-                    className="p-4 bg-emerald-950/80 border border-emerald-500/50 rounded-2xl space-y-1.5 text-xs text-emerald-200 shadow-md"
-                  >
-                    <p className="font-bold text-sm text-emerald-300 flex items-center">
-                      <Check className="w-4 h-4 mr-1.5" /> የተመዘገበ የፖሊስ መረጃ ተገኝቷል!
-                    </p>
-                    <p><span className="font-semibold text-slate-300">ስም:</span> {fullName}</p>
-                    <p><span className="font-semibold text-slate-300">ሚና (Role):</span> {preRegisteredRole.replace('_', ' ').toUpperCase()}</p>
-                    {preRegisteredJurisdiction && (
-                      <p><span className="font-semibold text-slate-300">የስራ ክልል:</span> {formatAddressSummary(preRegisteredJurisdiction)}</p>
-                    )}
-                  </motion.div>
-                )}
-
-                <div className="space-y-1.5">
-                  <label className="text-xs font-bold text-slate-300 uppercase">Set Your Password / የይለፍ ቃል ያስገቡ *</label>
-                  <div className="relative">
-                    <Lock className="absolute left-3.5 top-3.5 w-5 h-5 text-slate-400" />
-                    <input
-                      type={showPassword ? "text" : "password"}
-                      required
-                      placeholder="••••••••"
-                      className="w-full pl-11 pr-11 py-3 bg-slate-950/90 border border-slate-700 rounded-xl text-white placeholder-slate-500 focus:ring-2 focus:ring-amber-500 outline-none text-sm"
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                    />
-                  </div>
-                </div>
-
-                <button
-                  type="submit"
-                  disabled={loading}
-                  className="w-full py-3.5 px-6 bg-gradient-to-r from-amber-500 via-amber-400 to-yellow-500 hover:from-amber-400 hover:to-yellow-400 text-slate-950 font-black rounded-xl shadow-xl shadow-amber-500/25 transition-all flex items-center justify-center space-x-2 text-sm uppercase tracking-wide disabled:opacity-50 mt-2"
-                >
-                  {loading ? (
-                    <>
-                      <Loader2 className="w-4 h-4 animate-spin mr-2" />
-                      <span>በማረጋገጥ ላይ...</span>
-                    </>
-                  ) : (
-                    <>
-                      <Shield className="w-4 h-4 mr-1" />
-                      <span>አረጋግጥና ግባ / Activate Account</span>
                     </>
                   )}
                 </button>

@@ -12,6 +12,19 @@ export interface StructuredAddress {
 export const REGION_NAME = 'ቤኒሻንጉል ጉሙዝ ክልል';
 export const REGION_DISPLAY = 'ቤኒሻንጉል ጉሙዝ ክልል (Benishangul-Gumuz Region)';
 
+export const PRESET_KEBELES: string[] = [
+  'ቀበሌ 01',
+  'ቀበሌ 02',
+  'ቀበሌ 03',
+  'ቀበሌ 04',
+  'ቀበሌ 05',
+  'ቀበሌ 06',
+  'ቀበሌ 07',
+  'ቀበሌ 08',
+  'ቀበሌ 09',
+  'ቀበሌ 10',
+];
+
 export interface CityConfig {
   value: string;
   label: string;
@@ -29,33 +42,25 @@ export const CITY_ADMINISTRATIONS: CityConfig[] = [
       { value: 'ወረዳ አንድ', label: 'ወረዳ አንድ (Wereda 01)' },
       { value: 'ወረዳ ሁለት', label: 'ወረዳ ሁለት (Wereda 02)' },
     ],
-    kebeles: [
-      'ቀበሌ 01',
-      'ቀበሌ 02',
-      'ቀበሌ 03',
-      'ቀበሌ 04',
-      'ቀበሌ 05',
-      'ቀበሌ 06',
-      'ቀበሌ 07',
-      'ቀበሌ 08',
-      'ቀበሌ 09',
-      'ቀበሌ 10',
-    ],
+    kebeles: PRESET_KEBELES,
   },
   {
     value: 'ባምባሲ ከተማ',
     label: 'ባምባሲ ከተማ (Bambasi City)',
     hasWeredas: false,
+    kebeles: PRESET_KEBELES,
   },
   {
     value: 'ግልገል በለስ ከተማ',
     label: 'ግልገል በለስ ከተማ (Gilgel Beles City)',
     hasWeredas: false,
+    kebeles: PRESET_KEBELES,
   },
   {
     value: 'ከማሽ ከተማ',
     label: 'ከማሽ ከተማ (Kamashi City)',
     hasWeredas: false,
+    kebeles: PRESET_KEBELES,
   },
 ];
 
@@ -63,13 +68,19 @@ export interface ZoneConfig {
   value: string;
   label: string;
   isSpecialWereda?: boolean;
+  kebeles?: string[];
 }
 
 export const ZONES: ZoneConfig[] = [
   { value: 'አሶሳ ዞን', label: 'አሶሳ ዞን (Assosa Zone)' },
   { value: 'መተከል ዞን', label: 'መተከል ዞን (Metekel Zone)' },
   { value: 'ከማሽ ዞን', label: 'ከማሽ ዞን (Kamashi Zone)' },
-  { value: 'ማዖና ኮሞ ልዩ ወረዳ', label: 'ማዖና ኮሞ ልዩ ወረዳ (Mao-Komo Special Wereda)', isSpecialWereda: true },
+  {
+    value: 'ማዖና ኮሞ ልዩ ወረዳ',
+    label: 'ማዖና ኮሞ ልዩ ወረዳ (Mao-Komo Special Wereda)',
+    isSpecialWereda: true,
+    kebeles: PRESET_KEBELES,
+  },
 ];
 
 export function getCityConfig(cityValue?: string): CityConfig | undefined {
@@ -78,6 +89,25 @@ export function getCityConfig(cityValue?: string): CityConfig | undefined {
   return CITY_ADMINISTRATIONS.find(
     (c) => normalizeLocationToken(c.value) === normalized
   );
+}
+
+export function getZoneConfig(zoneValue?: string): ZoneConfig | undefined {
+  if (!zoneValue) return undefined;
+  const normalized = normalizeLocationToken(zoneValue);
+  return ZONES.find((z) => normalizeLocationToken(z.value) === normalized);
+}
+
+export function isSpecialWeredaZone(zoneValue?: string): boolean {
+  return Boolean(getZoneConfig(zoneValue)?.isSpecialWereda);
+}
+
+export function isWeredaRequiredForAddress(addr?: Partial<StructuredAddress> | null): boolean {
+  if (!addr) return false;
+  const locType = addr.locationType || (addr.zone && !addr.city ? 'zone' : 'city_admin');
+  if (locType === 'city_admin') {
+    return Boolean(getCityConfig(addr.city)?.hasWeredas);
+  }
+  return Boolean(addr.zone) && !isSpecialWeredaZone(addr.zone);
 }
 
 export function normalizeLocationToken(val?: string | null): string {

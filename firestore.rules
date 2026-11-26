@@ -1,62 +1,21 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    
-    // ===============================================================
-    // Assumed Data Model
-    // ===============================================================
-    //
-    // Collection: users
-    // Document ID: {uid}
-    // Fields:
-    //   - fullName: string (required, 1-100 chars)
-    //   - email: string (required, valid email)
-    //   - role: string (required, ['receptionist', 'zone_police', 'city_police', 'wereda_police', 'kebele_police', 'regional_police'])
-    //   - phoneNumber: string (optional, 0-20 chars)
-    //   - hotelName: string (optional, 0-100 chars)
-    //   - hotelAddress: map (optional, keys: [city, zone, wereda, region])
-    //   - policeJurisdiction: map (optional, keys: [city, zone, wereda, region])
-    //   - createdAt: string (ISO 8601)
-    //   - updatedAt: string (ISO 8601)
-    //
-    // Collection: reports
-    // Document ID: auto-generated
-    // Fields:
-    //   - guestName: string (required, 1-100 chars)
-    //   - phoneNumber: string (required, 1-20 chars)
-    //   - origin: string (required, 1-100 chars)
-    //   - purpose: string (required, 1-100 chars)
-    //   - nationality: string (required, 1-100 chars)
-    //   - roomNumber: string (required, 1-20 chars)
-    //   - idCardUrl: string (required, base64 data)
-    //   - receptionistUid: string (required, matches auth.uid)
-    //   - hotelName: string (required, 1-100 chars)
-    //   - hotelAddress: map (required, keys: [city, zone, wereda, region])
-    //   - isWantedMatch: bool (required)
-    //   - isReadByPolice: bool (required)
-    //   - createdAt: string (ISO 8601)
-    //
-    // Collection: wanted_persons
-    // Document ID: auto-generated
-    // Fields:
-    //   - fullName: string (required, 1-100 chars)
-    //   - description: string (required, 1-1000 chars)
-    //   - photoUrl: string (optional)
-    //   - postedBy: string (optional)
-    //   - createdAt: string (ISO 8601)
-    //
-    // ===============================================================
 
     // ===============================================================
     // Helper Functions
     // ===============================================================
-    
+
     function isAuthenticated() {
       return request.auth != null;
     }
 
     function isOwner(userId) {
       return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9._\\-]+$');
     }
 
     function getUserData() {
@@ -66,55 +25,87 @@ service cloud.firestore {
     function isRegionalPolice() {
       return isAuthenticated() && (
         request.auth.token.email == 'policeregion551@gmail.com' ||
-        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && 
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
          getUserData().get('role', '') == 'regional_police')
       );
     }
 
     function isPolice() {
-      return isAuthenticated() && 
-             (isRegionalPolice() || (
-               exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-               getUserData().get('role', '') in ['zone_police', 'city_police', 'wereda_police', 'kebele_police']
-             ));
+      return isAuthenticated() && (
+        isRegionalPolice() || (
+          exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+          getUserData().get('role', '') in ['zone_police', 'city_police', 'wereda_police', 'kebele_police']
+        )
+      );
+    }
+
+    function matchesPoliceScope(hotelAddr) {
+      let jur = getUserData().get('policeJurisdiction', {});
+      let role = getUserData().get('role', '');
+      return (
+        (role == 'zone_police' && jur.get('zone', '') != '' && hotelAddr.get('zone', '') == jur.get('zone', '')) ||
+        (role == 'city_police' && jur.get('city', '') != '' && hotelAddr.get('city', '') == jur.get('city', '')) ||
+        (role == 'kebele_police' && jur.get('kebele', '') != '' && hotelAddr.get('kebele', '') == jur.get('kebele', '')) ||
+        (role == 'wereda_police' && (
+          (jur.get('city', '') != '' && hotelAddr.get('city', '') == jur.get('city', '')) ||
+          (jur.get('zone', '') != '' && hotelAddr.get('zone', '') == jur.get('zone', '')) ||
+          (jur.get('city', '') == '' && jur.get('zone', '') == '' && jur.get('wereda', '') != '' && hotelAddr.get('wereda', '') == jur.get('wereda', ''))
+        ))
+      );
     }
 
     function isValidEmail(email) {
-      return email is string && email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+      return email is string && email.size() <= 160 && email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
     }
 
     function isValidDateString(dateStr) {
-      return dateStr is string && dateStr.matches("^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}.*Z?$");
+      return dateStr is string && dateStr.size() <= 40 && dateStr.matches("^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}.*Z?$");
     }
 
     // ===============================================================
     // Domain Validators
     // ===============================================================
 
-    function isValidUser(data) {
+    function isValidUser(data, userId) {
       let requiredFields = ['fullName', 'email', 'role'];
-      let allowedFields = ['uid', 'username', 'fullName', 'email', 'role', 'phoneNumber', 'hotelName', 'hotelAddress', 'policeJurisdiction', 'createdAt', 'updatedAt', 'initialPassword', 'password', 'tradeLicenseUrl', 'licenseDocUrl'];
-      return data.keys().hasAll(requiredFields) && 
+      let allowedFields = [
+        'uid', 'username', 'fullName', 'email', 'role', 'phoneNumber',
+        'hotelName', 'hotelAddress', 'policeJurisdiction', 'createdAt',
+        'updatedAt', 'initialPassword', 'password', 'tradeLicenseUrl', 'licenseDocUrl'
+      ];
+      return data.keys().hasAll(requiredFields) &&
              data.keys().hasOnly(allowedFields) &&
+             (!('uid' in data) || data.uid == userId) &&
              data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 100 &&
              isValidEmail(data.email) &&
              data.role in ['receptionist', 'zone_police', 'city_police', 'wereda_police', 'kebele_police', 'regional_police'] &&
              (!('username' in data) || (data.username is string && data.username.size() <= 60)) &&
              (!('phoneNumber' in data) || (data.phoneNumber is string && data.phoneNumber.size() <= 30)) &&
              (!('hotelName' in data) || (data.hotelName is string && data.hotelName.size() <= 100)) &&
+             (!('initialPassword' in data) || (data.initialPassword is string && data.initialPassword.size() <= 128)) &&
+             (!('password' in data) || (data.password is string && data.password.size() <= 128)) &&
+             (!('licenseDocUrl' in data) || (data.licenseDocUrl is string && data.licenseDocUrl.size() <= 900000)) &&
+             (!('tradeLicenseUrl' in data) || (data.tradeLicenseUrl is string && data.tradeLicenseUrl.size() <= 900000)) &&
              (!('createdAt' in data) || isValidDateString(data.createdAt)) &&
              (!('updatedAt' in data) || isValidDateString(data.updatedAt));
     }
 
     function isValidReport(data) {
       let requiredFields = [
-        'guestName', 'phoneNumber', 'origin', 'purpose', 'nationality', 
-        'roomNumber', 'idCardUrl', 'receptionistUid', 'hotelName', 
+        'guestName', 'phoneNumber', 'origin', 'purpose', 'nationality',
+        'roomNumber', 'idCardUrl', 'receptionistUid', 'hotelName',
+        'hotelAddress', 'isWantedMatch', 'isReadByPolice', 'createdAt'
+      ];
+      let allowedFields = [
+        'guestName', 'idNumber', 'phoneNumber', 'origin', 'purpose', 'nationality',
+        'roomNumber', 'idCardUrl', 'receptionistUid', 'hotelName',
         'hotelAddress', 'isWantedMatch', 'isReadByPolice', 'createdAt'
       ];
       return data.keys().hasAll(requiredFields) &&
+             data.keys().hasOnly(allowedFields) &&
              data.guestName is string && data.guestName.size() >= 1 && data.guestName.size() <= 100 &&
-             data.phoneNumber is string && data.phoneNumber.size() >= 1 && data.phoneNumber.size() <= 20 &&
+             (!('idNumber' in data) || (data.idNumber is string && data.idNumber.size() <= 60)) &&
+             data.phoneNumber is string && data.phoneNumber.size() >= 1 && data.phoneNumber.size() <= 30 &&
              data.origin is string && data.origin.size() >= 1 && data.origin.size() <= 100 &&
              data.purpose is string && data.purpose.size() >= 1 && data.purpose.size() <= 100 &&
              data.nationality is string && data.nationality.size() >= 1 && data.nationality.size() <= 100 &&
@@ -124,15 +115,20 @@ service cloud.firestore {
              data.hotelName is string && data.hotelName.size() >= 1 && data.hotelName.size() <= 100 &&
              data.hotelAddress is map &&
              data.isWantedMatch is bool &&
-             data.isReadByPolice is bool &&
+             data.isReadByPolice == false &&
              isValidDateString(data.createdAt);
     }
 
     function isValidWantedPerson(data) {
+      let allowedFields = ['fullName', 'description', 'photoUrl', 'postedBy', 'createdAt', 'updatedAt'];
       return data.keys().hasAll(['fullName', 'description', 'createdAt']) &&
+             data.keys().hasOnly(allowedFields) &&
              data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 100 &&
              data.description is string && data.description.size() >= 1 && data.description.size() <= 1000 &&
-             isValidDateString(data.createdAt);
+             (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 800000)) &&
+             (!('postedBy' in data) || (data.postedBy is string && data.postedBy.size() <= 160)) &&
+             isValidDateString(data.createdAt) &&
+             (!('updatedAt' in data) || isValidDateString(data.updatedAt));
     }
 
     // ===============================================================
@@ -140,90 +136,88 @@ service cloud.firestore {
     // ===============================================================
 
     match /users/{userId} {
-      allow read: if isAuthenticated() && (isOwner(userId) || isPolice());
-      
-      allow create: if (isOwner(userId) || isRegionalPolice()) && isValidUser(request.resource.data) && 
-                    request.resource.data.role != 'regional_police';
-      
-      allow update: if isAuthenticated() && (
-        (isOwner(userId) && 
-         isValidUser(request.resource.data) && 
-         request.resource.data.role == resource.data.role &&
-         request.resource.data.get('policeJurisdiction', null) == resource.data.get('policeJurisdiction', null)) || 
-        isRegionalPolice()
+      // Regional Admin can read all user accounts; owners can read their own profile;
+      // local police officers can only read receptionist/hotel directory entries (never other officers' credentials).
+      allow get: if isValidId(userId) && isAuthenticated() && (
+        isOwner(userId) ||
+        isRegionalPolice() ||
+        (isPolice() && resource.data.role == 'receptionist')
       );
+      allow list: if isAuthenticated() && (
+        isRegionalPolice() ||
+        (isPolice() && resource.data.role == 'receptionist')
+      );
+
+      // Self-registration is strictly limited to the 'receptionist' role;
+      // only Regional Police Admin can create police officer accounts.
+      allow create: if isValidId(userId) && isAuthenticated() &&
+                    isValidUser(request.resource.data, userId) && (
+                      (isOwner(userId) && request.resource.data.role == 'receptionist') ||
+                      (isRegionalPolice() && request.resource.data.role != 'regional_police')
+                    );
+
+      allow update: if isValidId(userId) && isAuthenticated() && (
+        (isOwner(userId) &&
+         isValidUser(request.resource.data, userId) &&
+         request.resource.data.role == resource.data.role &&
+         request.resource.data.get('policeJurisdiction', null) == resource.data.get('policeJurisdiction', null)) ||
+        (isRegionalPolice() && isValidUser(request.resource.data, userId))
+      );
+
+      allow delete: if isValidId(userId) && isRegionalPolice();
     }
 
     match /usernames/{username} {
-      allow read: if true;
-      allow write: if isRegionalPolice();
+      // Allow single-document lookup during login while preventing public user enumeration via list queries.
+      allow get: if isValidId(username);
+      allow list: if isRegionalPolice();
+      allow write: if isValidId(username) && isRegionalPolice();
     }
 
     match /reports/{reportId} {
-      allow read: if isAuthenticated() && (
-        isRegionalPolice() || 
-        resource.data.receptionistUid == request.auth.uid ||
-        (isPolice() && (
-          (getUserData().role == 'zone_police' && resource.data.hotelAddress.zone == getUserData().get('policeJurisdiction', {}).get('zone', '')) ||
-          (getUserData().role == 'city_police' && resource.data.hotelAddress.city == getUserData().get('policeJurisdiction', {}).get('city', '')) ||
-          (getUserData().role == 'kebele_police' &&
-            getUserData().get('policeJurisdiction', {}).get('kebele', '') != '' &&
-            resource.data.hotelAddress.kebele == getUserData().get('policeJurisdiction', {}).get('kebele', '')) ||
-          (getUserData().role == 'wereda_police' && (
-            (getUserData().get('policeJurisdiction', {}).get('city', '') != '' && resource.data.hotelAddress.city == getUserData().get('policeJurisdiction', {}).get('city', '')) ||
-            (getUserData().get('policeJurisdiction', {}).get('zone', '') != '' && resource.data.hotelAddress.zone == getUserData().get('policeJurisdiction', {}).get('zone', '')) ||
-            (getUserData().get('policeJurisdiction', {}).get('city', '') == '' && getUserData().get('policeJurisdiction', {}).get('zone', '') == '' && getUserData().get('policeJurisdiction', {}).get('wereda', '') != '' && resource.data.hotelAddress.wereda == getUserData().get('policeJurisdiction', {}).get('wereda', ''))
-          ))
-        ))
-      );
-      
-      allow create: if isAuthenticated() && 
-                    exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-                    getUserData().get('role', '') == 'receptionist' && 
-                    isValidReport(request.resource.data);
-      
-      allow update: if isAuthenticated() && (
+      allow get: if isValidId(reportId) && isAuthenticated() && (
         isRegionalPolice() ||
-        (isPolice() && 
-         request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isReadByPolice']))
+        resource.data.receptionistUid == request.auth.uid ||
+        (isPolice() && matchesPoliceScope(resource.data.hotelAddress))
       );
-      
-      allow delete: if isRegionalPolice();
+
+      allow list: if isAuthenticated() && (
+        isRegionalPolice() ||
+        resource.data.receptionistUid == request.auth.uid ||
+        (isPolice() && matchesPoliceScope(resource.data.hotelAddress))
+      );
+
+      allow create: if isValidId(reportId) && isAuthenticated() &&
+                    exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+                    getUserData().get('role', '') == 'receptionist' &&
+                    isValidReport(request.resource.data);
+
+      allow update: if isValidId(reportId) && isAuthenticated() && (
+        isRegionalPolice() ||
+        (isPolice() &&
+         matchesPoliceScope(resource.data.hotelAddress) &&
+         request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isReadByPolice']) &&
+         request.resource.data.isReadByPolice is bool)
+      );
+
+      allow delete: if isValidId(reportId) && isRegionalPolice();
     }
 
     match /wanted_persons/{personId} {
-      allow read: if isAuthenticated();
-      allow write: if isRegionalPolice();
+      allow get: if isValidId(personId) && isAuthenticated();
+      allow list: if isAuthenticated();
+      allow create, update: if isValidId(personId) && isRegionalPolice() && isValidWantedPerson(request.resource.data);
+      allow delete: if isValidId(personId) && isRegionalPolice();
     }
 
     match /pre_registered_users/{docId} {
-      allow list: if true; 
       allow read, write: if isRegionalPolice();
-      allow delete: if true; 
     }
 
     match /system_config/{configId} {
-      allow read: if true;
-      allow write: if isAuthenticated() && (
-        isRegionalPolice() || 
-        request.auth.token.email == 'policeregion551@gmail.com' ||
-        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && 
-         getUserData().get('role', '') in ['regional_police', 'zone_police'])
-      );
+      allow get: if isValidId(configId);
+      allow list: if isRegionalPolice();
+      allow write: if isValidId(configId) && isRegionalPolice();
     }
-
-    // ===============================================================
-    // Devil's Advocate Attack Documentation
-    // ===============================================================
-    // 1. Public List Exploit: Fails. All rules require isAuthenticated().
-    // 2. Unauthorized Read/Write: Fails. Reports are scoped by UID or Jurisdiction.
-    // 3. The "Update Bypass": Fails. All updates call isValidUser/isValidReport.
-    // 4. Ownership Hijacking: Fails. receptionistUid must match auth.uid on create.
-    // 5. Immutable Field Modification: Fails. Role is immutable for owners on update.
-    // 6. Data Corruption: Fails. Strict type and size checks in validators.
-    // 7. Resource Exhaustion: Fails. String sizes are limited (e.g., 100 chars for names).
-    // 8. Privilege Escalation: Fails. Users cannot create/update themselves to 'regional_police'.
-    // 9. Mixed Content Leak: Fails. Users collection read access is restricted.
-    // 10. Jurisdiction Bypass: Fails. Police can only read reports matching their jurisdiction zone/city.
   }
 }

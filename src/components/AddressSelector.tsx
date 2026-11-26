@@ -8,6 +8,7 @@ import {
   LocationType,
   StructuredAddress,
   getCityConfig,
+  getZoneConfig,
 } from '../lib/locations';
 import { cn } from '../lib/utils';
 
@@ -27,7 +28,8 @@ interface AddressSelectorProps {
   hideKebele?: boolean;
   /**
    * Whether Wereda & Kebele are required when shown.
-   * For police at wereda/kebele level, wereda is required if city has weredas or zone is not special wereda.
+   * For Assosa City and Assosa/Metekel/Kamashi Zones, Wereda is required.
+   * For Bambasi, Gilgel Beles, Kamashi City, and Mao-Komo Special Wereda, Wereda is optional.
    */
   requireWereda?: boolean;
   requireKebele?: boolean;
@@ -54,23 +56,31 @@ export const AddressSelector: React.FC<AddressSelectorProps> = ({
 
   const selectedCityConfig =
     inferredLocationType === 'city_admin' ? getCityConfig(value.city) : undefined;
+  const selectedZoneConfig =
+    inferredLocationType === 'zone' ? getZoneConfig(value.zone) : undefined;
 
   const isAssosaCity = selectedCityConfig?.value === 'አሶሳ ከተማ';
-  const presetKebeles = selectedCityConfig?.kebeles || [];
+  const isSpecialWereda = Boolean(selectedZoneConfig?.isSpecialWereda);
 
-  // Track whether user picked custom kebele mode for Assosa City
+  const presetKebeles =
+    inferredLocationType === 'city_admin'
+      ? selectedCityConfig?.kebeles || []
+      : selectedZoneConfig?.kebeles || [];
+  const hasPresetKebeles = presetKebeles.length > 0;
+
+  // Track whether user picked custom kebele mode for locations with preset Kebele 01..10 lists
   const [customKebeleMode, setCustomKebeleMode] = useState<boolean>(() => {
-    if (!isAssosaCity || !value.kebele) return false;
+    if (!hasPresetKebeles || !value.kebele) return false;
     return !presetKebeles.includes(value.kebele);
   });
 
   useEffect(() => {
-    if (isAssosaCity && value.kebele && !presetKebeles.includes(value.kebele)) {
-      setCustomKebeleMode(true);
-    } else if (!isAssosaCity) {
+    if (!hasPresetKebeles) {
       setCustomKebeleMode(false);
+    } else if (value.kebele && !presetKebeles.includes(value.kebele)) {
+      setCustomKebeleMode(true);
     }
-  }, [isAssosaCity, value.kebele]);
+  }, [hasPresetKebeles, value.city, value.zone, value.kebele]);
 
   const labelClass = isDark
     ? 'text-xs font-bold text-slate-300 tracking-wide'
@@ -130,6 +140,55 @@ export const AddressSelector: React.FC<AddressSelectorProps> = ({
       wereda: '',
       kebele: '',
     });
+  };
+
+  const renderKebeleSelectorWithPresets = (mustSelectWeredaFirst: boolean) => {
+    const isDisabled = mustSelectWeredaFirst && !value.wereda;
+    return (
+      <div className="space-y-2">
+        <select
+          required={requireKebele && !customKebeleMode}
+          disabled={isDisabled}
+          className={cn(selectClass, isDisabled && 'opacity-50 cursor-not-allowed')}
+          value={customKebeleMode ? '__CUSTOM__' : value.kebele}
+          onChange={(e) => {
+            const selected = e.target.value;
+            if (selected === '__CUSTOM__') {
+              setCustomKebeleMode(true);
+              onChange({ ...value, kebele: '' });
+            } else {
+              setCustomKebeleMode(false);
+              onChange({ ...value, kebele: selected });
+            }
+          }}
+        >
+          <option value="">
+            {isDisabled
+              ? '-- መጀመሪያ ወረዳ ይምረጡ --'
+              : '-- ቀበሌ ይምረጡ (01 - 10 ወይም ሌላ) --'}
+          </option>
+          {presetKebeles.map((k) => (
+            <option key={k} value={k} className={isDark ? 'bg-slate-900 text-white' : ''}>
+              {k}
+            </option>
+          ))}
+          <option value="__CUSTOM__" className={isDark ? 'bg-slate-900 text-amber-300' : 'text-amber-700 font-bold'}>
+            ሌላ / ራስዎ ይጻፉ (Write Custom Kebele)
+          </option>
+        </select>
+
+        {customKebeleMode && (
+          <input
+            type="text"
+            required={requireKebele}
+            placeholder="የቀበሌውን ስም ወይም ቁጥር ይጻፉ..."
+            className={inputClass}
+            value={value.kebele}
+            onChange={(e) => onChange({ ...value, kebele: e.target.value })}
+          />
+        )}
+      </div>
+    );
   };
 
   return (
@@ -253,7 +312,9 @@ export const AddressSelector: React.FC<AddressSelectorProps> = ({
         >
           {inferredLocationType === 'city_admin'
             ? 'የከተማ አስተዳደር ፖሊስ ስለሆነ በተመረጠው ከተማ ስር ካሉ ሁሉም አልጋ ቤቶች ሪፖርት ይደርሰዋል፤ ወረዳና ቀበሌ መሙላት አያስፈልግም።'
-            : 'የዞን ፖሊስ ስለሆነ በተመረጠው ዞን ስር ካሉ ሁሉም አልጋ ቤቶች ሪፖርት ይደርሰዋል፤ ወረዳና ቀበሌ መሙላት አያስፈልግም።'}
+            : isSpecialWereda
+              ? 'የልዩ ወረዳ ፖሊስ ስለሆነ በማዖና ኮሞ ልዩ ወረዳ ስር ካሉ ሁሉም አልጋ ቤቶች ሪፖርት ይደርሰዋል።'
+              : 'የዞን ፖሊስ ስለሆነ በተመረጠው ዞን ስር ካሉ ሁሉም አልጋ ቤቶች ሪፖርት ይደርሰዋል፤ ወረዳና ቀበሌ መሙላት አያስፈልግም።'}
         </div>
       ) : inferredLocationType === 'city_admin' ? (
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -287,17 +348,23 @@ export const AddressSelector: React.FC<AddressSelectorProps> = ({
             </div>
           ) : (
             <div className="space-y-1">
-              <label className={labelClass}>ወረዳ / Wereda</label>
-              <div
-                className={cn(
-                  'px-3.5 py-2.5 rounded-xl border text-xs font-semibold',
-                  isDark
-                    ? 'bg-slate-950/50 border-slate-800 text-slate-400'
-                    : 'bg-slate-100 border-slate-200 text-slate-500'
-                )}
-              >
-                በዚህ ከተማ ስር ወረዳ የለም (No Wereda)
-              </div>
+              <label className={labelClass}>
+                ወረዳ / Wereda (ካለ ይጻፉ / ከሌለ ይተዉት)
+              </label>
+              <input
+                type="text"
+                placeholder="ወረዳ ካለ ይጻፉ (Optional)"
+                className={inputClass}
+                value={value.wereda}
+                onChange={(e) =>
+                  onChange({
+                    ...value,
+                    region: REGION_NAME,
+                    locationType: 'city_admin',
+                    wereda: e.target.value,
+                  })
+                }
+              />
             </div>
           )}
 
@@ -307,50 +374,8 @@ export const AddressSelector: React.FC<AddressSelectorProps> = ({
               <label className={labelClass}>
                 ቀበሌ / Kebele {requireKebele ? '*' : ''}
               </label>
-              {isAssosaCity ? (
-                <div className="space-y-2">
-                  <select
-                    required={requireKebele && !customKebeleMode}
-                    disabled={!value.wereda}
-                    className={cn(selectClass, !value.wereda && 'opacity-50 cursor-not-allowed')}
-                    value={customKebeleMode ? '__CUSTOM__' : value.kebele}
-                    onChange={(e) => {
-                      const selected = e.target.value;
-                      if (selected === '__CUSTOM__') {
-                        setCustomKebeleMode(true);
-                        onChange({ ...value, kebele: '' });
-                      } else {
-                        setCustomKebeleMode(false);
-                        onChange({ ...value, kebele: selected });
-                      }
-                    }}
-                  >
-                    <option value="">
-                      {value.wereda
-                        ? '-- ቀበሌ ይምረጡ (01 - 10 ወይም ሌላ) --'
-                        : '-- መጀመሪያ ወረዳ ይምረጡ --'}
-                    </option>
-                    {presetKebeles.map((k) => (
-                      <option key={k} value={k} className={isDark ? 'bg-slate-900 text-white' : ''}>
-                        {k}
-                      </option>
-                    ))}
-                    <option value="__CUSTOM__" className={isDark ? 'bg-slate-900 text-amber-300' : 'text-amber-700 font-bold'}>
-                      ሌላ / ራስዎ ይጻፉ (Write Custom Kebele)
-                    </option>
-                  </select>
-
-                  {customKebeleMode && (
-                    <input
-                      type="text"
-                      required={requireKebele}
-                      placeholder="የቀበሌውን ስም ወይም ቁጥር ይጻፉ..."
-                      className={inputClass}
-                      value={value.kebele}
-                      onChange={(e) => onChange({ ...value, kebele: e.target.value })}
-                    />
-                  )}
-                </div>
+              {hasPresetKebeles ? (
+                renderKebeleSelectorWithPresets(isAssosaCity)
               ) : (
                 <input
                   type="text"
@@ -363,7 +388,6 @@ export const AddressSelector: React.FC<AddressSelectorProps> = ({
                       ...value,
                       region: REGION_NAME,
                       locationType: 'city_admin',
-                      wereda: '',
                       kebele: e.target.value,
                     })
                   }
@@ -387,16 +411,22 @@ export const AddressSelector: React.FC<AddressSelectorProps> = ({
           )}
         </div>
       ) : (
-        /* Zone -> Custom Wereda + Custom Kebele */
+        /* Zone -> Wereda + Kebele (Special Wereda gets optional Wereda + Kebele 01..10 + Custom) */
         <div className={cn('grid grid-cols-1 gap-3', !hideKebele && 'sm:grid-cols-2')}>
           <div className="space-y-1">
             <label className={labelClass}>
-              ወረዳ / Wereda {requireWereda ? '*' : ''}
+              {isSpecialWereda
+                ? 'ንዑስ ወረዳ / Sub-Wereda (ካለ ይጻፉ / ከሌለ ይተዉት)'
+                : `ወረዳ / Wereda ${requireWereda ? '*' : ''}`}
             </label>
             <input
               type="text"
-              required={requireWereda}
-              placeholder="ወረዳውን ይጻፉ (Write Wereda)"
+              required={!isSpecialWereda && requireWereda}
+              placeholder={
+                isSpecialWereda
+                  ? 'ልዩ ወረዳ (ተጨማሪ ካለ ይጻፉ - Optional)'
+                  : 'ወረዳውን ይጻፉ (Write Wereda)'
+              }
               className={inputClass}
               value={value.wereda}
               onChange={(e) =>
@@ -414,21 +444,25 @@ export const AddressSelector: React.FC<AddressSelectorProps> = ({
               <label className={labelClass}>
                 ቀበሌ / Kebele {requireKebele ? '*' : ''}
               </label>
-              <input
-                type="text"
-                required={requireKebele}
-                placeholder="ቀበሌውን ይጻፉ (Write Kebele)"
-                className={inputClass}
-                value={value.kebele}
-                onChange={(e) =>
-                  onChange({
-                    ...value,
-                    region: REGION_NAME,
-                    locationType: 'zone',
-                    kebele: e.target.value,
-                  })
-                }
-              />
+              {hasPresetKebeles ? (
+                renderKebeleSelectorWithPresets(false)
+              ) : (
+                <input
+                  type="text"
+                  required={requireKebele}
+                  placeholder="ቀበሌውን ይጻፉ (Write Kebele)"
+                  className={inputClass}
+                  value={value.kebele}
+                  onChange={(e) =>
+                    onChange({
+                      ...value,
+                      region: REGION_NAME,
+                      locationType: 'zone',
+                      kebele: e.target.value,
+                    })
+                  }
+                />
+              )}
             </div>
           )}
         </div>

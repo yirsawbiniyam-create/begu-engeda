@@ -1,25 +1,32 @@
+import React, { Suspense, lazy } from 'react';
 import { AuthProvider, useAuth } from './lib/AuthContext';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { AuthPage } from './components/AuthPage';
-import { Dashboard } from './components/Dashboard';
+
+const AuthPage = lazy(() => import('./components/AuthPage').then((m) => ({ default: m.AuthPage })));
+const Dashboard = lazy(() => import('./components/Dashboard').then((m) => ({ default: m.Dashboard })));
+
+const ScreenLoader = () => (
+  <div className="min-h-screen flex flex-col items-center justify-center bg-slate-950 text-slate-200 px-4">
+    <div className="w-12 h-12 border-4 border-amber-500/25 border-t-amber-400 rounded-full animate-spin mb-4" />
+    <p className="text-sm font-bold text-amber-200 tracking-wide text-center">
+      ቤጉ እንግዳ | Begu Engeda
+    </p>
+    <p className="text-xs text-slate-400 mt-1">በመጫን ላይ... / Loading...</p>
+  </div>
+);
 
 function AppContent() {
   const { user, profile, loading, isAuthReady } = useAuth();
 
   if (!isAuthReady || loading) {
-    return (
-      <div className="min-h-screen flex flex-col items-center justify-center bg-slate-50">
-        <div className="w-16 h-16 border-4 border-amber-200 border-t-amber-600 rounded-full animate-spin mb-4"></div>
-        <p className="text-slate-500 font-medium animate-pulse">ቤጉ እንግዳ / Begu Engeda...</p>
-      </div>
-    );
+    return <ScreenLoader />;
   }
 
-  if (!user || !profile) {
-    return <AuthPage />;
-  }
-
-  return <Dashboard />;
+  return (
+    <Suspense fallback={<ScreenLoader />}>
+      {!user || !profile ? <AuthPage /> : <Dashboard />}
+    </Suspense>
+  );
 }
 
 export default function App() {
