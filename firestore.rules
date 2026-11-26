@@ -11,7 +11,7 @@ service cloud.firestore {
     // Fields:
     //   - fullName: string (required, 1-100 chars)
     //   - email: string (required, valid email)
-    //   - role: string (required, ['receptionist', 'zone_police', 'city_police', 'wereda_police', 'regional_police'])
+    //   - role: string (required, ['receptionist', 'zone_police', 'city_police', 'wereda_police', 'kebele_police', 'regional_police'])
     //   - phoneNumber: string (optional, 0-20 chars)
     //   - hotelName: string (optional, 0-100 chars)
     //   - hotelAddress: map (optional, keys: [city, zone, wereda, region])
@@ -75,7 +75,7 @@ service cloud.firestore {
       return isAuthenticated() && 
              (isRegionalPolice() || (
                exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-               getUserData().get('role', '') in ['zone_police', 'city_police', 'wereda_police']
+               getUserData().get('role', '') in ['zone_police', 'city_police', 'wereda_police', 'kebele_police']
              ));
     }
 
@@ -93,12 +93,13 @@ service cloud.firestore {
 
     function isValidUser(data) {
       let requiredFields = ['fullName', 'email', 'role'];
-      let allowedFields = ['uid', 'fullName', 'email', 'role', 'phoneNumber', 'hotelName', 'hotelAddress', 'policeJurisdiction', 'createdAt', 'updatedAt', 'initialPassword', 'password', 'tradeLicenseUrl', 'licenseDocUrl'];
+      let allowedFields = ['uid', 'username', 'fullName', 'email', 'role', 'phoneNumber', 'hotelName', 'hotelAddress', 'policeJurisdiction', 'createdAt', 'updatedAt', 'initialPassword', 'password', 'tradeLicenseUrl', 'licenseDocUrl'];
       return data.keys().hasAll(requiredFields) && 
              data.keys().hasOnly(allowedFields) &&
              data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 100 &&
              isValidEmail(data.email) &&
-             data.role in ['receptionist', 'zone_police', 'city_police', 'wereda_police', 'regional_police'] &&
+             data.role in ['receptionist', 'zone_police', 'city_police', 'wereda_police', 'kebele_police', 'regional_police'] &&
+             (!('username' in data) || (data.username is string && data.username.size() <= 60)) &&
              (!('phoneNumber' in data) || (data.phoneNumber is string && data.phoneNumber.size() <= 30)) &&
              (!('hotelName' in data) || (data.hotelName is string && data.hotelName.size() <= 100)) &&
              (!('createdAt' in data) || isValidDateString(data.createdAt)) &&
@@ -141,15 +142,21 @@ service cloud.firestore {
     match /users/{userId} {
       allow read: if isAuthenticated() && (isOwner(userId) || isPolice());
       
-      allow create: if isOwner(userId) && isValidUser(request.resource.data) && 
+      allow create: if (isOwner(userId) || isRegionalPolice()) && isValidUser(request.resource.data) && 
                     request.resource.data.role != 'regional_police';
       
       allow update: if isAuthenticated() && (
         (isOwner(userId) && 
          isValidUser(request.resource.data) && 
-         request.resource.data.role == resource.data.role) || 
+         request.resource.data.role == resource.data.role &&
+         request.resource.data.get('policeJurisdiction', null) == resource.data.get('policeJurisdiction', null)) || 
         isRegionalPolice()
       );
+    }
+
+    match /usernames/{username} {
+      allow read: if true;
+      allow write: if isRegionalPolice();
     }
 
     match /reports/{reportId} {
@@ -157,9 +164,16 @@ service cloud.firestore {
         isRegionalPolice() || 
         resource.data.receptionistUid == request.auth.uid ||
         (isPolice() && (
-          (getUserData().role == 'zone_police' && resource.data.hotelAddress.zone == getUserData().policeJurisdiction.zone) ||
-          (getUserData().role == 'city_police' && resource.data.hotelAddress.city == getUserData().policeJurisdiction.city) ||
-          (getUserData().role == 'wereda_police' && resource.data.hotelAddress.wereda == getUserData().policeJurisdiction.wereda)
+          (getUserData().role == 'zone_police' && resource.data.hotelAddress.zone == getUserData().get('policeJurisdiction', {}).get('zone', '')) ||
+          (getUserData().role == 'city_police' && resource.data.hotelAddress.city == getUserData().get('policeJurisdiction', {}).get('city', '')) ||
+          (getUserData().role == 'kebele_police' &&
+            getUserData().get('policeJurisdiction', {}).get('kebele', '') != '' &&
+            resource.data.hotelAddress.kebele == getUserData().get('policeJurisdiction', {}).get('kebele', '')) ||
+          (getUserData().role == 'wereda_police' && (
+            (getUserData().get('policeJurisdiction', {}).get('city', '') != '' && resource.data.hotelAddress.city == getUserData().get('policeJurisdiction', {}).get('city', '')) ||
+            (getUserData().get('policeJurisdiction', {}).get('zone', '') != '' && resource.data.hotelAddress.zone == getUserData().get('policeJurisdiction', {}).get('zone', '')) ||
+            (getUserData().get('policeJurisdiction', {}).get('city', '') == '' && getUserData().get('policeJurisdiction', {}).get('zone', '') == '' && getUserData().get('policeJurisdiction', {}).get('wereda', '') != '' && resource.data.hotelAddress.wereda == getUserData().get('policeJurisdiction', {}).get('wereda', ''))
+          ))
         ))
       );
       

@@ -25,13 +25,15 @@ import {
   createUserWithEmailAndPassword, 
   signInWithEmailAndPassword
 } from 'firebase/auth';
-import { doc, setDoc, collection, query, where, getDocs, deleteDoc } from 'firebase/firestore';
+import { doc, setDoc, getDoc, collection, query, where, getDocs, deleteDoc } from 'firebase/firestore';
 import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
 import imageCompression from 'browser-image-compression';
 import { auth, db, storage } from '../lib/firebase';
 import { useAuth } from '../lib/AuthContext';
 import { useSystemConfig } from '../lib/useSystemConfig';
 import { cn } from '../lib/utils';
+import { AddressSelector } from './AddressSelector';
+import { REGION_NAME, StructuredAddress, formatAddressSummary, canonicalizeKebeleInput } from '../lib/locations';
 
 type AuthMode = 'login' | 'register' | 'police-activate';
 
@@ -51,16 +53,16 @@ export const AuthPage: React.FC = () => {
   const [error, setError] = useState('');
   const [successMessage, setSuccessMessage] = useState('');
   const [loading, setLoading] = useState(false);
-  const [locationType, setLocationType] = useState<'zone' | 'city'>('zone');
   
   // Hotel / Receptionist Specific fields
   const [hotelName, setHotelName] = useState('');
   const [licenseDocUrl, setLicenseDocUrl] = useState('');
   const [isUploadingDoc, setIsUploadingDoc] = useState(false);
-  const [address, setAddress] = useState({
-    region: 'Benishangul-Gumuz',
-    zone: 'Assosa Zone / አሶሳ ዞን',
-    city: 'Assosa City / አሶሳ ከተማ',
+  const [address, setAddress] = useState<StructuredAddress>({
+    region: REGION_NAME,
+    locationType: 'city_admin',
+    zone: '',
+    city: 'አሶሳ ከተማ',
     wereda: '',
     kebele: ''
   });
@@ -157,8 +159,18 @@ export const AuthPage: React.FC = () => {
 
     try {
       if (mode === 'login') {
-        // Direct Login with credentials
-        await signInWithEmailAndPassword(auth, cleanEmail, password);
+        // Resolve username to email if user entered a username instead of an email
+        let loginEmail = cleanEmail;
+        if (!loginEmail.includes('@')) {
+          const usernameKey = loginEmail.replace(/[^a-z0-9._-]/g, '');
+          const usernameSnap = await getDoc(doc(db, 'usernames', usernameKey));
+          if (usernameSnap.exists() && usernameSnap.data()?.email) {
+            loginEmail = String(usernameSnap.data().email).toLowerCase().trim();
+          } else {
+            loginEmail = `${usernameKey}@bgpolice.et`;
+          }
+        }
+        await signInWithEmailAndPassword(auth, loginEmail, password);
       } else if (mode === 'register') {
         // Receptionist / Hotel Self-Registration
         if (password !== confirmPassword) {
@@ -199,12 +211,13 @@ export const AuthPage: React.FC = () => {
           const isAdmin = cleanEmail === 'policeregion551@gmail.com';
           const userRole = isAdmin ? 'regional_police' : 'receptionist';
 
-          const finalAddress = {
-            region: 'Benishangul-Gumuz',
-            zone: locationType === 'zone' ? address.zone : '',
-            city: locationType === 'city' ? address.city : '',
-            wereda: address.wereda || '',
-            kebele: address.kebele || ''
+          const finalAddress: StructuredAddress = {
+            region: REGION_NAME,
+            locationType: address.locationType || (address.zone ? 'zone' : 'city_admin'),
+            zone: address.locationType === 'zone' ? address.zone.trim() : '',
+            city: address.locationType !== 'zone' ? address.city.trim() : '',
+            wereda: address.wereda.trim(),
+            kebele: canonicalizeKebeleInput(address.kebele)
           };
 
           // Save full user profile to Firestore including registered initialPassword for Admin reference
@@ -390,9 +403,9 @@ export const AuthPage: React.FC = () => {
                   <div className="relative">
                     <Mail className="absolute left-3.5 top-3.5 w-5 h-5 text-slate-400" />
                     <input
-                      type="email"
+                      type="text"
                       required
-                      placeholder="e.g. hotel@example.com or officer@bgpolice.gov.et"
+                      placeholder="e.g. username or hotel@example.com"
                       className="w-full pl-11 pr-4 py-3.5 bg-slate-950/90 border border-slate-700 rounded-xl text-white placeholder-slate-500 focus:ring-2 focus:ring-amber-500 focus:border-transparent outline-none transition text-sm"
                       value={email}
                       onChange={(e) => setEmail(e.target.value)}
@@ -511,93 +524,30 @@ export const AuthPage: React.FC = () => {
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                  <div className="space-y-1">
-                    <label className="text-xs font-bold text-slate-300 uppercase">Phone Number / ስልክ ቁጥር *</label>
-                    <div className="relative">
-                      <Phone className="absolute left-3 top-3 w-4 h-4 text-slate-400" />
-                      <input
-                        type="tel"
-                        required
-                        placeholder="0911..."
-                        className="w-full pl-9 pr-3 py-2.5 bg-slate-950/90 border border-slate-700 rounded-xl text-white placeholder-slate-500 focus:ring-2 focus:ring-amber-500 outline-none text-xs sm:text-sm"
-                        value={phone}
-                        onChange={(e) => setPhone(e.target.value)}
-                      />
-                    </div>
-                  </div>
-
-                  <div className="space-y-1">
-                    <label className="text-xs font-bold text-slate-300 uppercase">Location Type / የአድራሻ አይነት</label>
-                    <div className="flex p-1 bg-slate-950/90 border border-slate-700 rounded-xl">
-                      <button
-                        type="button"
-                        onClick={() => setLocationType('zone')}
-                        className={cn(
-                          "flex-1 py-1.5 text-xs font-bold rounded-lg transition",
-                          locationType === 'zone' ? "bg-amber-500 text-slate-950 font-black" : "text-slate-400"
-                        )}
-                      >
-                        Zone / ዞን
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setLocationType('city')}
-                        className={cn(
-                          "flex-1 py-1.5 text-xs font-bold rounded-lg transition",
-                          locationType === 'city' ? "bg-amber-500 text-slate-950 font-black" : "text-slate-400"
-                        )}
-                      >
-                        City / ከተማ
-                      </button>
-                    </div>
+                <div className="space-y-1">
+                  <label className="text-xs font-bold text-slate-300 uppercase">Phone Number / ስልክ ቁጥር *</label>
+                  <div className="relative">
+                    <Phone className="absolute left-3 top-3 w-4 h-4 text-slate-400" />
+                    <input
+                      type="tel"
+                      required
+                      placeholder="0911..."
+                      className="w-full pl-9 pr-3 py-2.5 bg-slate-950/90 border border-slate-700 rounded-xl text-white placeholder-slate-500 focus:ring-2 focus:ring-amber-500 outline-none text-xs sm:text-sm"
+                      value={phone}
+                      onChange={(e) => setPhone(e.target.value)}
+                    />
                   </div>
                 </div>
 
-                {/* Location Details */}
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  <div className="space-y-1">
-                    <label className="text-xs font-bold text-slate-300 uppercase">
-                      {locationType === 'zone' ? 'Zone / ዞን *' : 'City / ከተማ *'}
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      placeholder={locationType === 'zone' ? 'e.g. Assosa Zone' : 'e.g. Assosa City'}
-                      className="w-full px-3 py-2.5 bg-slate-950/90 border border-slate-700 rounded-xl text-white placeholder-slate-500 focus:ring-2 focus:ring-amber-500 outline-none text-xs"
-                      value={locationType === 'zone' ? address.zone : address.city}
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        setAddress({
-                          ...address,
-                          [locationType === 'zone' ? 'zone' : 'city']: val
-                        });
-                      }}
-                    />
-                  </div>
-
-                  <div className="space-y-1">
-                    <label className="text-xs font-bold text-slate-300 uppercase">Wereda / ወረዳ *</label>
-                    <input
-                      type="text"
-                      required
-                      placeholder="e.g. Wereda 01"
-                      className="w-full px-3 py-2.5 bg-slate-950/90 border border-slate-700 rounded-xl text-white placeholder-slate-500 focus:ring-2 focus:ring-amber-500 outline-none text-xs"
-                      value={address.wereda}
-                      onChange={(e) => setAddress({ ...address, wereda: e.target.value })}
-                    />
-                  </div>
-
-                  <div className="space-y-1">
-                    <label className="text-xs font-bold text-slate-300 uppercase">Kebele / ቀበሌ</label>
-                    <input
-                      type="text"
-                      placeholder="e.g. Kebele 02"
-                      className="w-full px-3 py-2.5 bg-slate-950/90 border border-slate-700 rounded-xl text-white placeholder-slate-500 focus:ring-2 focus:ring-amber-500 outline-none text-xs"
-                      value={address.kebele}
-                      onChange={(e) => setAddress({ ...address, kebele: e.target.value })}
-                    />
-                  </div>
+                {/* Hierarchical Address Details */}
+                <div className="p-3.5 bg-slate-950/70 rounded-2xl border border-slate-800">
+                  <AddressSelector
+                    value={address}
+                    onChange={setAddress}
+                    theme="dark"
+                    requireWereda={address.city === 'አሶሳ ከተማ' || address.locationType === 'zone'}
+                    requireKebele={false}
+                  />
                 </div>
 
                 {/* Trade License Upload */}
@@ -710,11 +660,18 @@ export const AuthPage: React.FC = () => {
                 onSubmit={handleAuth}
                 className="space-y-4"
               >
-                <div className="bg-amber-500/10 p-3.5 rounded-2xl border border-amber-500/30">
+                <div className="flex items-center justify-between bg-amber-500/10 p-3.5 rounded-2xl border border-amber-500/30 gap-2">
                   <p className="text-xs text-amber-200 font-semibold flex items-center">
                     <Shield className="w-4 h-4 mr-2 text-amber-400 shrink-0" />
                     የፖሊስ አባላት በክልል አድሚን የተመዘገባችሁበትን ኢሜል በማስገባት አካውንታችሁን አረጋግጡ፡፡
                   </p>
+                  <button
+                    type="button"
+                    onClick={() => { setMode('login'); setError(''); }}
+                    className="text-xs text-amber-400 hover:underline font-bold shrink-0"
+                  >
+                    ወደ ሎጊን ተመለስ
+                  </button>
                 </div>
 
                 <div className="space-y-1.5">
@@ -744,7 +701,7 @@ export const AuthPage: React.FC = () => {
                     <p><span className="font-semibold text-slate-300">ስም:</span> {fullName}</p>
                     <p><span className="font-semibold text-slate-300">ሚና (Role):</span> {preRegisteredRole.replace('_', ' ').toUpperCase()}</p>
                     {preRegisteredJurisdiction && (
-                      <p><span className="font-semibold text-slate-300">የስራ ክልል:</span> {preRegisteredJurisdiction.zone || preRegisteredJurisdiction.city || preRegisteredJurisdiction.wereda || 'Regional'}</p>
+                      <p><span className="font-semibold text-slate-300">የስራ ክልል:</span> {formatAddressSummary(preRegisteredJurisdiction)}</p>
                     )}
                   </motion.div>
                 )}

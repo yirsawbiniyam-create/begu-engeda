@@ -48,19 +48,20 @@ import {
   Share2,
   CheckCheck,
   UserCheck,
-  Youtube
+  Youtube,
+  TrendingUp
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { 
   BarChart, 
   Bar, 
+  AreaChart,
+  Area,
   XAxis, 
   YAxis, 
   CartesianGrid, 
   Tooltip, 
   ResponsiveContainer,
-  LineChart,
-  Line,
   PieChart,
   Pie,
   Cell
@@ -71,19 +72,28 @@ import {
   where, 
   onSnapshot, 
   addDoc, 
+  setDoc,
   updateDoc, 
   deleteDoc, 
   doc, 
-  orderBy, 
-  limit, 
   getDocs 
 } from 'firebase/firestore';
+import { createUserWithEmailAndPassword, signOut as firebaseSignOut } from 'firebase/auth';
 import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
 import imageCompression from 'browser-image-compression';
-import { auth, db, storage } from '../lib/firebase';
+import { auth, db, storage, getSecondaryAuth } from '../lib/firebase';
 import { useAuth } from '../lib/AuthContext';
 import { useSystemConfig } from '../lib/useSystemConfig';
 import { cn, handleFirestoreError, OperationType } from '../lib/utils';
+import { AddressSelector } from './AddressSelector';
+import {
+  REGION_NAME,
+  StructuredAddress,
+  doesAddressMatchJurisdiction,
+  formatAddressSummary,
+  getCityConfig,
+  canonicalizeKebeleInput
+} from '../lib/locations';
 import { format } from 'date-fns';
 
 // --- Sub-components ---
@@ -146,6 +156,11 @@ export const Dashboard: React.FC = () => {
   const [copiedField, setCopiedField] = useState<string | null>(null);
   const [userSearchQuery, setUserSearchQuery] = useState('');
   const [userRoleFilter, setUserRoleFilter] = useState<'all' | 'police' | 'receptionist' | 'pre_registered'>('all');
+  const [reportSearchQuery, setReportSearchQuery] = useState('');
+  const [reportDatePreset, setReportDatePreset] = useState<'all' | 'today' | '7d' | '30d' | 'custom'>('all');
+  const [reportDateFrom, setReportDateFrom] = useState('');
+  const [reportDateTo, setReportDateTo] = useState('');
+  const [reportStatusFilter, setReportStatusFilter] = useState<'all' | 'wanted' | 'clear' | 'unread'>('all');
   const [editingPasswordMode, setEditingPasswordMode] = useState(false);
   const [newPasswordInput, setNewPasswordInput] = useState('');
   const [isUpdatingPassword, setIsUpdatingPassword] = useState(false);
@@ -155,14 +170,37 @@ export const Dashboard: React.FC = () => {
   const [unreadCount, setUnreadCount] = useState(0);
   const reportsCountRef = React.useRef(0);
   const isFirstLoad = React.useRef(true);
+  const seenReportIdsRef = React.useRef<Set<string>>(new Set());
+  const lastAlertUidRef = React.useRef<string | null>(null);
+  const toastTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [realtimeToast, setRealtimeToast] = useState<{ report: any; count: number } | null>(null);
+  const [liveAlertReports, setLiveAlertReports] = useState<any[]>([]);
   const [showUserModal, setShowUserModal] = useState(false);
-  const [userFormData, setUserFormData] = useState({
+  const [chartRange, setChartRange] = useState<'7d' | '14d' | '30d'>('14d');
+  const [chartType, setChartType] = useState<'area' | 'bar'>('area');
+  const [userFormData, setUserFormData] = useState<{
+    fullName: string;
+    username: string;
+    phoneNumber: string;
+    email: string;
+    password: string;
+    role: 'kebele_police' | 'wereda_police' | 'city_police' | 'zone_police';
+    jurisdiction: StructuredAddress;
+  }>({
     fullName: '',
+    username: '',
     phoneNumber: '',
     email: '',
     password: '',
-    role: 'wereda_police',
-    jurisdiction: { zone: '', city: '', wereda: '', region: 'Benishangul-Gumuz', kebele: '' }
+    role: 'city_police',
+    jurisdiction: {
+      region: REGION_NAME,
+      locationType: 'city_admin',
+      zone: '',
+      city: 'አሶሳ ከተማ',
+      wereda: '',
+      kebele: ''
+    }
   });
 
   const handleLogoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -222,22 +260,44 @@ export const Dashboard: React.FC = () => {
   };
 
   // Profile Edit State
-  const [editProfileData, setEditProfileData] = useState({
+  const [editProfileData, setEditProfileData] = useState<{
+    fullName: string;
+    phoneNumber: string;
+    hotelName: string;
+    hotelAddress: StructuredAddress;
+    policeJurisdiction: StructuredAddress;
+  }>({
     fullName: '',
     phoneNumber: '',
     hotelName: '',
-    hotelAddress: { city: '', zone: '', wereda: '', region: 'Benishangul-Gumuz', kebele: '' },
-    policeJurisdiction: { city: '', zone: '', region: 'Benishangul-Gumuz' }
+    hotelAddress: { region: REGION_NAME, locationType: 'city_admin', city: 'አሶሳ ከተማ', zone: '', wereda: '', kebele: '' },
+    policeJurisdiction: { region: REGION_NAME, locationType: 'city_admin', city: '', zone: '', wereda: '', kebele: '' }
   });
 
   useEffect(() => {
     if (profile) {
+      const ha = profile.hotelAddress || {};
+      const pj = profile.policeJurisdiction || {};
       setEditProfileData({
         fullName: profile.fullName || '',
         phoneNumber: profile.phoneNumber || '',
         hotelName: profile.hotelName || '',
-        hotelAddress: profile.hotelAddress || { city: '', zone: '', wereda: '', region: 'Benishangul-Gumuz', kebele: '' },
-        policeJurisdiction: profile.policeJurisdiction || { city: '', zone: '', region: 'Benishangul-Gumuz' }
+        hotelAddress: {
+          region: ha.region || REGION_NAME,
+          locationType: ha.locationType || (ha.zone && !ha.city ? 'zone' : 'city_admin'),
+          city: ha.city || '',
+          zone: ha.zone || '',
+          wereda: ha.wereda || '',
+          kebele: ha.kebele || ''
+        },
+        policeJurisdiction: {
+          region: pj.region || REGION_NAME,
+          locationType: pj.locationType || (pj.zone && !pj.city ? 'zone' : 'city_admin'),
+          city: pj.city || '',
+          zone: pj.zone || '',
+          wereda: pj.wereda || '',
+          kebele: pj.kebele || ''
+        }
       });
     }
   }, [profile]);
@@ -254,10 +314,20 @@ export const Dashboard: React.FC = () => {
     if (!user) return;
     try {
       setIsUploading(true);
-      await updateDoc(doc(db, 'users', user.uid), {
-        ...editProfileData,
-        updatedAt: new Date().toISOString()
-      });
+      const updatePayload: Record<string, any> = {
+        fullName: editProfileData.fullName.trim(),
+        phoneNumber: editProfileData.phoneNumber.trim(),
+        updatedAt: new Date().toISOString(),
+      };
+      if (profile?.role === 'receptionist') {
+        updatePayload.hotelName = editProfileData.hotelName.trim();
+        updatePayload.hotelAddress = {
+          ...editProfileData.hotelAddress,
+          wereda: editProfileData.hotelAddress.wereda.trim(),
+          kebele: canonicalizeKebeleInput(editProfileData.hotelAddress.kebele),
+        };
+      }
+      await updateDoc(doc(db, 'users', user.uid), updatePayload);
       setIsEditingProfile(false);
     } catch (err) {
       console.error(err);
@@ -270,6 +340,7 @@ export const Dashboard: React.FC = () => {
   // Form State
   const [formData, setFormData] = useState({
     guestName: '',
+    idNumber: '',
     phoneNumber: '',
     origin: '',
     purpose: '',
@@ -292,22 +363,36 @@ export const Dashboard: React.FC = () => {
     } else if (profile.role === 'regional_police') {
       reportsQuery = query(collection(db, 'reports'));
     } else {
-      // Zone/City/Wereda Police - filter by jurisdiction
+      // Zone/City/Wereda/Kebele Police - query by primary single-field scope to avoid composite index issues,
+      // then enforce exact hierarchical address match (including wereda & kebele) on snapshot.
+      const jur = profile.policeJurisdiction || {};
       let jurisdictionKey = '';
       let jurisdictionValue = '';
       
       if (profile.role === 'zone_police') {
         jurisdictionKey = 'hotelAddress.zone';
-        jurisdictionValue = profile.policeJurisdiction?.zone;
+        jurisdictionValue = jur.zone;
       } else if (profile.role === 'city_police') {
         jurisdictionKey = 'hotelAddress.city';
-        jurisdictionValue = profile.policeJurisdiction?.city;
+        jurisdictionValue = jur.city;
+      } else if (profile.role === 'kebele_police') {
+        jurisdictionKey = 'hotelAddress.kebele';
+        jurisdictionValue = jur.kebele;
       } else if (profile.role === 'wereda_police') {
-        jurisdictionKey = 'hotelAddress.wereda';
-        jurisdictionValue = profile.policeJurisdiction?.wereda;
+        if (jur.city) {
+          jurisdictionKey = 'hotelAddress.city';
+          jurisdictionValue = jur.city;
+        } else if (jur.zone) {
+          jurisdictionKey = 'hotelAddress.zone';
+          jurisdictionValue = jur.zone;
+        } else if (jur.wereda) {
+          jurisdictionKey = 'hotelAddress.wereda';
+          jurisdictionValue = jur.wereda;
+        }
       }
       
       if (!jurisdictionKey || !jurisdictionValue) {
+        setReports([]);
         return;
       }
 
@@ -317,18 +402,55 @@ export const Dashboard: React.FC = () => {
       );
     }
 
+    if (lastAlertUidRef.current !== (user?.uid || null)) {
+      lastAlertUidRef.current = user?.uid || null;
+      isFirstLoad.current = true;
+      seenReportIdsRef.current = new Set();
+      setRealtimeToast(null);
+      setLiveAlertReports([]);
+    }
+
     const unsubReports = onSnapshot(reportsQuery, (snapshot) => {
-      const data = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+      const rawData = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
       
+      // Enforce exact hierarchical address match for police users
+      const scopedData = profile.role === 'receptionist' || profile.role === 'regional_police'
+        ? rawData
+        : rawData.filter((r: any) =>
+            doesAddressMatchJurisdiction(r.hotelAddress, profile.role, profile.policeJurisdiction)
+          );
+
       // Sort client-side to avoid composite index requirement
-      const sortedData = data.sort((a: any, b: any) => 
+      const sortedData = scopedData.sort((a: any, b: any) => 
         new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
       );
 
-      // Notification sound for new reports
-      if (!isFirstLoad.current && sortedData.length > reportsCountRef.current) {
+      // Detect newly registered guest entries in real-time
+      const newlyAdded = isFirstLoad.current
+        ? []
+        : sortedData.filter((r: any) => !seenReportIdsRef.current.has(r.id));
+
+      seenReportIdsRef.current = new Set(sortedData.map((r: any) => r.id));
+
+      if (!isFirstLoad.current && newlyAdded.length > 0) {
         const audio = new Audio('https://assets.mixkit.co/active_storage/sfx/2357/2357-preview.mp3');
         audio.play().catch(e => console.log('Audio play failed:', e));
+
+        if (profile.role !== 'receptionist') {
+          const latestReport = newlyAdded[0];
+          setRealtimeToast({ report: latestReport, count: newlyAdded.length });
+          if (toastTimerRef.current) {
+            clearTimeout(toastTimerRef.current);
+          }
+          toastTimerRef.current = setTimeout(() => {
+            setRealtimeToast(null);
+          }, 10000);
+
+          setLiveAlertReports((prev) => {
+            const existingIds = new Set(newlyAdded.map((n: any) => n.id));
+            return [...newlyAdded, ...prev.filter((p) => !existingIds.has(p.id))].slice(0, 10);
+          });
+        }
       }
       
       reportsCountRef.current = sortedData.length;
@@ -351,26 +473,35 @@ export const Dashboard: React.FC = () => {
       handleFirestoreError(error, OperationType.LIST, 'wanted_persons');
     });
 
-    const unsubUsers = onSnapshot(query(collection(db, 'users')), (snapshot) => {
-      const usersData = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-      setAllUsers(usersData);
-      setPoliceUsers(usersData.filter((u: any) => ['zone_police', 'city_police', 'wereda_police'].includes(u.role)));
-    }, (error) => {
-      handleFirestoreError(error, OperationType.LIST, 'users');
-    });
+    let unsubUsers = () => {};
+    if (['regional_police', 'zone_police', 'city_police', 'wereda_police', 'kebele_police'].includes(profile.role)) {
+      unsubUsers = onSnapshot(query(collection(db, 'users')), (snapshot) => {
+        const usersData = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+        setAllUsers(usersData);
+        setPoliceUsers(usersData.filter((u: any) => ['zone_police', 'city_police', 'wereda_police', 'kebele_police'].includes(u.role)));
+      }, (error) => {
+        handleFirestoreError(error, OperationType.LIST, 'users');
+      });
+    }
 
-    const unsubPreUsers = onSnapshot(collection(db, 'pre_registered_users'), (snapshot) => {
-      const preData = snapshot.docs.map(doc => ({ id: doc.id, isPreRegistered: true, ...doc.data() }));
-      setPreRegisteredList(preData);
-    }, (error) => {
-      console.warn('pre_registered_users listener:', error);
-    });
+    let unsubPreUsers = () => {};
+    if (profile.role === 'regional_police') {
+      unsubPreUsers = onSnapshot(collection(db, 'pre_registered_users'), (snapshot) => {
+        const preData = snapshot.docs.map(doc => ({ id: doc.id, isPreRegistered: true, ...doc.data() }));
+        setPreRegisteredList(preData);
+      }, (error) => {
+        console.warn('pre_registered_users listener:', error);
+      });
+    }
 
     return () => {
       unsubReports();
       unsubWanted();
       unsubUsers();
       unsubPreUsers();
+      if (toastTimerRef.current) {
+        clearTimeout(toastTimerRef.current);
+      }
     };
   }, [profile, user]);
 
@@ -427,6 +558,7 @@ export const Dashboard: React.FC = () => {
       setTimeout(() => setShowSuccessToast(false), 5000);
       setFormData({
         guestName: '',
+        idNumber: '',
         phoneNumber: '',
         origin: '',
         purpose: '',
@@ -440,6 +572,8 @@ export const Dashboard: React.FC = () => {
   };
 
   const markAsRead = async (reportId: string) => {
+    setLiveAlertReports((prev) => prev.filter((r) => r.id !== reportId));
+    setRealtimeToast((prev) => (prev?.report?.id === reportId ? null : prev));
     try {
       await updateDoc(doc(db, 'reports', reportId), { isReadByPolice: true });
     } catch (err) {
@@ -448,17 +582,47 @@ export const Dashboard: React.FC = () => {
   };
 
   const renderOverview = () => {
-    // Prepare chart data
-    const last7Days = Array.from({ length: 7 }, (_, i) => {
+    const daysCount = chartRange === '7d' ? 7 : chartRange === '14d' ? 14 : 30;
+    const dayBuckets = Array.from({ length: daysCount }, (_, i) => {
       const d = new Date();
-      d.setDate(d.getDate() - i);
-      return format(d, 'MMM dd');
-    }).reverse();
+      d.setDate(d.getDate() - (daysCount - 1 - i));
+      return {
+        isoKey: format(d, 'yyyy-MM-dd'),
+        label: format(d, 'MMM dd'),
+        fullDate: format(d, 'MMM dd, yyyy'),
+      };
+    });
 
-    const chartData = last7Days.map(day => ({
-      name: day,
-      reports: reports.filter(r => format(new Date(r.createdAt), 'MMM dd') === day).length
-    }));
+    const reportsByDay = new Map<string, { total: number; wanted: number }>();
+    reports.forEach((r) => {
+      if (!r.createdAt) return;
+      const parsed = new Date(r.createdAt);
+      if (Number.isNaN(parsed.getTime())) return;
+      const key = format(parsed, 'yyyy-MM-dd');
+      const current = reportsByDay.get(key) || { total: 0, wanted: 0 };
+      current.total += 1;
+      if (r.isWantedMatch) current.wanted += 1;
+      reportsByDay.set(key, current);
+    });
+
+    const chartData = dayBuckets.map((bucket) => {
+      const stats = reportsByDay.get(bucket.isoKey) || { total: 0, wanted: 0 };
+      return {
+        name: bucket.label,
+        fullDate: bucket.fullDate,
+        entries: stats.total,
+        wanted: stats.wanted,
+      };
+    });
+
+    const periodTotalEntries = chartData.reduce((sum, d) => sum + d.entries, 0);
+    const dailyAverage = (periodTotalEntries / daysCount).toFixed(1);
+    const todayKey = format(new Date(), 'yyyy-MM-dd');
+    const todayEntries = reportsByDay.get(todayKey)?.total || 0;
+    const peakDay = chartData.reduce(
+      (max, curr) => (curr.entries > max.entries ? curr : max),
+      chartData[0] || { name: '-', entries: 0, fullDate: '-' }
+    );
 
     const statusData = [
       { name: 'Clear / ንጹህ', value: reports.filter(r => !r.isWantedMatch).length, color: '#10b981' },
@@ -470,7 +634,7 @@ export const Dashboard: React.FC = () => {
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 xl:grid-cols-5 gap-4">
           <StatCard 
             label="Total Reports / ጠቅላላ ሪፖርቶች" 
-            value={reports.length} 
+            value={<span className="tabular-nums">{reports.length}</span>} 
             icon={FileText} 
             color="bg-blue-600" 
           />
@@ -478,13 +642,13 @@ export const Dashboard: React.FC = () => {
             <>
               <StatCard 
                 label="Total Hotels / ጠቅላላ ሆቴሎች" 
-                value={allUsers.filter(u => u.role === 'receptionist').length} 
+                value={<span className="tabular-nums">{allUsers.filter(u => u.role === 'receptionist').length}</span>} 
                 icon={Hotel} 
                 color="bg-emerald-600" 
               />
               <StatCard 
                 label="Police Users / የፖሊስ ተጠቃሚዎች" 
-                value={allUsers.filter(u => ['zone_police', 'city_police', 'wereda_police'].includes(u.role)).length} 
+                value={<span className="tabular-nums">{allUsers.filter(u => ['zone_police', 'city_police', 'wereda_police', 'kebele_police'].includes(u.role)).length}</span>} 
                 icon={Shield} 
                 color="bg-amber-600" 
               />
@@ -494,19 +658,19 @@ export const Dashboard: React.FC = () => {
             <>
               <StatCard 
                 label="Wanted Matches / የተገኙ ተፈላጊዎች" 
-                value={reports.filter(r => r.isWantedMatch).length} 
+                value={<span className="tabular-nums">{reports.filter(r => r.isWantedMatch).length}</span>} 
                 icon={ShieldAlert} 
                 color="bg-red-600" 
               />
               <StatCard 
                 label="Active Wanted / ንቁ ተፈላጊዎች" 
-                value={wantedPersons.length} 
+                value={<span className="tabular-nums">{wantedPersons.length}</span>} 
                 icon={Users} 
                 color="bg-amber-600" 
               />
               <StatCard 
                 label="Unread Alerts / ያልተነበቡ ማስጠንቀቂያዎች" 
-                value={notifications.length} 
+                value={<span className="tabular-nums">{notifications.length}</span>} 
                 icon={Bell} 
                 color="bg-indigo-600" 
               />
@@ -519,26 +683,163 @@ export const Dashboard: React.FC = () => {
             "bg-white p-6 md:p-7 rounded-3xl border border-slate-200/90 shadow-sm",
             profile?.role === 'receptionist' ? "lg:col-span-3" : "lg:col-span-2"
           )}>
-            <div className="flex items-center justify-between mb-6">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-5">
               <div>
-                <h3 className="text-lg font-extrabold text-slate-900">Report Trends / የሪፖርት ሁኔታ</h3>
-                <p className="text-xs text-slate-500 font-medium mt-0.5">Last 7 Days Activity / ያለፉት 7 ቀናት የእንግዶች ምዝገባ</p>
+                <div className="flex items-center gap-2">
+                  <TrendingUp className="w-5 h-5 text-amber-600 shrink-0" />
+                  <h3 className="text-lg font-extrabold text-slate-900">Daily Guest Entries / የዕለት እንግዶች ፍሰት</h3>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 font-medium mt-1">
+                  <span>Foot traffic trend</span>
+                  <span aria-hidden="true">·</span>
+                  <span className="tabular-nums">Today: <strong className="text-slate-800">{todayEntries}</strong></span>
+                  <span aria-hidden="true">·</span>
+                  <span className="tabular-nums">Avg/day: <strong className="text-slate-800">{dailyAverage}</strong></span>
+                  <span aria-hidden="true">·</span>
+                  <span className="tabular-nums">Peak: <strong className="text-slate-800">{peakDay.entries}</strong> ({peakDay.name})</span>
+                </div>
               </div>
-              <span className="px-3 py-1 bg-amber-50 text-amber-700 border border-amber-200/60 rounded-full text-xs font-bold">
-                Weekly Analysis
-              </span>
+
+              {/* Interactive Range & Chart Type Controls */}
+              <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                <div className="flex items-center p-1 bg-slate-100 rounded-xl border border-slate-200/70">
+                  {(['7d', '14d', '30d'] as const).map((range) => (
+                    <button
+                      key={range}
+                      type="button"
+                      onClick={() => setChartRange(range)}
+                      className={cn(
+                        "px-2.5 py-1 text-xs font-bold rounded-lg transition-colors whitespace-nowrap shrink-0",
+                        chartRange === range
+                          ? "bg-white text-slate-900 shadow-xs"
+                          : "text-slate-600 hover:text-slate-900"
+                      )}
+                    >
+                      {range === '7d' ? '7 Days' : range === '14d' ? '14 Days' : '30 Days'}
+                    </button>
+                  ))}
+                </div>
+                <div className="flex items-center p-1 bg-slate-100 rounded-xl border border-slate-200/70">
+                  <button
+                    type="button"
+                    onClick={() => setChartType('area')}
+                    className={cn(
+                      "px-2.5 py-1 text-xs font-bold rounded-lg transition-colors whitespace-nowrap shrink-0",
+                      chartType === 'area'
+                        ? "bg-white text-amber-700 shadow-xs"
+                        : "text-slate-600 hover:text-slate-900"
+                    )}
+                  >
+                    Trend
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setChartType('bar')}
+                    className={cn(
+                      "px-2.5 py-1 text-xs font-bold rounded-lg transition-colors whitespace-nowrap shrink-0",
+                      chartType === 'bar'
+                        ? "bg-white text-amber-700 shadow-xs"
+                        : "text-slate-600 hover:text-slate-900"
+                    )}
+                  >
+                    Bars
+                  </button>
+                </div>
+              </div>
             </div>
+
             <div className="h-80 w-full min-h-[320px]">
               <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={chartData}>
-                  <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e2e8f0" />
-                  <XAxis dataKey="name" axisLine={false} tickLine={false} tick={{ fill: '#475569', fontSize: 12, fontWeight: 600 }} />
-                  <YAxis axisLine={false} tickLine={false} tick={{ fill: '#475569', fontSize: 12, fontWeight: 600 }} />
-                  <Tooltip 
-                    contentStyle={{ borderRadius: '16px', border: '1px solid #cbd5e1', boxShadow: '0 10px 25px -5px rgb(0 0 0 / 0.1)', fontWeight: 'bold' }}
-                  />
-                  <Bar dataKey="reports" fill="#d97706" radius={[6, 6, 0, 0]} barSize={38} />
-                </BarChart>
+                {chartType === 'area' ? (
+                  <AreaChart data={chartData} margin={{ top: 10, right: 12, left: -12, bottom: 0 }}>
+                    <defs>
+                      <linearGradient id="guestEntriesFill" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="5%" stopColor="#d97706" stopOpacity={0.32} />
+                        <stop offset="95%" stopColor="#d97706" stopOpacity={0.02} />
+                      </linearGradient>
+                    </defs>
+                    <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e2e8f0" />
+                    <XAxis
+                      dataKey="name"
+                      axisLine={false}
+                      tickLine={false}
+                      minTickGap={16}
+                      tick={{ fill: '#475569', fontSize: 12, fontWeight: 600 }}
+                    />
+                    <YAxis
+                      allowDecimals={false}
+                      axisLine={false}
+                      tickLine={false}
+                      tick={{ fill: '#475569', fontSize: 12, fontWeight: 600 }}
+                    />
+                    <Tooltip
+                      content={({ active, payload }) => {
+                        if (!active || !payload || !payload.length) return null;
+                        const row = payload[0].payload;
+                        return (
+                          <div className="bg-slate-950 text-white px-3.5 py-2.5 rounded-xl border border-slate-800 shadow-xl text-xs space-y-1">
+                            <p className="font-bold text-amber-300">{row.fullDate}</p>
+                            <p className="tabular-nums font-semibold">
+                              Guest Entries / እንግዶች: <span className="font-extrabold text-white">{row.entries}</span>
+                            </p>
+                            {profile?.role !== 'receptionist' && row.wanted > 0 && (
+                              <p className="tabular-nums font-semibold text-rose-400">
+                                Wanted Alerts / ተፈላጊ: {row.wanted}
+                              </p>
+                            )}
+                          </div>
+                        );
+                      }}
+                    />
+                    <Area
+                      type="monotone"
+                      dataKey="entries"
+                      name="Daily Guest Entries"
+                      stroke="#d97706"
+                      strokeWidth={2.5}
+                      fillOpacity={1}
+                      fill="url(#guestEntriesFill)"
+                      activeDot={{ r: 5, fill: '#b45309', stroke: '#ffffff', strokeWidth: 2 }}
+                    />
+                  </AreaChart>
+                ) : (
+                  <BarChart data={chartData} margin={{ top: 10, right: 12, left: -12, bottom: 0 }}>
+                    <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e2e8f0" />
+                    <XAxis
+                      dataKey="name"
+                      axisLine={false}
+                      tickLine={false}
+                      minTickGap={16}
+                      tick={{ fill: '#475569', fontSize: 12, fontWeight: 600 }}
+                    />
+                    <YAxis
+                      allowDecimals={false}
+                      axisLine={false}
+                      tickLine={false}
+                      tick={{ fill: '#475569', fontSize: 12, fontWeight: 600 }}
+                    />
+                    <Tooltip
+                      content={({ active, payload }) => {
+                        if (!active || !payload || !payload.length) return null;
+                        const row = payload[0].payload;
+                        return (
+                          <div className="bg-slate-950 text-white px-3.5 py-2.5 rounded-xl border border-slate-800 shadow-xl text-xs space-y-1">
+                            <p className="font-bold text-amber-300">{row.fullDate}</p>
+                            <p className="tabular-nums font-semibold">
+                              Guest Entries / እንግዶች: <span className="font-extrabold text-white">{row.entries}</span>
+                            </p>
+                            {profile?.role !== 'receptionist' && row.wanted > 0 && (
+                              <p className="tabular-nums font-semibold text-rose-400">
+                                Wanted Alerts / ተፈላጊ: {row.wanted}
+                              </p>
+                            )}
+                          </div>
+                        );
+                      }}
+                    />
+                    <Bar dataKey="entries" name="Daily Guest Entries" fill="#d97706" radius={[6, 6, 0, 0]} maxBarSize={38} />
+                  </BarChart>
+                )}
               </ResponsiveContainer>
             </div>
           </div>
@@ -549,11 +850,8 @@ export const Dashboard: React.FC = () => {
                 <div className="flex items-center justify-between mb-4">
                   <div>
                     <h3 className="text-lg font-extrabold text-slate-900">Status Distribution</h3>
-                    <p className="text-xs text-slate-500 font-medium mt-0.5">የሁኔታዎች ስርጭት</p>
+                    <p className="text-xs text-slate-500 font-medium mt-0.5">የሁኔታዎች ስርጭት · Real-time</p>
                   </div>
-                  <span className="px-2.5 py-1 bg-slate-100 text-slate-700 rounded-full text-xs font-bold">
-                    Real-time
-                  </span>
                 </div>
                 <div className="h-56 w-full min-h-[220px]">
                   <ResponsiveContainer width="100%" height="100%">
@@ -583,7 +881,7 @@ export const Dashboard: React.FC = () => {
                       <div className="w-3.5 h-3.5 rounded-full mr-2.5 shadow-xs" style={{ backgroundColor: item.color }} />
                       <span className="text-xs font-bold text-slate-700">{item.name}</span>
                     </div>
-                    <span className="text-xs font-black text-slate-900 px-2 py-0.5 bg-white rounded-lg border border-slate-200 shadow-2xs">{item.value}</span>
+                    <span className="text-xs font-black text-slate-900 tabular-nums px-2 py-0.5 bg-white rounded-lg border border-slate-200 shadow-2xs">{item.value}</span>
                   </div>
                 ))}
               </div>
@@ -638,7 +936,7 @@ export const Dashboard: React.FC = () => {
                     <td className="px-6 py-4">
                       <p className="text-sm font-bold text-slate-800">{report.hotelName}</p>
                       <p className="text-xs text-slate-400 font-medium">
-                        {report.hotelAddress?.city || report.hotelAddress?.zone}, {report.hotelAddress?.wereda}{report.hotelAddress?.kebele ? `, ${report.hotelAddress.kebele}` : ''}
+                        {formatAddressSummary(report.hotelAddress)}
                       </p>
                     </td>
                     <td className="px-6 py-4">
@@ -775,18 +1073,19 @@ export const Dashboard: React.FC = () => {
 
   const renderUserManagement = () => {
     const receptionists = allUsers.filter(u => u.role === 'receptionist');
-    const police = allUsers.filter(u => ['zone_police', 'city_police', 'wereda_police', 'regional_police'].includes(u.role));
+    const police = allUsers.filter(u => ['zone_police', 'city_police', 'wereda_police', 'kebele_police', 'regional_police'].includes(u.role));
     
     // Filter by search query
     const filterUser = (u: any) => {
       if (!userSearchQuery.trim()) return true;
       const q = userSearchQuery.toLowerCase();
       const name = (u.fullName || '').toLowerCase();
+      const username = (u.username || '').toLowerCase();
       const email = (u.email || '').toLowerCase();
       const phone = (u.phoneNumber || '').toLowerCase();
       const hotel = (u.hotelName || '').toLowerCase();
-      const loc = `${u.hotelAddress?.zone || ''} ${u.hotelAddress?.city || ''} ${u.hotelAddress?.wereda || ''} ${u.policeJurisdiction?.zone || ''} ${u.policeJurisdiction?.city || ''} ${u.jurisdiction?.zone || ''} ${u.jurisdiction?.city || ''} ${u.jurisdiction?.wereda || ''}`.toLowerCase();
-      return name.includes(q) || email.includes(q) || phone.includes(q) || hotel.includes(q) || loc.includes(q);
+      const loc = `${u.hotelAddress?.zone || ''} ${u.hotelAddress?.city || ''} ${u.hotelAddress?.wereda || ''} ${u.hotelAddress?.kebele || ''} ${u.policeJurisdiction?.zone || ''} ${u.policeJurisdiction?.city || ''} ${u.policeJurisdiction?.wereda || ''} ${u.policeJurisdiction?.kebele || ''} ${u.jurisdiction?.zone || ''} ${u.jurisdiction?.city || ''} ${u.jurisdiction?.wereda || ''} ${u.jurisdiction?.kebele || ''}`.toLowerCase();
+      return name.includes(q) || username.includes(q) || email.includes(q) || phone.includes(q) || hotel.includes(q) || loc.includes(q);
     };
 
     const filteredPolice = police.filter(filterUser);
@@ -808,7 +1107,7 @@ export const Dashboard: React.FC = () => {
             className="flex items-center justify-center px-5 py-3 bg-amber-600 hover:bg-amber-700 text-white rounded-xl transition font-bold shadow-lg shadow-amber-100 shrink-0"
           >
             <Plus className="w-5 h-5 mr-2" />
-            Pre-register Police / ፖሊስ አስቀድመህ መዝግብ
+            Register Police / ፖሊስ መዝግብ
           </button>
         </div>
 
@@ -911,7 +1210,7 @@ export const Dashboard: React.FC = () => {
                             Pending / በመጠባበቅ ላይ
                           </span>
                         </div>
-                        <p className="text-xs text-slate-500 font-semibold">{u.role?.replace('_', ' ')} • {u.jurisdiction?.zone || u.jurisdiction?.city || u.jurisdiction?.wereda}</p>
+                        <p className="text-xs text-slate-500 font-semibold">{u.role?.replace('_', ' ')} · {formatAddressSummary(u.jurisdiction)}</p>
                         <p className="text-xs text-slate-400 mt-0.5">{u.phoneNumber || 'No phone'}</p>
                       </div>
                       <button
@@ -1017,7 +1316,7 @@ export const Dashboard: React.FC = () => {
                               {u.role?.replace('_', ' ')}
                             </span>
                             <p className="text-[11px] text-slate-500 truncate mt-0.5">
-                              {u.policeJurisdiction?.zone} {u.policeJurisdiction?.city || u.policeJurisdiction?.wereda || ''}
+                              {formatAddressSummary(u.policeJurisdiction)}
                             </p>
                           </div>
                         </div>
@@ -1026,20 +1325,23 @@ export const Dashboard: React.FC = () => {
                           <a href={`tel:${u.phoneNumber}`} className="text-xs font-bold text-amber-700 hover:underline block">
                             {u.phoneNumber || 'No phone'}
                           </a>
+                          {u.username && (
+                            <span className="text-[11px] font-mono text-slate-500 block mt-0.5">@{u.username}</span>
+                          )}
                         </div>
                       </div>
 
                       {/* Credentials Display Row */}
                       <div className="bg-slate-50 rounded-xl p-3 border border-slate-200/70 space-y-2">
-                        {/* Email */}
+                        {/* Email / Username */}
                         <div className="flex items-center justify-between text-xs">
-                          <span className="text-slate-500 font-medium">ኢሜል (Email):</span>
+                          <span className="text-slate-500 font-medium">ኢሜል / መለያ:</span>
                           <div className="flex items-center space-x-1.5">
-                            <span className="font-mono font-bold text-slate-800 truncate max-w-[190px]">{u.email}</span>
+                            <span className="font-mono font-bold text-slate-800 truncate max-w-[190px]">{u.username ? `${u.username} (${u.email})` : u.email}</span>
                             <button
-                              onClick={() => handleCopyEmail(u.email, u.id)}
+                              onClick={() => handleCopyEmail(u.username || u.email, u.id)}
                               className="p-1 text-slate-400 hover:text-amber-600 rounded"
-                              title="Copy Email"
+                              title="Copy Username / Email"
                             >
                               {isEmailCopied ? <Check className="w-3.5 h-3.5 text-green-600" /> : <Copy className="w-3.5 h-3.5" />}
                             </button>
@@ -1135,7 +1437,7 @@ export const Dashboard: React.FC = () => {
                             <p className="font-bold text-slate-900 text-sm truncate">{u.hotelName || u.fullName}</p>
                             <p className="text-xs text-slate-600 truncate">ኃላፊ/ሪሴፕሽን: {u.fullName}</p>
                             <p className="text-[11px] text-slate-400 truncate mt-0.5">
-                              {u.hotelAddress?.zone || u.hotelAddress?.city}, {u.hotelAddress?.wereda}{u.hotelAddress?.kebele ? `, ቀበሌ ${u.hotelAddress.kebele}` : ''}
+                              {formatAddressSummary(u.hotelAddress)}
                             </p>
                           </div>
                         </div>
@@ -1304,22 +1606,18 @@ export const Dashboard: React.FC = () => {
 
     let hotels = allUsers.filter(u => u.role === 'receptionist');
     
-    // Filter hotels by jurisdiction for non-regional police
+    // Filter hotels by exact hierarchical jurisdiction for non-regional police
     if (profile?.role !== 'regional_police') {
-      if (profile?.role === 'zone_police') {
-        hotels = hotels.filter(h => h.hotelAddress?.zone === profile.policeJurisdiction?.zone);
-      } else if (profile?.role === 'city_police') {
-        hotels = hotels.filter(h => h.hotelAddress?.city === profile.policeJurisdiction?.city);
-      } else if (profile?.role === 'wereda_police') {
-        hotels = hotels.filter(h => h.hotelAddress?.wereda === profile.policeJurisdiction?.wereda);
-      }
+      hotels = hotels.filter(h =>
+        doesAddressMatchJurisdiction(h.hotelAddress, profile?.role, profile?.policeJurisdiction)
+      );
     }
     
-    // Group hotels by Zone -> City/Wereda
+    // Group hotels by Zone/City -> Sub-area
     const groupedHotels: any = {};
     hotels.forEach(hotel => {
-      const zone = hotel.hotelAddress?.zone || 'Unknown Zone';
-      const city = hotel.hotelAddress?.city || hotel.hotelAddress?.wereda || 'Unknown Area';
+      const zone = hotel.hotelAddress?.city || hotel.hotelAddress?.zone || 'Benishangul-Gumuz';
+      const city = hotel.hotelAddress?.wereda || hotel.hotelAddress?.kebele || 'Direct City Area / ቀጥታ ከተማ';
       
       if (!groupedHotels[zone]) groupedHotels[zone] = {};
       if (!groupedHotels[zone][city]) groupedHotels[zone][city] = [];
@@ -1343,7 +1641,7 @@ export const Dashboard: React.FC = () => {
                     <MapPin className="w-5 h-5 text-slate-950 font-black" />
                   </div>
                   <div>
-                    <h4 className="font-extrabold text-white text-base">Zone: {zone} / ዞን: {zone}</h4>
+                    <h4 className="font-extrabold text-white text-base">{zone}</h4>
                   </div>
                 </div>
                 <span className="px-3 py-1 bg-amber-500/20 border border-amber-500/40 text-amber-300 text-xs font-extrabold rounded-full">
@@ -1517,111 +1815,332 @@ export const Dashboard: React.FC = () => {
     </div>
   );
 
-  const renderReports = () => (
-    <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <h3 className="text-2xl font-black text-slate-900 tracking-tight">Reports Log / የእንግዶች ምዝገባ ሪፖርቶች</h3>
-          <p className="text-xs text-slate-500 font-medium mt-0.5">በክልሉ ሆቴሎች የተመዘገቡ እንግዶች ሙሉ ዝርዝርና ሁኔታ</p>
-        </div>
-        {profile?.role === 'receptionist' && (
-          <button 
-            onClick={() => setShowReportModal(true)}
-            className="flex items-center justify-center px-5 py-2.5 bg-amber-600 hover:bg-amber-700 text-white rounded-xl transition font-extrabold text-xs shadow-md shadow-amber-500/20 active:scale-[0.98]"
-          >
-            <Plus className="w-4 h-4 mr-2" />
-            New Guest Registration / አዲስ እንግዳ መመዝገቢያ
-          </button>
-        )}
-      </div>
+  const renderReports = () => {
+    const todayStr = format(new Date(), 'yyyy-MM-dd');
 
-      <div className="bg-white rounded-3xl border border-slate-200/90 shadow-sm overflow-hidden">
-        <div className="p-4 bg-slate-50/40 border-b border-slate-100 flex items-center justify-between">
-          <span className="text-xs font-black text-slate-700 uppercase tracking-wider">
-            Total Records: {reports.length}
-          </span>
+    const filteredReports = reports.filter((report) => {
+      // 1. Search by Name, Identification Number, Phone, Hotel, Room, or Address
+      if (reportSearchQuery.trim()) {
+        const q = reportSearchQuery.toLowerCase().trim();
+        const haystack = [
+          report.guestName,
+          report.idNumber,
+          report.phoneNumber,
+          report.hotelName,
+          report.roomNumber,
+          report.origin,
+          report.id,
+          formatAddressSummary(report.hotelAddress),
+        ]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase();
+        if (!haystack.includes(q)) return false;
+      }
+
+      // 2. Filter by Status
+      if (reportStatusFilter === 'wanted' && !report.isWantedMatch) return false;
+      if (reportStatusFilter === 'clear' && report.isWantedMatch) return false;
+      if (reportStatusFilter === 'unread' && report.isReadByPolice) return false;
+
+      // 3. Filter by Date
+      if (reportDatePreset !== 'all' || reportDateFrom || reportDateTo) {
+        const created = report.createdAt ? new Date(report.createdAt) : null;
+        if (!created || Number.isNaN(created.getTime())) return false;
+        const createdDateStr = format(created, 'yyyy-MM-dd');
+
+        if (reportDatePreset === 'today') {
+          if (createdDateStr !== todayStr) return false;
+        } else if (reportDatePreset === '7d') {
+          const cutoff = new Date();
+          cutoff.setDate(cutoff.getDate() - 6);
+          if (createdDateStr < format(cutoff, 'yyyy-MM-dd')) return false;
+        } else if (reportDatePreset === '30d') {
+          const cutoff = new Date();
+          cutoff.setDate(cutoff.getDate() - 29);
+          if (createdDateStr < format(cutoff, 'yyyy-MM-dd')) return false;
+        } else if (reportDatePreset === 'custom') {
+          if (reportDateFrom && createdDateStr < reportDateFrom) return false;
+          if (reportDateTo && createdDateStr > reportDateTo) return false;
+        }
+      }
+
+      return true;
+    });
+
+    const hasActiveReportFilters =
+      Boolean(reportSearchQuery.trim()) ||
+      reportDatePreset !== 'all' ||
+      Boolean(reportDateFrom) ||
+      Boolean(reportDateTo) ||
+      reportStatusFilter !== 'all';
+
+    const clearReportFilters = () => {
+      setReportSearchQuery('');
+      setReportDatePreset('all');
+      setReportDateFrom('');
+      setReportDateTo('');
+      setReportStatusFilter('all');
+    };
+
+    return (
+      <div className="space-y-6">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div>
+            <h3 className="text-2xl font-black text-slate-900 tracking-tight">Reports Log / የእንግዶች ምዝገባ ሪፖርቶች</h3>
+            <p className="text-xs text-slate-500 font-medium mt-0.5">በክልሉ ሆቴሎች የተመዘገቡ እንግዶች ሙሉ ዝርዝርና ሁኔታ</p>
+          </div>
+          {profile?.role === 'receptionist' && (
+            <button 
+              onClick={() => setShowReportModal(true)}
+              className="flex items-center justify-center px-5 py-2.5 bg-amber-600 hover:bg-amber-700 text-white rounded-xl transition font-extrabold text-xs shadow-md shadow-amber-500/20 active:scale-[0.98]"
+            >
+              <Plus className="w-4 h-4 mr-2" />
+              New Guest Registration / አዲስ እንግዳ መመዝገቢያ
+            </button>
+          )}
         </div>
-        <div className="overflow-x-auto scrollbar-hide touch-pan-x">
-          <table className="w-full text-left border-collapse min-w-[800px]">
-            <thead>
-              <tr className="bg-slate-950 text-slate-200 text-xs font-extrabold uppercase tracking-wider">
-                <th className="px-6 py-4">Guest / እንግዳ</th>
-                <th className="px-6 py-4">Hotel / ሆቴል</th>
-                <th className="px-6 py-4">Date / ቀን</th>
-                <th className="px-6 py-4">Status / ሁኔታ</th>
-                <th className="px-6 py-4 text-center">Action / ተግባር</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 text-sm">
-              {reports.map((report) => (
-                <tr key={report.id} className="hover:bg-amber-50/30 transition duration-150">
-                  <td className="px-6 py-4">
-                    <div className="flex items-center">
-                      <div className={cn(
-                        "w-10 h-10 rounded-2xl flex items-center justify-center mr-3 font-black text-white shadow-sm shrink-0",
-                        (report.isWantedMatch && profile?.role !== 'receptionist') ? "bg-rose-600" : "bg-slate-800"
-                      )}>
-                        {report.guestName?.[0] || 'G'}
-                      </div>
-                      <div className="min-w-0">
-                        <p className="font-extrabold text-slate-900 truncate">{report.guestName}</p>
-                        <p className="text-xs text-slate-500 font-semibold">{report.phoneNumber || 'No phone'}</p>
-                      </div>
-                    </div>
-                  </td>
-                  <td className="px-6 py-4">
-                    <p className="text-sm font-bold text-slate-800">{report.hotelName}</p>
-                    <p className="text-xs text-slate-400 font-medium">
-                      {report.hotelAddress?.city || report.hotelAddress?.zone}, {report.hotelAddress?.wereda}
-                    </p>
-                  </td>
-                  <td className="px-6 py-4">
-                    <div className="flex items-center text-xs font-semibold text-slate-600">
-                      <Calendar className="w-3.5 h-3.5 mr-1.5 text-slate-400" />
-                      {format(new Date(report.createdAt), 'MMM dd, yyyy')}
-                    </div>
-                  </td>
-                  <td className="px-6 py-4">
-                    {(report.isWantedMatch && profile?.role !== 'receptionist') ? (
-                      <span className="inline-flex items-center px-2.5 py-1 bg-rose-50 border border-rose-200 text-rose-700 text-[11px] font-extrabold rounded-full uppercase tracking-wider animate-pulse">
-                        <span className="w-1.5 h-1.5 rounded-full bg-rose-600 mr-1.5" />
-                        Wanted Match / ተፈላጊ
-                      </span>
-                    ) : (
-                      <span className="inline-flex items-center px-2.5 py-1 bg-emerald-50 border border-emerald-200 text-emerald-700 text-[11px] font-extrabold rounded-full uppercase tracking-wider">
-                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-600 mr-1.5" />
-                        Clear / ሰላም
-                      </span>
-                    )}
-                  </td>
-                  <td className="px-6 py-4 text-center">
-                    <button 
-                      onClick={() => {
-                        setSelectedReport(report);
-                        if (profile.role !== 'receptionist') markAsRead(report.id);
-                      }}
-                      className="p-2.5 text-slate-600 hover:text-amber-600 hover:bg-amber-50 rounded-xl transition border border-slate-200 hover:border-amber-300 shadow-2xs active:scale-[0.96]"
-                      title="View Report Details"
-                    >
-                      <Eye className="w-4 h-4" />
-                    </button>
-                  </td>
-                </tr>
-              ))}
-              {reports.length === 0 && (
-                <tr>
-                  <td colSpan={5} className="px-6 py-12 text-center text-slate-400">
-                    <FileText className="w-12 h-12 mx-auto mb-3 opacity-20" />
-                    <p className="font-bold">No reports found / ምንም ሪፖርት አልተገኘም</p>
-                  </td>
-                </tr>
+
+        {/* Search & Filter Toolbar */}
+        <div className="bg-white p-4 md:p-5 rounded-3xl border border-slate-200/90 shadow-sm space-y-4">
+          <div className="flex flex-col lg:flex-row items-stretch lg:items-center gap-3">
+            {/* Search by Name, ID Number, Phone, Hotel */}
+            <div className="relative flex-1">
+              <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+              <input
+                type="text"
+                value={reportSearchQuery}
+                onChange={(e) => setReportSearchQuery(e.target.value)}
+                placeholder="በእንግዳ ስም፣ የመታወቂያ ቁጥር፣ ስልክ ወይም ሆቴል ፈልግ (Search name, ID number, phone, hotel)..."
+                className="w-full pl-10 pr-9 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm font-medium outline-none focus:ring-2 focus:ring-amber-500 focus:bg-white transition"
+              />
+              {reportSearchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setReportSearchQuery('')}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                  title="Clear search"
+                >
+                  <X className="w-4 h-4" />
+                </button>
               )}
-            </tbody>
-          </table>
+            </div>
+
+            {/* Status Filter */}
+            {profile?.role !== 'receptionist' && (
+              <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-xl border border-slate-200/70 shrink-0">
+                {(
+                  [
+                    { id: 'all', label: 'All / ሁሉም' },
+                    { id: 'wanted', label: 'Wanted / ተፈላጊ' },
+                    { id: 'clear', label: 'Clear / ሰላም' },
+                    { id: 'unread', label: 'Unread / ያልተነበበ' },
+                  ] as const
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setReportStatusFilter(item.id)}
+                    className={cn(
+                      "px-3 py-1.5 rounded-lg text-xs font-bold transition whitespace-nowrap shrink-0",
+                      reportStatusFilter === item.id
+                        ? item.id === 'wanted'
+                          ? "bg-rose-600 text-white shadow-xs"
+                          : "bg-white text-slate-900 shadow-xs"
+                        : "text-slate-600 hover:text-slate-900"
+                    )}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Date Filter Row */}
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 pt-3 border-t border-slate-100">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-bold text-slate-500 flex items-center mr-1">
+                <Calendar className="w-3.5 h-3.5 mr-1.5 text-amber-600" />
+                Date / ቀን:
+              </span>
+              <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-xl border border-slate-200/70">
+                {(
+                  [
+                    { id: 'all', label: 'All Dates / ሁሉም' },
+                    { id: 'today', label: 'Today / ዛሬ' },
+                    { id: '7d', label: '7 Days' },
+                    { id: '30d', label: '30 Days' },
+                    { id: 'custom', label: 'Custom / ቀን ምረጥ' },
+                  ] as const
+                ).map((preset) => (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => {
+                      setReportDatePreset(preset.id);
+                      if (preset.id !== 'custom') {
+                        setReportDateFrom('');
+                        setReportDateTo('');
+                      }
+                    }}
+                    className={cn(
+                      "px-2.5 py-1 rounded-lg text-xs font-bold transition whitespace-nowrap shrink-0",
+                      reportDatePreset === preset.id
+                        ? "bg-white text-amber-700 shadow-xs"
+                        : "text-slate-600 hover:text-slate-900"
+                    )}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+
+              {reportDatePreset === 'custom' && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="date"
+                    aria-label="From date"
+                    value={reportDateFrom}
+                    onChange={(e) => setReportDateFrom(e.target.value)}
+                    className="px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-700 outline-none focus:ring-2 focus:ring-amber-500"
+                  />
+                  <span className="text-xs text-slate-400 font-bold">–</span>
+                  <input
+                    type="date"
+                    aria-label="To date"
+                    value={reportDateTo}
+                    onChange={(e) => setReportDateTo(e.target.value)}
+                    className="px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-700 outline-none focus:ring-2 focus:ring-amber-500"
+                  />
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center justify-between md:justify-end gap-3 text-xs">
+              <span className="font-semibold text-slate-500 tabular-nums">
+                Showing <strong className="text-slate-900">{filteredReports.length}</strong> of{' '}
+                <strong className="text-slate-900">{reports.length}</strong> records
+              </span>
+              {hasActiveReportFilters && (
+                <button
+                  type="button"
+                  onClick={clearReportFilters}
+                  className="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold transition whitespace-nowrap shrink-0"
+                >
+                  Reset Filters / አጽዳ
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+
+        <div className="bg-white rounded-3xl border border-slate-200/90 shadow-sm overflow-hidden">
+          <div className="overflow-x-auto scrollbar-hide touch-pan-x">
+            <table className="w-full text-left border-collapse min-w-[880px]">
+              <thead>
+                <tr className="bg-slate-950 text-slate-200 text-xs font-extrabold uppercase tracking-wider">
+                  <th className="px-6 py-4">Guest / እንግዳ</th>
+                  <th className="px-6 py-4">ID Number / የመታወቂያ ቁጥር</th>
+                  <th className="px-6 py-4">Hotel / ሆቴል</th>
+                  <th className="px-6 py-4">Date / ቀን</th>
+                  <th className="px-6 py-4">Status / ሁኔታ</th>
+                  <th className="px-6 py-4 text-center">Action / ተግባር</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 text-sm">
+                {filteredReports.map((report) => (
+                  <tr key={report.id} className="hover:bg-amber-50/30 transition duration-150">
+                    <td className="px-6 py-4">
+                      <div className="flex items-center">
+                        <div className={cn(
+                          "w-10 h-10 rounded-2xl flex items-center justify-center mr-3 font-black text-white shadow-sm shrink-0",
+                          (report.isWantedMatch && profile?.role !== 'receptionist') ? "bg-rose-600" : "bg-slate-800"
+                        )}>
+                          {report.guestName?.[0] || 'G'}
+                        </div>
+                        <div className="min-w-0">
+                          <p className="font-extrabold text-slate-900 truncate">{report.guestName}</p>
+                          <p className="text-xs text-slate-500 font-semibold tabular-nums">{report.phoneNumber || 'No phone'}</p>
+                        </div>
+                      </div>
+                    </td>
+                    <td className="px-6 py-4">
+                      <span className="font-mono text-xs font-bold text-slate-700 tabular-nums">
+                        {report.idNumber || '—'}
+                      </span>
+                    </td>
+                    <td className="px-6 py-4">
+                      <p className="text-sm font-bold text-slate-800">{report.hotelName}</p>
+                      <p className="text-xs text-slate-400 font-medium">
+                        {formatAddressSummary(report.hotelAddress)}
+                      </p>
+                    </td>
+                    <td className="px-6 py-4">
+                      <div className="flex items-center text-xs font-semibold text-slate-600 tabular-nums">
+                        <Calendar className="w-3.5 h-3.5 mr-1.5 text-slate-400" />
+                        {format(new Date(report.createdAt), 'MMM dd, yyyy')}
+                      </div>
+                      <div className="flex items-center text-[11px] text-slate-400 font-medium mt-0.5 tabular-nums">
+                        <Clock className="w-3 h-3 mr-1 text-slate-400" />
+                        {format(new Date(report.createdAt), 'HH:mm')}
+                      </div>
+                    </td>
+                    <td className="px-6 py-4">
+                      {(report.isWantedMatch && profile?.role !== 'receptionist') ? (
+                        <span className="inline-flex items-center px-2.5 py-1 bg-rose-50 border border-rose-200 text-rose-700 text-[11px] font-extrabold rounded-full uppercase tracking-wider animate-pulse">
+                          <span className="w-1.5 h-1.5 rounded-full bg-rose-600 mr-1.5" />
+                          Wanted Match / ተፈላጊ
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center px-2.5 py-1 bg-emerald-50 border border-emerald-200 text-emerald-700 text-[11px] font-extrabold rounded-full uppercase tracking-wider">
+                          <span className="w-1.5 h-1.5 rounded-full bg-emerald-600 mr-1.5" />
+                          Clear / ሰላም
+                        </span>
+                      )}
+                    </td>
+                    <td className="px-6 py-4 text-center">
+                      <button 
+                        onClick={() => {
+                          setSelectedReport(report);
+                          if (profile.role !== 'receptionist') markAsRead(report.id);
+                        }}
+                        className="p-2.5 text-slate-600 hover:text-amber-600 hover:bg-amber-50 rounded-xl transition border border-slate-200 hover:border-amber-300 shadow-2xs active:scale-[0.96]"
+                        title="View Report Details"
+                      >
+                        <Eye className="w-4 h-4" />
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+                {filteredReports.length === 0 && (
+                  <tr>
+                    <td colSpan={6} className="px-6 py-12 text-center text-slate-400">
+                      <FileText className="w-12 h-12 mx-auto mb-3 opacity-20" />
+                      <p className="font-bold">
+                        {hasActiveReportFilters
+                          ? 'በዚህ መስፈርት የተመዘገበ እንግዳ አልተገኘም / No matching guest records found'
+                          : 'No reports found / ምንም ሪፖርት አልተገኘም'}
+                      </p>
+                      {hasActiveReportFilters && (
+                        <button
+                          type="button"
+                          onClick={clearReportFilters}
+                          className="mt-3 px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-bold transition"
+                        >
+                          Clear Filters / ማጣሪያውን አጽዳ
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
         </div>
       </div>
-    </div>
-  );
+    );
+  };
 
   const renderSettings = () => (
     <div className="max-w-4xl space-y-6">
@@ -1700,103 +2219,30 @@ export const Dashboard: React.FC = () => {
                       />
                     </div>
                   </div>
-                  <div className="space-y-4">
-                    <div className="space-y-1.5">
-                      <label className="text-xs font-extrabold text-slate-700 uppercase">Location Type / የአድራሻ አይነት</label>
-                      <div className="flex p-1 bg-slate-100 border border-slate-200 rounded-xl">
-                        <button
-                          type="button"
-                          onClick={() => setEditProfileData({
-                            ...editProfileData,
-                            hotelAddress: { ...editProfileData.hotelAddress, city: '' }
-                          })}
-                          className={cn(
-                            "flex-1 py-2 text-xs font-extrabold rounded-lg transition-all",
-                            !editProfileData.hotelAddress.city ? "bg-white text-amber-700 shadow-sm" : "text-slate-500"
-                          )}
-                        >
-                          Zone / ዞን
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setEditProfileData({
-                            ...editProfileData,
-                            hotelAddress: { ...editProfileData.hotelAddress, zone: '' }
-                          })}
-                          className={cn(
-                            "flex-1 py-2 text-xs font-extrabold rounded-lg transition-all",
-                            editProfileData.hotelAddress.city ? "bg-white text-amber-700 shadow-sm" : "text-slate-500"
-                          )}
-                        >
-                          City Admin / ከተማ አስተዳደር
-                        </button>
-                      </div>
-                    </div>
-                    <div className="grid grid-cols-2 gap-4">
-                      <div className="space-y-1.5">
-                        <label className="text-xs font-extrabold text-slate-700 uppercase">
-                          {!editProfileData.hotelAddress.city ? "Zone / ዞን" : "City / ከተማ"}
-                        </label>
-                        <input 
-                          type="text" 
-                          className="w-full px-4 py-2.5 bg-slate-50 border border-slate-300 rounded-xl outline-none focus:ring-2 focus:ring-amber-500 focus:bg-white text-sm font-bold"
-                          value={!editProfileData.hotelAddress.city ? editProfileData.hotelAddress.zone : editProfileData.hotelAddress.city}
-                          onChange={(e) => setEditProfileData({
-                            ...editProfileData, 
-                            hotelAddress: { 
-                              ...editProfileData.hotelAddress, 
-                              [!editProfileData.hotelAddress.city ? 'zone' : 'city']: e.target.value 
-                            }
-                          })}
-                        />
-                      </div>
-                      <div className="space-y-1.5">
-                        <label className="text-xs font-extrabold text-slate-700 uppercase">Wereda / ወረዳ</label>
-                        <input 
-                          type="text" 
-                          className="w-full px-4 py-2.5 bg-slate-50 border border-slate-300 rounded-xl outline-none focus:ring-2 focus:ring-amber-500 focus:bg-white text-sm font-bold"
-                          value={editProfileData.hotelAddress.wereda}
-                          onChange={(e) => setEditProfileData({
-                            ...editProfileData, 
-                            hotelAddress: { ...editProfileData.hotelAddress, wereda: e.target.value }
-                          })}
-                        />
-                      </div>
-                    </div>
-                    <div className="space-y-1.5">
-                      <label className="text-xs font-extrabold text-slate-700 uppercase">Kebele / ቀበሌ</label>
-                      <input 
-                        type="text" 
-                        className="w-full px-4 py-2.5 bg-slate-50 border border-slate-300 rounded-xl outline-none focus:ring-2 focus:ring-amber-500 focus:bg-white text-sm font-bold"
-                        value={editProfileData.hotelAddress.kebele}
-                        onChange={(e) => setEditProfileData({
-                          ...editProfileData, 
-                          hotelAddress: { ...editProfileData.hotelAddress, kebele: e.target.value }
-                        })}
-                      />
-                    </div>
+                  <div className="md:col-span-2 p-4 bg-slate-50 rounded-2xl border border-slate-200">
+                    <AddressSelector
+                      value={editProfileData.hotelAddress}
+                      onChange={(addr) =>
+                        setEditProfileData({
+                          ...editProfileData,
+                          hotelAddress: addr
+                        })
+                      }
+                      theme="light"
+                      requireWereda={editProfileData.hotelAddress.city === 'አሶሳ ከተማ' || editProfileData.hotelAddress.locationType === 'zone'}
+                    />
                   </div>
                 </>
               )}
 
-              {(profile?.role === 'city_police' || profile?.role === 'zone_police') && (
-                <div className="space-y-1.5">
-                  <label className="text-xs font-extrabold text-slate-700 uppercase">Jurisdiction / የስራ ክልል</label>
-                  <div className="relative">
-                    <MapIcon className="absolute left-3.5 top-3 w-4 h-4 text-slate-400" />
-                    <input 
-                      type="text" 
-                      className="w-full pl-10 pr-4 py-2.5 bg-slate-50 border border-slate-300 rounded-xl outline-none focus:ring-2 focus:ring-amber-500 focus:bg-white text-sm font-bold"
-                      value={profile.role === 'city_police' ? editProfileData.policeJurisdiction.city : editProfileData.policeJurisdiction.zone}
-                      onChange={(e) => setEditProfileData({
-                        ...editProfileData, 
-                        policeJurisdiction: { 
-                          ...editProfileData.policeJurisdiction, 
-                          [profile.role === 'city_police' ? 'city' : 'zone']: e.target.value 
-                        }
-                      })}
-                    />
-                  </div>
+              {profile?.role !== 'receptionist' && profile?.role !== 'regional_police' && (
+                <div className="md:col-span-2 p-4 bg-slate-50 rounded-2xl border border-slate-200">
+                  <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest block mb-1">
+                    Assigned Jurisdiction / የተመደቡበት የስራ አድራሻ (Managed by Regional Admin)
+                  </label>
+                  <p className="font-extrabold text-slate-900 text-sm">
+                    {formatAddressSummary(profile?.policeJurisdiction)}
+                  </p>
                 </div>
               )}
             </div>
@@ -1831,9 +2277,7 @@ export const Dashboard: React.FC = () => {
                 <div className="p-4 bg-slate-50 rounded-2xl border border-slate-200/80">
                   <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest block mb-1">Address / አድራሻ</label>
                   <p className="font-extrabold text-slate-900 text-sm">
-                    {profile?.hotelAddress?.city ? `City: ${profile.hotelAddress.city}` : `Zone: ${profile.hotelAddress.zone}`}, 
-                    Wereda: {profile.hotelAddress.wereda},
-                    Kebele: {profile.hotelAddress.kebele || 'N/A'}
+                    {formatAddressSummary(profile?.hotelAddress)}
                   </p>
                 </div>
               </>
@@ -1841,7 +2285,9 @@ export const Dashboard: React.FC = () => {
               <div className="p-4 bg-slate-50 rounded-2xl border border-slate-200/80">
                 <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest block mb-1">Jurisdiction / የስራ ክልል</label>
                 <p className="font-extrabold text-slate-900 text-sm">
-                  {profile?.policeJurisdiction?.city || profile?.policeJurisdiction?.zone || 'Regional / የክልል'}
+                  {profile?.role === 'regional_police'
+                    ? 'ቤኒሻንጉል ጉሙዝ ክልል (Regional)'
+                    : formatAddressSummary(profile?.policeJurisdiction)}
                 </p>
               </div>
             )}
@@ -2137,46 +2583,124 @@ export const Dashboard: React.FC = () => {
     e.preventDefault();
     try {
       setIsUploading(true);
-      
-      const preUserRef = collection(db, 'pre_registered_users');
-      const q = query(preUserRef, where('email', '==', userFormData.email.toLowerCase()));
-      const existing = await getDocs(q);
-      
-      if (!existing.empty) {
-        alert("A user with this email is already pre-registered! / በዚህ ኢሜል የተመዘገበ ተጠቃሚ ቀድሞም አለ!");
+
+      const cleanUsername = userFormData.username.trim().toLowerCase().replace(/\s+/g, '_');
+      const rawEmail = userFormData.email.trim().toLowerCase();
+      const finalEmail = rawEmail || (cleanUsername ? `${cleanUsername}@bgpolice.et` : '');
+
+      if (!finalEmail) {
+        alert('እባክዎ ዩዘርኔም ወይም ኢሜል ያስገቡ! / Please enter a username or email.');
         return;
       }
 
-      // Ensure jurisdiction is set correctly based on role
-      const cleanJurisdiction = {
-        region: 'Benishangul-Gumuz',
-        zone: userFormData.role === 'zone_police' ? userFormData.jurisdiction.zone : '',
-        city: userFormData.role === 'city_police' ? userFormData.jurisdiction.city : '',
-        wereda: userFormData.role === 'wereda_police' ? userFormData.jurisdiction.wereda : '',
-        kebele: userFormData.jurisdiction.kebele || ''
+      if (userFormData.password.trim().length < 6) {
+        alert('የይለፍ ቃል ቢያንስ 6 ፊደላት/ቁጥሮች መሆን አለበት! / Password must be at least 6 characters.');
+        return;
+      }
+
+      const jur = userFormData.jurisdiction;
+      const isZoneType = jur.locationType === 'zone';
+      const isCityOrZoneLevel = userFormData.role === 'city_police' || userFormData.role === 'zone_police';
+      const isWeredaLevel = userFormData.role === 'wereda_police';
+      const isKebeleLevel = userFormData.role === 'kebele_police';
+      const normalizedKebele = canonicalizeKebeleInput(jur.kebele);
+
+      if (isWeredaLevel && !jur.wereda.trim()) {
+        alert('እባክዎ የወረዳ ፖሊስ የሚቆጣጠረውን ወረዳ ይምረጡ ወይም ይጻፉ! / Please select or enter the Wereda.');
+        return;
+      }
+
+      if (isKebeleLevel && !normalizedKebele) {
+        alert('እባክዎ የቀበሌ ፖሊስ የሚቆጣጠረውን ቀበሌ ይምረጡ ወይም ይጻፉ! / Please select or enter the Kebele.');
+        return;
+      }
+
+      const cleanJurisdiction: StructuredAddress = {
+        region: REGION_NAME,
+        locationType: jur.locationType || (isZoneType ? 'zone' : 'city_admin'),
+        zone: isZoneType ? jur.zone.trim() : '',
+        city: !isZoneType ? jur.city.trim() : '',
+        wereda: isCityOrZoneLevel ? '' : jur.wereda.trim(),
+        kebele: isKebeleLevel ? normalizedKebele : '',
       };
 
-      await addDoc(collection(db, 'pre_registered_users'), {
-        ...userFormData,
-        email: userFormData.email.toLowerCase(),
-        jurisdiction: cleanJurisdiction,
-        createdAt: new Date().toISOString(),
-        createdBy: user?.uid
-      });
+      const existingInUsers = allUsers.some(
+        (u: any) =>
+          (u.email || '').toLowerCase() === finalEmail ||
+          (cleanUsername && (u.username || '').toLowerCase() === cleanUsername)
+      );
+      if (existingInUsers) {
+        alert('በዚህ ዩዘርኔም ወይም ኢሜል የተመዘገበ ተጠቃሚ ቀድሞም አለ! / A user with this username or email already exists!');
+        return;
+      }
 
-      setShowUserModal(false);
-      setUserFormData({
-        fullName: '',
-        phoneNumber: '',
-        email: '',
-        password: '',
-        role: 'wereda_police',
-        jurisdiction: { zone: '', city: '', wereda: '', region: 'Benishangul-Gumuz', kebele: '' }
-      });
-      alert("Police user pre-registered! Tell them to go to 'Register', enter their email, and the system will handle the rest. / ፖሊሱ ተመዝግቧል! ወደ 'Register' በመሄድ ኢሜላቸውን እንዲሞሉ ይንገሯቸው።");
-    } catch (err) {
+      // Create the officer's Firebase Auth account immediately via a secondary Auth instance
+      // so the Admin stays signed in and the officer can log in right away with username/email + password.
+      const secondaryAuth = getSecondaryAuth();
+      const cleanPassword = userFormData.password.trim();
+      const nowIso = new Date().toISOString();
+
+      try {
+        const cred = await createUserWithEmailAndPassword(secondaryAuth, finalEmail, cleanPassword);
+        const newUid = cred.user.uid;
+        await firebaseSignOut(secondaryAuth);
+
+        const userDocPayload: Record<string, any> = {
+          uid: newUid,
+          fullName: userFormData.fullName.trim(),
+          email: finalEmail,
+          phoneNumber: userFormData.phoneNumber.trim(),
+          role: userFormData.role,
+          policeJurisdiction: cleanJurisdiction,
+          password: cleanPassword,
+          initialPassword: cleanPassword,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        if (cleanUsername) {
+          userDocPayload.username = cleanUsername;
+        }
+
+        await setDoc(doc(db, 'users', newUid), userDocPayload);
+
+        if (cleanUsername) {
+          await setDoc(doc(db, 'usernames', cleanUsername), {
+            email: finalEmail,
+            uid: newUid,
+            createdAt: nowIso,
+          });
+        }
+
+        setShowUserModal(false);
+        setUserFormData({
+          fullName: '',
+          username: '',
+          phoneNumber: '',
+          email: '',
+          password: '',
+          role: 'city_police',
+          jurisdiction: {
+            region: REGION_NAME,
+            locationType: 'city_admin',
+            zone: '',
+            city: 'አሶሳ ከተማ',
+            wereda: '',
+            kebele: '',
+          },
+        });
+        alert(
+          `የፖሊስ ተጠቃሚው በተሳካ ሁኔታ ተመዝግቧል!\nመለያ (Username/Email): ${cleanUsername || finalEmail}\nየይለፍ ቃል: ${cleanPassword}\nወዲያውኑ መግባት ይችላሉ።`
+        );
+      } catch (authErr: any) {
+        if (authErr?.code === 'auth/email-already-in-use') {
+          alert('ይህ ኢሜል በሲስተሙ ውስጥ ቀድሞ ተመዝግቧል! እባክዎ ሌላ ኢሜል ወይም ዩዘርኔም ይጠቀሙ።');
+        } else {
+          throw authErr;
+        }
+      }
+    } catch (err: any) {
       console.error(err);
-      alert("Failed to register user");
+      alert('ተጠቃሚውን መመዝገብ አልተቻለም: ' + (err?.message || 'Error'));
     } finally {
       setIsUploading(false);
     }
@@ -2212,8 +2736,8 @@ export const Dashboard: React.FC = () => {
       ? `የሆቴል/ማረፊያ ሪሴፕሽን (${u.hotelName || u.fullName})` 
       : `የፖሊስ አባል (${u.role?.replace('_', ' ') || 'Police'})`;
     const loc = isHotel
-      ? `${u.hotelAddress?.zone || u.hotelAddress?.city || ''}, ${u.hotelAddress?.wereda || ''}`
-      : `${u.policeJurisdiction?.zone || u.policeJurisdiction?.city || u.jurisdiction?.zone || u.jurisdiction?.city || u.jurisdiction?.wereda || 'Benishangul-Gumuz'}`;
+      ? formatAddressSummary(u.hotelAddress)
+      : formatAddressSummary(u.policeJurisdiction || u.jurisdiction);
     const pw = u.password || u.initialPassword || '(የይለፍ ቃል አልተገኘም)';
 
     return `👮‍♂️ የቤንሻንጉል ጉሙዝ ክልል ፖሊስ ኮሚሽን
@@ -2224,7 +2748,7 @@ export const Dashboard: React.FC = () => {
 📍 አድራሻ/ክልል: ${loc}
 📞 ስልክ: ${u.phoneNumber || 'N/A'}
 🌐 መግቢያ ድረ-ገጽ: ${window.location.origin}
-📧 መለያ (Email): ${u.email}
+${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መለያ (Email): ${u.email}
 🔑 የይለፍ ቃል (Password): ${pw}
 ━━━━━━━━━━━━━━━━━━━━
 ⚠️ ማሳሰቢያ፡ ይህንን መረጃ ተጠቅመው ወደ ሲስተሙ በመግባት ስራዎን ማከናወን ይችላሉ።`;
@@ -2461,7 +2985,14 @@ export const Dashboard: React.FC = () => {
               <Search className="absolute left-3.5 top-3 w-4 h-4 text-slate-400" />
               <input 
                 type="text" 
-                placeholder="Search database..." 
+                value={reportSearchQuery}
+                onChange={(e) => {
+                  setReportSearchQuery(e.target.value);
+                  if (activeTab !== 'reports' && e.target.value.trim()) {
+                    setActiveTab('reports');
+                  }
+                }}
+                placeholder="Search guest name or ID..." 
                 className="pl-10 pr-4 py-2 bg-slate-50 hover:bg-slate-100/80 focus:bg-white border border-slate-200 rounded-xl outline-none focus:ring-4 focus:ring-amber-500/10 focus:border-amber-500 w-64 text-xs font-medium transition-all shadow-2xs"
               />
             </div>
@@ -2488,6 +3019,108 @@ export const Dashboard: React.FC = () => {
         </header>
 
         {/* Content Area */}
+        {/* Real-Time Police Jurisdiction Toast Notification */}
+        <AnimatePresence>
+          {profile?.role !== 'receptionist' && realtimeToast && (
+            <motion.div
+              initial={{ opacity: 0, x: 40, scale: 0.96 }}
+              animate={{ opacity: 1, x: 0, scale: 1 }}
+              exit={{ opacity: 0, x: 40, scale: 0.96 }}
+              className={cn(
+                "fixed top-24 right-4 sm:right-6 z-[110] w-[calc(100%-2rem)] max-w-md rounded-2xl border shadow-2xl p-4 no-print",
+                realtimeToast.report.isWantedMatch
+                  ? "bg-rose-950 text-white border-rose-500/80 shadow-rose-950/50"
+                  : "bg-slate-950 text-white border-amber-500/60 shadow-slate-950/50"
+              )}
+              role="status"
+              aria-live="polite"
+            >
+              <div className="flex items-start gap-3">
+                <div
+                  className={cn(
+                    "w-10 h-10 rounded-xl flex items-center justify-center shrink-0 border",
+                    realtimeToast.report.isWantedMatch
+                      ? "bg-rose-500/20 border-rose-400/50 text-rose-300"
+                      : "bg-amber-500/20 border-amber-400/50 text-amber-300"
+                  )}
+                >
+                  {realtimeToast.report.isWantedMatch ? (
+                    <ShieldAlert className="w-5 h-5 animate-pulse" />
+                  ) : (
+                    <Bell className="w-5 h-5" />
+                  )}
+                </div>
+
+                <div className="flex-1 min-w-0">
+                  <div className="flex items-center justify-between gap-2">
+                    <span
+                      className={cn(
+                        "text-[11px] font-black uppercase tracking-wider",
+                        realtimeToast.report.isWantedMatch ? "text-rose-300" : "text-amber-300"
+                      )}
+                    >
+                      {realtimeToast.report.isWantedMatch
+                        ? "Wanted Match Alert / የተፈላጊ ማስጠንቀቂያ"
+                        : "New Guest Entry / አዲስ እንግዳ ተመዝግቧል"}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setRealtimeToast(null)}
+                      className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 transition shrink-0"
+                      aria-label="Dismiss notification"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <p className="text-sm font-extrabold text-white truncate mt-1">
+                    {realtimeToast.report.guestName}
+                    {realtimeToast.count > 1 && (
+                      <span className="ml-2 text-xs font-bold text-amber-300 tabular-nums">
+                        (+{realtimeToast.count - 1} more)
+                      </span>
+                    )}
+                  </p>
+                  <p className="text-xs text-slate-300 truncate mt-0.5">
+                    {realtimeToast.report.hotelName} · Room {realtimeToast.report.roomNumber}
+                  </p>
+                  <p className="text-[11px] text-slate-400 truncate mt-0.5">
+                    {formatAddressSummary(realtimeToast.report.hotelAddress)}
+                  </p>
+
+                  <div className="flex items-center gap-2 mt-3">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedReport(realtimeToast.report);
+                        markAsRead(realtimeToast.report.id);
+                      }}
+                      className={cn(
+                        "px-3 py-1.5 rounded-lg text-xs font-extrabold transition whitespace-nowrap shrink-0",
+                        realtimeToast.report.isWantedMatch
+                          ? "bg-rose-600 hover:bg-rose-500 text-white"
+                          : "bg-amber-500 hover:bg-amber-400 text-slate-950"
+                      )}
+                    >
+                      View Details / ዝርዝር እይ
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveTab('reports');
+                        setRealtimeToast(null);
+                      }}
+                      className="px-3 py-1.5 rounded-lg text-xs font-bold bg-white/10 hover:bg-white/20 text-slate-200 transition whitespace-nowrap shrink-0"
+                    >
+                      Open Log / ሪፖርቶች
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+
         {/* Success Toast */}
         <AnimatePresence>
           {showSuccessToast && (
@@ -2544,6 +3177,112 @@ export const Dashboard: React.FC = () => {
                 </p>
               </div>
             </div>
+
+            {/* Real-Time Jurisdiction Guest Entry Banner (Police Officers) */}
+            <AnimatePresence>
+              {profile?.role !== 'receptionist' && liveAlertReports.length > 0 && (
+                <motion.div
+                  initial={{ opacity: 0, y: -10 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -10 }}
+                  className={cn(
+                    "mb-6 rounded-2xl border p-4 sm:p-5 shadow-md flex flex-col lg:flex-row lg:items-center justify-between gap-4 no-print",
+                    liveAlertReports[0].isWantedMatch
+                      ? "bg-rose-50 border-rose-300 text-rose-950"
+                      : "bg-amber-50 border-amber-300 text-slate-900"
+                  )}
+                >
+                  <div className="flex items-start gap-3.5 min-w-0">
+                    <div
+                      className={cn(
+                        "w-10 h-10 rounded-xl flex items-center justify-center shrink-0",
+                        liveAlertReports[0].isWantedMatch
+                          ? "bg-rose-600 text-white"
+                          : "bg-amber-600 text-white"
+                      )}
+                    >
+                      {liveAlertReports[0].isWantedMatch ? (
+                        <ShieldAlert className="w-5 h-5" />
+                      ) : (
+                        <Bell className="w-5 h-5" />
+                      )}
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span
+                          className={cn(
+                            "inline-flex items-center gap-1.5 text-xs font-black uppercase tracking-wider",
+                            liveAlertReports[0].isWantedMatch ? "text-rose-700" : "text-amber-800"
+                          )}
+                        >
+                          <span
+                            className={cn(
+                              "w-2 h-2 rounded-full animate-pulse",
+                              liveAlertReports[0].isWantedMatch ? "bg-rose-600" : "bg-amber-600"
+                            )}
+                          />
+                          {liveAlertReports[0].isWantedMatch
+                            ? "Real-Time Wanted Alert / የተፈላጊ አዲስ ምዝገባ"
+                            : "Live Jurisdiction Alert / በስራ ክልልዎ አዲስ እንግዳ ተመዝግቧል"}
+                        </span>
+                        {liveAlertReports.length > 1 && (
+                          <span className="text-xs font-extrabold text-slate-600 tabular-nums">
+                            · {liveAlertReports.length} new entries
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-sm font-extrabold text-slate-900 mt-1 truncate">
+                        {liveAlertReports[0].guestName}
+                        <span className="font-semibold text-slate-600 ml-2">
+                          @ {liveAlertReports[0].hotelName} (Room {liveAlertReports[0].roomNumber})
+                        </span>
+                      </p>
+                      <p className="text-xs text-slate-600 font-medium mt-0.5 flex flex-wrap items-center gap-x-2">
+                        <span>{formatAddressSummary(liveAlertReports[0].hotelAddress)}</span>
+                        {liveAlertReports[0].createdAt && (
+                          <span className="tabular-nums text-slate-500">
+                            · {format(new Date(liveAlertReports[0].createdAt), 'HH:mm:ss')}
+                          </span>
+                        )}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const target = liveAlertReports[0];
+                        setSelectedReport(target);
+                        markAsRead(target.id);
+                      }}
+                      className={cn(
+                        "px-4 py-2 rounded-xl text-xs font-extrabold text-white transition shadow-xs whitespace-nowrap shrink-0",
+                        liveAlertReports[0].isWantedMatch
+                          ? "bg-rose-600 hover:bg-rose-700"
+                          : "bg-amber-600 hover:bg-amber-700"
+                      )}
+                    >
+                      Inspect Guest / ዝርዝር እይ
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('reports')}
+                      className="px-4 py-2 rounded-xl text-xs font-bold bg-white hover:bg-slate-100 text-slate-800 border border-slate-200 transition whitespace-nowrap shrink-0"
+                    >
+                      Reports Log / ሪፖርቶች
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setLiveAlertReports([])}
+                      className="px-3 py-2 rounded-xl text-xs font-bold text-slate-500 hover:text-slate-800 hover:bg-white/70 transition whitespace-nowrap shrink-0"
+                    >
+                      Dismiss / ዝጋ
+                    </button>
+                  </div>
+                </motion.div>
+              )}
+            </AnimatePresence>
 
             {/* Strict Warning Message */}
             <div className="mb-8 bg-rose-50/80 border-l-4 border-rose-600 p-5 rounded-r-3xl shadow-sm">
@@ -2669,6 +3408,15 @@ export const Dashboard: React.FC = () => {
                       className="w-full px-4 py-2.5 rounded-xl border border-slate-200 outline-none focus:ring-2 focus:ring-amber-500"
                       value={formData.roomNumber}
                       onChange={(e) => setFormData({...formData, roomNumber: e.target.value})}
+                    />
+                  </div>
+                  <div className="space-y-1 md:col-span-2">
+                    <label className="text-xs font-bold text-slate-500 uppercase">ID / Passport Number / የመታወቂያ ወይም ፓስፖርት ቁጥር</label>
+                    <input 
+                      placeholder="e.g. ET-12345678 or Kebele ID No."
+                      className="w-full px-4 py-2.5 rounded-xl border border-slate-200 outline-none focus:ring-2 focus:ring-amber-500 font-mono"
+                      value={formData.idNumber}
+                      onChange={(e) => setFormData({...formData, idNumber: e.target.value})}
                     />
                   </div>
                 </div>
@@ -2913,109 +3661,213 @@ export const Dashboard: React.FC = () => {
               initial={{ opacity: 0, scale: 0.95, y: 20 }}
               animate={{ opacity: 1, scale: 1, y: 0 }}
               exit={{ opacity: 0, scale: 0.95, y: 20 }}
-              className="relative w-full max-w-lg bg-white rounded-2xl shadow-2xl overflow-hidden max-h-[90vh] flex flex-col"
+              className="relative w-full max-w-xl bg-white rounded-2xl shadow-2xl overflow-hidden max-h-[92vh] flex flex-col"
             >
-              <div className="p-6 border-b border-slate-100 flex items-center justify-between shrink-0">
-                <h3 className="text-xl font-bold text-slate-800">Pre-register Police / ፖሊስ አስቀድመህ መዝግብ</h3>
-                <button onClick={() => setShowUserModal(false)} className="p-2 hover:bg-slate-50 rounded-lg">
-                  <X className="w-6 h-6 text-slate-400" />
+              <div className="p-6 border-b border-slate-100 flex items-center justify-between shrink-0 bg-slate-950 text-white">
+                <div>
+                  <h3 className="text-lg font-extrabold text-white">የፖሊስ ተጠቃሚ መመዝገቢያ / Register Police User</h3>
+                  <p className="text-xs text-amber-300 font-medium mt-0.5">ዩዘርኔም፣ ፓስዎርድና የስራ አድራሻ በመምረጥ ቀጥታ አካውንት ይክፈቱ</p>
+                </div>
+                <button onClick={() => setShowUserModal(false)} className="p-2 hover:bg-white/10 rounded-lg text-slate-300">
+                  <X className="w-6 h-6" />
                 </button>
               </div>
               <form onSubmit={handleRegisterPolice} className="p-6 space-y-4 overflow-y-auto flex-1 touch-pan-y">
-                <div className="space-y-1">
-                  <label className="text-xs font-bold text-slate-500 uppercase">Full Name / ሙሉ ስም</label>
-                  <input 
-                    required
-                    className="w-full px-4 py-2.5 rounded-xl border border-slate-200 outline-none focus:ring-2 focus:ring-amber-500"
-                    placeholder="Officer Full Name"
-                    value={userFormData.fullName}
-                    onChange={(e) => setUserFormData({...userFormData, fullName: e.target.value})}
-                  />
-                </div>
-                
-                <div className="grid grid-cols-2 gap-4">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div className="space-y-1">
-                    <label className="text-xs font-bold text-slate-500 uppercase">Phone / ስልክ</label>
+                    <label className="text-xs font-bold text-slate-600 uppercase">Full Name / ሙሉ ስም *</label>
                     <input 
                       required
-                      className="w-full px-4 py-2.5 rounded-xl border border-slate-200 outline-none focus:ring-2 focus:ring-amber-500"
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-slate-50 focus:bg-white outline-none focus:ring-2 focus:ring-amber-500 text-sm"
+                      placeholder="Officer Full Name"
+                      value={userFormData.fullName}
+                      onChange={(e) => setUserFormData({...userFormData, fullName: e.target.value})}
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-xs font-bold text-slate-600 uppercase">Phone / ስልክ *</label>
+                    <input 
+                      required
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-slate-50 focus:bg-white outline-none focus:ring-2 focus:ring-amber-500 text-sm"
                       placeholder="09..."
                       value={userFormData.phoneNumber}
                       onChange={(e) => setUserFormData({...userFormData, phoneNumber: e.target.value})}
                     />
                   </div>
+                </div>
+
+                {/* Hierarchical Address + Oversight Level */}
+                <div className="p-4 bg-slate-50/90 rounded-2xl border border-slate-200 space-y-4">
+                  {/* Oversight Level Selector (City/Zone, Wereda, Kebele) */}
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-extrabold text-slate-700 uppercase">
+                      የቁጥጥር ደረጃ / Police Oversight Level *
+                    </label>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const isZone = userFormData.jurisdiction.locationType === 'zone';
+                          setUserFormData({
+                            ...userFormData,
+                            role: isZone ? 'zone_police' : 'city_police',
+                            jurisdiction: {
+                              ...userFormData.jurisdiction,
+                              wereda: '',
+                              kebele: '',
+                            }
+                          });
+                        }}
+                        className={cn(
+                          "py-2.5 px-3 rounded-xl border text-xs font-bold transition text-left",
+                          (userFormData.role === 'city_police' || userFormData.role === 'zone_police')
+                            ? "bg-amber-600 text-white border-amber-600 shadow-sm"
+                            : "bg-white text-slate-700 border-slate-200 hover:border-amber-300"
+                        )}
+                      >
+                        {userFormData.jurisdiction.locationType === 'zone'
+                          ? 'የዞን ፖሊስ (Zone)'
+                          : 'የከተማ ፖሊስ (City)'}
+                        <span className="block text-[10px] font-medium opacity-85 mt-0.5">
+                          ሙሉ ከተማ / ዞን
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const hasWeredas =
+                            userFormData.jurisdiction.locationType === 'zone' ||
+                            Boolean(getCityConfig(userFormData.jurisdiction.city)?.hasWeredas);
+                          setUserFormData({
+                            ...userFormData,
+                            role: hasWeredas ? 'wereda_police' : 'kebele_police',
+                            jurisdiction: {
+                              ...userFormData.jurisdiction,
+                              kebele: hasWeredas ? '' : userFormData.jurisdiction.kebele,
+                            }
+                          });
+                        }}
+                        disabled={
+                          userFormData.jurisdiction.locationType === 'city_admin' &&
+                          !getCityConfig(userFormData.jurisdiction.city)?.hasWeredas
+                        }
+                        className={cn(
+                          "py-2.5 px-3 rounded-xl border text-xs font-bold transition text-left",
+                          userFormData.role === 'wereda_police'
+                            ? "bg-amber-600 text-white border-amber-600 shadow-sm"
+                            : "bg-white text-slate-700 border-slate-200 hover:border-amber-300",
+                          userFormData.jurisdiction.locationType === 'city_admin' &&
+                            !getCityConfig(userFormData.jurisdiction.city)?.hasWeredas &&
+                            "opacity-45 cursor-not-allowed"
+                        )}
+                      >
+                        የወረዳ ፖሊስ (Wereda)
+                        <span className="block text-[10px] font-medium opacity-85 mt-0.5">
+                          {userFormData.jurisdiction.locationType === 'city_admin' &&
+                          !getCityConfig(userFormData.jurisdiction.city)?.hasWeredas
+                            ? 'ወረዳ የለውም'
+                            : 'በተመረጠው ወረዳ ብቻ'}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setUserFormData({
+                            ...userFormData,
+                            role: 'kebele_police',
+                          })
+                        }
+                        className={cn(
+                          "py-2.5 px-3 rounded-xl border text-xs font-bold transition text-left",
+                          userFormData.role === 'kebele_police'
+                            ? "bg-amber-600 text-white border-amber-600 shadow-sm"
+                            : "bg-white text-slate-700 border-slate-200 hover:border-amber-300"
+                        )}
+                      >
+                        የቀበሌ ፖሊስ (Kebele)
+                        <span className="block text-[10px] font-medium opacity-85 mt-0.5">
+                          በራሱ ቀበሌ ብቻ
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <AddressSelector
+                    value={userFormData.jurisdiction}
+                    onChange={(nextAddr) => {
+                      let nextRole = userFormData.role;
+                      const nextHasWeredas =
+                        nextAddr.locationType === 'zone' ||
+                        Boolean(getCityConfig(nextAddr.city)?.hasWeredas);
+
+                      if (nextRole === 'city_police' || nextRole === 'zone_police') {
+                        nextRole = nextAddr.locationType === 'zone' ? 'zone_police' : 'city_police';
+                      } else if (nextRole === 'wereda_police' && !nextHasWeredas) {
+                        nextRole = 'kebele_police';
+                      }
+
+                      setUserFormData({
+                        ...userFormData,
+                        role: nextRole,
+                        jurisdiction: nextAddr,
+                      });
+                    }}
+                    theme="light"
+                    hideSubLevels={userFormData.role === 'city_police' || userFormData.role === 'zone_police'}
+                    hideKebele={userFormData.role === 'wereda_police'}
+                    requireWereda={
+                      (userFormData.role === 'wereda_police' || userFormData.role === 'kebele_police') &&
+                      (userFormData.jurisdiction.locationType === 'zone' ||
+                        Boolean(getCityConfig(userFormData.jurisdiction.city)?.hasWeredas))
+                    }
+                    requireKebele={userFormData.role === 'kebele_police'}
+                  />
+                </div>
+
+                {/* Username, Email & Password */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div className="space-y-1">
-                    <label className="text-xs font-bold text-slate-500 uppercase">Role / ሚና</label>
-                    <select 
-                      className="w-full px-4 py-2.5 rounded-xl border border-slate-200 outline-none focus:ring-2 focus:ring-amber-500 bg-white"
-                      value={userFormData.role}
-                      onChange={(e) => setUserFormData({...userFormData, role: e.target.value as any})}
-                    >
-                      <option value="wereda_police">Wereda Police (የወረዳ ፖሊስ)</option>
-                      <option value="city_police">City Police (የከተማ ፖሊስ)</option>
-                      <option value="zone_police">Zone Police (የዞን ፖሊስ)</option>
-                    </select>
+                    <label className="text-xs font-bold text-slate-600 uppercase">Username / ዩዘርኔም *</label>
+                    <input 
+                      type="text"
+                      required
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-slate-50 focus:bg-white outline-none focus:ring-2 focus:ring-amber-500 text-sm font-mono"
+                      placeholder="e.g. assosa_w1"
+                      value={userFormData.username}
+                      onChange={(e) => setUserFormData({...userFormData, username: e.target.value})}
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-xs font-bold text-slate-600 uppercase">Email / ኢሜል (Optional)</label>
+                    <input 
+                      type="email"
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-slate-50 focus:bg-white outline-none focus:ring-2 focus:ring-amber-500 text-sm"
+                      placeholder={userFormData.username ? `${userFormData.username.trim().toLowerCase().replace(/\s+/g, '_')}@bgpolice.et` : 'officer@bgpolice.et'}
+                      value={userFormData.email}
+                      onChange={(e) => setUserFormData({...userFormData, email: e.target.value})}
+                    />
                   </div>
                 </div>
 
                 <div className="space-y-1">
-                  <label className="text-xs font-bold text-slate-500 uppercase">
-                    {userFormData.role === 'wereda_police' ? 'Wereda / ወረዳ' : 
-                     userFormData.role === 'city_police' ? 'City / ከተማ' : 'Zone / ዞን'}
-                  </label>
-                  <input 
-                    required
-                    className="w-full px-4 py-2.5 rounded-xl border border-slate-200 outline-none focus:ring-2 focus:ring-amber-500"
-                    value={userFormData.role === 'wereda_police' ? userFormData.jurisdiction.wereda : 
-                           userFormData.role === 'city_police' ? userFormData.jurisdiction.city : userFormData.jurisdiction.zone}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      const jur = { ...userFormData.jurisdiction };
-                      if (userFormData.role === 'wereda_police') jur.wereda = val;
-                      else if (userFormData.role === 'city_police') jur.city = val;
-                      else jur.zone = val;
-                      setUserFormData({...userFormData, jurisdiction: jur});
-                    }}
-                  />
-                </div>
-
-                <div className="space-y-1">
-                  <label className="text-xs font-bold text-slate-500 uppercase">Kebele / ቀበሌ (Optional)</label>
-                  <input 
-                    className="w-full px-4 py-2.5 rounded-xl border border-slate-200 outline-none focus:ring-2 focus:ring-amber-500"
-                    value={userFormData.jurisdiction.kebele}
-                    onChange={(e) => setUserFormData({
-                      ...userFormData, 
-                      jurisdiction: { ...userFormData.jurisdiction, kebele: e.target.value }
-                    })}
-                  />
-                </div>
-
-                <div className="space-y-1">
-                  <label className="text-xs font-bold text-slate-500 uppercase">Email / ኢሜል</label>
-                  <input 
-                    type="email"
-                    required
-                    className="w-full px-4 py-2.5 rounded-xl border border-slate-200 outline-none focus:ring-2 focus:ring-amber-500"
-                    placeholder="officer@example.com"
-                    value={userFormData.email}
-                    onChange={(e) => setUserFormData({...userFormData, email: e.target.value})}
-                  />
-                </div>
-
-                <div className="space-y-1">
-                  <label className="text-xs font-bold text-slate-500 uppercase">Password / የይለፍ ቃል</label>
+                  <label className="text-xs font-bold text-slate-600 uppercase">Password / የይለፍ ቃል *</label>
                   <input 
                     type="text"
                     required
-                    className="w-full px-4 py-2.5 rounded-xl border border-slate-200 outline-none focus:ring-2 focus:ring-amber-500"
+                    minLength={6}
+                    placeholder="ቢያንስ 6 ፊደላት ወይም ቁጥሮች (Min 6 chars)"
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-slate-50 focus:bg-white outline-none focus:ring-2 focus:ring-amber-500 text-sm font-mono"
                     value={userFormData.password}
                     onChange={(e) => setUserFormData({...userFormData, password: e.target.value})}
                   />
-                  <p className="text-[10px] text-slate-400 italic">This temporary password will be needed by the officer to complete their registration. / ይህ ጊዜያዊ የይለፍ ቃል ፖሊሱ ምዝገባቸውን ለማጠናቀቅ ያስፈልጋቸዋል፡፡</p>
+                  <p className="text-[11px] text-slate-500">
+                    የፖሊስ አባሉ በዚህ ዩዘርኔም (ወይም ኢሜል) እና የይለፍ ቃል ወዲያውኑ ወደ ሲስተሙ መግባት ይችላል፤ በሞላላቸው አድራሻ መሰረትም ከአልጋ ቤቶች የሚላኩ ሪፖርቶች ይደርሳቸዋል።
+                  </p>
                 </div>
 
-                <div className="pt-4 flex justify-end space-x-3">
+                <div className="pt-4 flex justify-end space-x-3 border-t border-slate-100">
                   <button 
                     type="button"
                     onClick={() => setShowUserModal(false)}
@@ -3026,7 +3878,7 @@ export const Dashboard: React.FC = () => {
                   <button 
                     type="submit"
                     disabled={isUploading}
-                    className="px-8 py-2.5 bg-amber-600 text-white font-bold rounded-xl shadow-lg shadow-amber-200 hover:bg-amber-700 transition flex items-center"
+                    className="px-8 py-2.5 bg-amber-600 text-white font-bold rounded-xl shadow-lg shadow-amber-200 hover:bg-amber-700 transition flex items-center disabled:opacity-50"
                   >
                     {isUploading ? <Loader2 className="w-4 h-4 animate-spin mr-2" /> : <Save className="w-4 h-4 mr-2" />}
                     Save Officer / አባልን መዝግብ
@@ -3094,6 +3946,7 @@ export const Dashboard: React.FC = () => {
                     <h4 className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-3">Identity / ማንነት</h4>
                     <div className="space-y-3">
                       <DetailRow label="Full Name" value={selectedReport.guestName} />
+                      <DetailRow label="ID / Passport No." value={selectedReport.idNumber || 'Not provided / አልተገለጸም'} />
                       <DetailRow label="Phone" value={selectedReport.phoneNumber} />
                       <DetailRow label="Nationality" value={selectedReport.nationality} />
                     </div>
@@ -3112,7 +3965,7 @@ export const Dashboard: React.FC = () => {
                       <DetailRow label="Hotel" value={selectedReport.hotelName} />
                       <DetailRow 
                         label="Location" 
-                        value={`${selectedReport.hotelAddress?.city || selectedReport.hotelAddress?.zone}, ${selectedReport.hotelAddress?.wereda}`} 
+                        value={formatAddressSummary(selectedReport.hotelAddress)} 
                       />
                     </div>
                   </section>
@@ -3253,9 +4106,8 @@ export const Dashboard: React.FC = () => {
                     <span className="text-slate-500 font-bold">አድራሻ / Location:</span>
                     <span className="font-bold text-slate-700">
                       {selectedHotelCredentials.role === 'receptionist'
-                        ? `${selectedHotelCredentials.hotelAddress?.zone || selectedHotelCredentials.hotelAddress?.city || ''}, ${selectedHotelCredentials.hotelAddress?.wereda || ''} ${selectedHotelCredentials.hotelAddress?.kebele ? `(ቀበሌ ${selectedHotelCredentials.hotelAddress.kebele})` : ''}`
-                        : `${selectedHotelCredentials.policeJurisdiction?.zone || selectedHotelCredentials.policeJurisdiction?.city || selectedHotelCredentials.jurisdiction?.zone || selectedHotelCredentials.jurisdiction?.city || selectedHotelCredentials.jurisdiction?.wereda || 'Benishangul-Gumuz'}`
-                      }
+                        ? formatAddressSummary(selectedHotelCredentials.hotelAddress)
+                        : formatAddressSummary(selectedHotelCredentials.policeJurisdiction || selectedHotelCredentials.jurisdiction)}
                     </span>
                   </div>
                 </div>

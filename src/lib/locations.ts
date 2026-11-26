@@ -1,0 +1,229 @@
+export type LocationType = 'city_admin' | 'zone';
+
+export interface StructuredAddress {
+  region: string;
+  locationType?: LocationType;
+  zone: string;
+  city: string;
+  wereda: string;
+  kebele: string;
+}
+
+export const REGION_NAME = 'ቤኒሻንጉል ጉሙዝ ክልል';
+export const REGION_DISPLAY = 'ቤኒሻንጉል ጉሙዝ ክልል (Benishangul-Gumuz Region)';
+
+export interface CityConfig {
+  value: string;
+  label: string;
+  hasWeredas: boolean;
+  weredas?: { value: string; label: string }[];
+  kebeles?: string[];
+}
+
+export const CITY_ADMINISTRATIONS: CityConfig[] = [
+  {
+    value: 'አሶሳ ከተማ',
+    label: 'አሶሳ ከተማ (Assosa City)',
+    hasWeredas: true,
+    weredas: [
+      { value: 'ወረዳ አንድ', label: 'ወረዳ አንድ (Wereda 01)' },
+      { value: 'ወረዳ ሁለት', label: 'ወረዳ ሁለት (Wereda 02)' },
+    ],
+    kebeles: [
+      'ቀበሌ 01',
+      'ቀበሌ 02',
+      'ቀበሌ 03',
+      'ቀበሌ 04',
+      'ቀበሌ 05',
+      'ቀበሌ 06',
+      'ቀበሌ 07',
+      'ቀበሌ 08',
+      'ቀበሌ 09',
+      'ቀበሌ 10',
+    ],
+  },
+  {
+    value: 'ባምባሲ ከተማ',
+    label: 'ባምባሲ ከተማ (Bambasi City)',
+    hasWeredas: false,
+  },
+  {
+    value: 'ግልገል በለስ ከተማ',
+    label: 'ግልገል በለስ ከተማ (Gilgel Beles City)',
+    hasWeredas: false,
+  },
+  {
+    value: 'ከማሽ ከተማ',
+    label: 'ከማሽ ከተማ (Kamashi City)',
+    hasWeredas: false,
+  },
+];
+
+export interface ZoneConfig {
+  value: string;
+  label: string;
+  isSpecialWereda?: boolean;
+}
+
+export const ZONES: ZoneConfig[] = [
+  { value: 'አሶሳ ዞን', label: 'አሶሳ ዞን (Assosa Zone)' },
+  { value: 'መተከል ዞን', label: 'መተከል ዞን (Metekel Zone)' },
+  { value: 'ከማሽ ዞን', label: 'ከማሽ ዞን (Kamashi Zone)' },
+  { value: 'ማዖና ኮሞ ልዩ ወረዳ', label: 'ማዖና ኮሞ ልዩ ወረዳ (Mao-Komo Special Wereda)', isSpecialWereda: true },
+];
+
+export function getCityConfig(cityValue?: string): CityConfig | undefined {
+  if (!cityValue) return undefined;
+  const normalized = normalizeLocationToken(cityValue);
+  return CITY_ADMINISTRATIONS.find(
+    (c) => normalizeLocationToken(c.value) === normalized
+  );
+}
+
+export function normalizeLocationToken(val?: string | null): string {
+  if (!val) return '';
+  const trimmed = val.trim().toLowerCase();
+
+  // Map legacy bilingual strings to canonical Amharic values
+  const legacyMap: Record<string, string> = {
+    'assosa zone / አሶሳ ዞን': 'አሶሳ ዞን',
+    'assosa zone': 'አሶሳ ዞን',
+    'assosa city / አሶሳ ከተማ': 'አሶሳ ከተማ',
+    'assosa city': 'አሶሳ ከተማ',
+    'bambasi city': 'ባምባሲ ከተማ',
+    'gilgel beles city': 'ግልገል በለስ ከተማ',
+    'kamashi city': 'ከማሽ ከተማ',
+    'metekel zone': 'መተከል ዞን',
+    'kamashi zone': 'ከማሽ ዞን',
+    'mao-komo special wereda': 'ማዖና ኮሞ ልዩ ወረዳ',
+    'wereda 01': 'ወረዳ አንድ',
+    'wereda 1': 'ወረዳ አንድ',
+    'ወረዳ 1': 'ወረዳ አንድ',
+    'ወረዳ 01': 'ወረዳ አንድ',
+    'wereda 02': 'ወረዳ ሁለት',
+    'wereda 2': 'ወረዳ ሁለት',
+    'ወረዳ 2': 'ወረዳ ሁለት',
+    'ወረዳ 02': 'ወረዳ ሁለት',
+  };
+
+  if (legacyMap[trimmed]) {
+    return legacyMap[trimmed];
+  }
+
+  return trimmed.replace(/\s+/g, ' ');
+}
+
+export function normalizeKebele(val?: string | null): string {
+  if (!val) return '';
+  const cleaned = val.trim().toLowerCase().replace(/\s+/g, ' ');
+  // Normalize "01", "1", "kebele 01", "ቀበሌ 1", "ቀበሌ 11", etc.
+  const match = cleaned.match(/^(?:ቀበሌ|kebele)?\s*0*([1-9]\d*)$/);
+  if (match) {
+    const num = match[1].padStart(2, '0');
+    return `ቀበሌ ${num}`;
+  }
+  return cleaned;
+}
+
+/**
+ * Normalizes user-entered Kebele strings on save so numeric inputs like "1", "01",
+ * or "ቀበሌ 1" become canonical "ቀበሌ 01", while preserving custom text names trimmed.
+ */
+export function canonicalizeKebeleInput(val?: string | null): string {
+  if (!val) return '';
+  const trimmed = val.trim().replace(/\s+/g, ' ');
+  const match = trimmed.toLowerCase().match(/^(?:ቀበሌ|kebele)?\s*0*([1-9]\d*)$/);
+  if (match) {
+    return `ቀበሌ ${match[1].padStart(2, '0')}`;
+  }
+  return trimmed;
+}
+
+export function formatAddressSummary(addr?: Partial<StructuredAddress> | null): string {
+  if (!addr) return REGION_NAME;
+  const parts = [
+    addr.city || addr.zone,
+    addr.wereda,
+    addr.kebele,
+  ].filter(Boolean);
+  return parts.length > 0 ? parts.join(' • ') : (addr.region || REGION_NAME);
+}
+
+/**
+ * Determines whether a hotel/report address falls under a police officer's jurisdiction.
+ */
+export function doesAddressMatchJurisdiction(
+  hotelAddress: Partial<StructuredAddress> | undefined | null,
+  policeRole: string | undefined,
+  jurisdiction: Partial<StructuredAddress> | undefined | null
+): boolean {
+  if (!policeRole || policeRole === 'regional_police') return true;
+  if (!hotelAddress || !jurisdiction) return false;
+
+  const hZone = normalizeLocationToken(hotelAddress.zone);
+  const hCity = normalizeLocationToken(hotelAddress.city);
+  const hWereda = normalizeLocationToken(hotelAddress.wereda);
+  const hKebele = normalizeKebele(hotelAddress.kebele);
+
+  const pZone = normalizeLocationToken(jurisdiction.zone);
+  const pCity = normalizeLocationToken(jurisdiction.city);
+  const pWereda = normalizeLocationToken(jurisdiction.wereda);
+  const pKebele = normalizeKebele(jurisdiction.kebele);
+
+  if (policeRole === 'zone_police') {
+    return Boolean(pZone && hZone === pZone);
+  }
+
+  if (policeRole === 'city_police') {
+    return Boolean(pCity && hCity === pCity);
+  }
+
+  if (policeRole === 'kebele_police') {
+    if (!pKebele || hKebele !== pKebele) return false;
+
+    if (pCity) {
+      if (hCity !== pCity) return false;
+      if (pWereda && hWereda !== pWereda) return false;
+      return true;
+    }
+
+    if (pZone) {
+      if (hZone !== pZone) return false;
+      if (pWereda && hWereda !== pWereda) return false;
+      return true;
+    }
+
+    if (pWereda) {
+      return hWereda === pWereda;
+    }
+
+    return true;
+  }
+
+  if (policeRole === 'wereda_police') {
+    // If police has a city configured, hotel must be in that city
+    if (pCity) {
+      if (hCity !== pCity) return false;
+      if (pWereda && hWereda !== pWereda) return false;
+      if (pKebele && hKebele !== pKebele) return false;
+      return true;
+    }
+
+    // If police has a zone configured, hotel must be in that zone
+    if (pZone) {
+      if (hZone !== pZone) return false;
+      if (pWereda && hWereda !== pWereda) return false;
+      if (pKebele && hKebele !== pKebele) return false;
+      return true;
+    }
+
+    // Legacy fallback if only wereda was stored
+    if (pWereda) {
+      if (hWereda !== pWereda) return false;
+      if (pKebele && hKebele !== pKebele) return false;
+      return true;
+    }
+  }
+
+  return false;
+}

@@ -30,8 +30,15 @@ export interface FirestoreErrorInfo {
 import { auth } from './firebase';
 
 export function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null) {
+  const errorMessage = error instanceof Error ? error.message : String(error);
+  const isOfflineOrUnavailable = 
+    errorMessage.includes('unavailable') || 
+    errorMessage.includes('client is offline') || 
+    errorMessage.includes('Could not reach Cloud Firestore') ||
+    errorMessage.includes('Failed to get document because the client is offline');
+
   const errInfo: FirestoreErrorInfo = {
-    error: error instanceof Error ? error.message : String(error),
+    error: errorMessage,
     authInfo: {
       userId: auth.currentUser?.uid,
       email: auth.currentUser?.email,
@@ -42,6 +49,11 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
     operationType,
     path
   };
+
+  if (isOfflineOrUnavailable) {
+    console.warn('Firestore offline/reconnecting notice: ', JSON.stringify(errInfo));
+    return;
+  }
+
   console.error('Firestore Error: ', JSON.stringify(errInfo));
-  throw new Error(JSON.stringify(errInfo));
 }
