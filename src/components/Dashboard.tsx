@@ -49,7 +49,8 @@ import {
   CheckCheck,
   UserCheck,
   Youtube,
-  TrendingUp
+  TrendingUp,
+  Presentation
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { 
@@ -99,6 +100,10 @@ import {
   canonicalizeKebeleInput
 } from '../lib/locations';
 import { format } from 'date-fns';
+
+const SystemDocumentation = React.lazy(() =>
+  import('./SystemDocumentation').then((m) => ({ default: m.SystemDocumentation }))
+);
 
 // --- Sub-components ---
 
@@ -3022,12 +3027,22 @@ export const Dashboard: React.FC = () => {
   const renderManual = () => (
     <div className="max-w-4xl space-y-8 pb-12">
       <div className="bg-white rounded-3xl border border-slate-200/90 shadow-sm overflow-hidden">
-        <div className="bg-slate-950 p-8 text-white border-b border-slate-800">
-          <span className="px-3 py-1 bg-amber-500/20 text-amber-300 border border-amber-500/30 text-xs font-black rounded-full uppercase tracking-wider mb-3 inline-block">
-            Official System Guide
-          </span>
-          <h3 className="text-3xl font-black mb-2 text-white">System Manual / የሲስተሙ መመሪያ</h3>
-          <p className="text-amber-400 font-bold text-sm">ቤጉ እንግዳ | Begu Engeda - Police Guest Monitoring System</p>
+        <div className="bg-slate-950 p-6 sm:p-8 text-white border-b border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div>
+            <span className="px-3 py-1 bg-amber-500/20 text-amber-300 border border-amber-500/30 text-xs font-black rounded-full uppercase tracking-wider mb-3 inline-block">
+              Official System Guide
+            </span>
+            <h3 className="text-2xl sm:text-3xl font-black mb-2 text-white">System Manual / የሲስተሙ መመሪያ</h3>
+            <p className="text-amber-400 font-bold text-sm">ቤጉ እንግዳ | Begu Engeda - Police Guest Monitoring System</p>
+          </div>
+          <button
+            type="button"
+            onClick={() => selectTab('docs')}
+            className="flex items-center justify-center px-5 py-3 bg-gradient-to-r from-amber-500 to-yellow-500 hover:from-amber-400 hover:to-yellow-400 text-slate-950 rounded-2xl font-black text-xs sm:text-sm shadow-lg transition whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Presentation className="w-4 h-4 mr-2" />
+            ሙሉ ሰነድ (PPT & PDF) ክፈት
+          </button>
         </div>
         
         <div className="p-8 space-y-10">
@@ -3530,6 +3545,12 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                 onClick={() => selectTab('manual')} 
               />
               <SidebarItem 
+                icon={Presentation} 
+                label="ሰነድ / Docs (PPT & PDF)" 
+                active={activeTab === 'docs'} 
+                onClick={() => selectTab('docs')} 
+              />
+              <SidebarItem 
                 icon={Settings} 
                 label="Settings / ሴቲንግ" 
                 active={activeTab === 'settings'} 
@@ -3601,6 +3622,7 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                 {activeTab === 'hotels' && 'Hotel Directory / የአልጋ ቤቶች ማህደር'}
                 {activeTab === 'wanted' && 'Wanted Persons / የተፈላጊዎች መዝገብ'}
                 {activeTab === 'manual' && 'System Manual / የሲስተሙ መመሪያ'}
+                {activeTab === 'docs' && 'System Docs / ሙሉ ሰነድ (PPT & PDF)'}
                 {activeTab === 'settings' && 'System Settings / መቼቶች'}
               </h2>
             </div>
@@ -3936,6 +3958,18 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
             {activeTab === 'wanted' && renderWanted()}
             {activeTab === 'reports' && renderReports()}
             {activeTab === 'manual' && renderManual()}
+            {activeTab === 'docs' && (
+              <React.Suspense
+                fallback={
+                  <div className="bg-white rounded-3xl border border-slate-200 p-12 flex flex-col items-center justify-center gap-3 text-slate-500">
+                    <Loader2 className="w-8 h-8 animate-spin text-amber-600" />
+                    <p className="text-sm font-bold">የሲስተሙ ሰነድ (PPT & PDF) በመከፈት ላይ...</p>
+                  </div>
+                }
+              >
+                <SystemDocumentation logoUrl={config.logoUrl} />
+              </React.Suspense>
+            )}
             {activeTab === 'settings' && renderSettings()}
           </div>
 
