@@ -191,6 +191,9 @@ export const Dashboard: React.FC = () => {
   const [showUserModal, setShowUserModal] = useState(false);
   const [chartRange, setChartRange] = useState<'7d' | '14d' | '30d'>('14d');
   const [chartType, setChartType] = useState<'area' | 'bar'>('area');
+  const [selectedDashboardDay, setSelectedDashboardDay] = useState<string>('all');
+  const [showAllDashboardDays, setShowAllDashboardDays] = useState(false);
+  const [showAllLiveRows, setShowAllLiveRows] = useState(false);
   const [userFormData, setUserFormData] = useState<{
     fullName: string;
     username: string;
@@ -676,6 +679,84 @@ export const Dashboard: React.FC = () => {
       (max, curr) => (curr.entries > max.entries ? curr : max),
       chartData[0] || { name: '-', entries: 0, fullDate: '-' }
     );
+    const yesterdayDate = new Date();
+    yesterdayDate.setDate(yesterdayDate.getDate() - 1);
+    const yesterdayKey = format(yesterdayDate, 'yyyy-MM-dd');
+
+    // Collect & group all submitted reports day-by-day (newest day first)
+    const dailyGroupsMap = new Map<
+      string,
+      {
+        dateKey: string;
+        displayDate: string;
+        relativeLabel: string;
+        total: number;
+        wantedCount: number;
+        unreadCount: number;
+        hotels: Set<string>;
+        latestTime: string;
+      }
+    >();
+
+    reports.forEach((r) => {
+      if (!r.createdAt) return;
+      const parsed = new Date(r.createdAt);
+      if (Number.isNaN(parsed.getTime())) return;
+      const key = format(parsed, 'yyyy-MM-dd');
+      const timeStr = format(parsed, 'HH:mm');
+      const existing = dailyGroupsMap.get(key);
+      if (existing) {
+        existing.total += 1;
+        if (r.isWantedMatch) existing.wantedCount += 1;
+        if (!r.isReadByPolice) existing.unreadCount += 1;
+        if (r.hotelName) existing.hotels.add(r.hotelName);
+      } else {
+        const relativeLabel =
+          key === todayKey
+            ? 'ዛሬ / Today'
+            : key === yesterdayKey
+              ? 'ትናንት / Yesterday'
+              : format(parsed, 'EEEE');
+        dailyGroupsMap.set(key, {
+          dateKey: key,
+          displayDate: format(parsed, 'MMM dd, yyyy'),
+          relativeLabel,
+          total: 1,
+          wantedCount: r.isWantedMatch ? 1 : 0,
+          unreadCount: !r.isReadByPolice ? 1 : 0,
+          hotels: new Set(r.hotelName ? [r.hotelName] : []),
+          latestTime: timeStr,
+        });
+      }
+    });
+
+    const dailyCollectedList = Array.from(dailyGroupsMap.values())
+      .sort((a, b) => b.dateKey.localeCompare(a.dateKey))
+      .map((item) => ({
+        ...item,
+        hotelsCount: item.hotels.size,
+      }));
+
+    const visibleDailyList = showAllDashboardDays
+      ? dailyCollectedList
+      : dailyCollectedList.slice(0, 7);
+
+    const activeDayKey =
+      selectedDashboardDay === 'today' ? todayKey : selectedDashboardDay;
+
+    const liveTableReports =
+      activeDayKey === 'all'
+        ? reports
+        : reports.filter((r) => {
+            if (!r.createdAt) return false;
+            const parsed = new Date(r.createdAt);
+            if (Number.isNaN(parsed.getTime())) return false;
+            return format(parsed, 'yyyy-MM-dd') === activeDayKey;
+          });
+
+    const visibleLiveReports = showAllLiveRows
+      ? liveTableReports
+      : liveTableReports.slice(0, 15);
 
     const statusData = [
       { name: 'Clear / ንጹህ', value: reports.filter(r => !r.isWantedMatch).length, color: '#10b981' },
@@ -942,148 +1023,493 @@ export const Dashboard: React.FC = () => {
           )}
         </div>
 
+        {/* Daily Collected Reports Section on Dashboard */}
         <div className="bg-white rounded-3xl border border-slate-200/90 shadow-sm overflow-hidden">
-          <div className="p-5 md:p-6 border-b border-slate-100 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 bg-slate-50/40">
+          <div className="p-4 sm:p-6 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-slate-50/60">
             <div>
-              <h3 className="text-lg font-black text-slate-900 tracking-tight">Recent Activity / የቅርብ ጊዜ እንቅስቃሴዎች</h3>
-              <p className="text-xs text-slate-500 font-medium mt-0.5">የመጨረሻዎቹ የተመዘገቡ እንግዶች ዝርዝር</p>
+              <div className="flex items-center gap-2">
+                <Calendar className="w-5 h-5 text-amber-600 shrink-0" />
+                <h3 className="text-base sm:text-lg font-black text-slate-900 tracking-tight">
+                  በየቀኑ የተሰበሰቡ ሪፖርቶች / Daily Collected Reports
+                </h3>
+              </div>
+              <p className="text-xs text-slate-500 font-medium mt-0.5">
+                የእያንዳንዱን ቀን የተሰበሰቡ ሪፖርቶች ለማየት ቀኑን ይንኩ (Click any date row to view that day&apos;s live reports)
+              </p>
             </div>
-            {profile?.role === 'receptionist' && (
-              <button 
-                onClick={() => setShowReportModal(true)}
-                className="w-full sm:w-auto flex items-center justify-center px-5 py-2.5 bg-amber-600 hover:bg-amber-700 text-white rounded-xl transition font-bold text-xs shadow-md shadow-amber-500/20 active:scale-[0.98]"
-              >
-                <Plus className="w-4 h-4 mr-2" />
-                New Report / አዲስ ሪፖርት
-              </button>
-            )}
-          </div>
-          {/* Mobile Cards for Recent Activity (< md) */}
-          <div className="md:hidden divide-y divide-slate-100">
-            {reports.slice(0, 10).map((report) => (
-              <div key={report.id} className="p-4 space-y-3 hover:bg-amber-50/30 transition">
-                <div className="flex items-start justify-between gap-2">
-                  <div className="flex items-center min-w-0">
-                    <div className={cn(
-                      "w-10 h-10 rounded-xl flex items-center justify-center mr-3 font-black text-white shadow-sm shrink-0",
-                      (report.isWantedMatch && profile?.role !== 'receptionist') ? "bg-rose-600" : "bg-slate-800"
-                    )}>
-                      {report.guestName?.[0] || 'G'}
-                    </div>
-                    <div className="min-w-0">
-                      <p className="font-extrabold text-slate-900 text-sm truncate">{report.guestName}</p>
-                      <p className="text-xs text-slate-500 font-semibold tabular-nums">{report.phoneNumber || 'No phone'}</p>
-                    </div>
-                  </div>
-                  {(report.isWantedMatch && profile?.role !== 'receptionist') ? (
-                    <span className="inline-flex items-center px-2 py-0.5 bg-rose-50 border border-rose-200 text-rose-700 text-[10px] font-extrabold rounded-full uppercase shrink-0">
-                      Wanted
-                    </span>
-                  ) : (
-                    <span className="inline-flex items-center px-2 py-0.5 bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px] font-extrabold rounded-full uppercase shrink-0">
-                      Clear
-                    </span>
-                  )}
-                </div>
-                <div className="flex items-center justify-between gap-2 text-xs text-slate-600">
-                  <div className="min-w-0">
-                    <p className="font-bold text-slate-800 truncate">{report.hotelName}</p>
-                    <p className="text-[11px] text-slate-400 truncate">{formatAddressSummary(report.hotelAddress)}</p>
-                  </div>
-                  <div className="text-right shrink-0 tabular-nums text-[11px] text-slate-500">
-                    <p className="font-semibold">{format(new Date(report.createdAt), 'MMM dd')}</p>
-                    <p>{format(new Date(report.createdAt), 'HH:mm')}</p>
-                  </div>
-                </div>
+            <div className="flex items-center gap-2 flex-wrap shrink-0">
+              <span className="px-3 py-1.5 bg-amber-50 border border-amber-200 text-amber-900 rounded-xl text-xs font-extrabold tabular-nums">
+                {dailyCollectedList.length} Days / ቀናት
+              </span>
+              {selectedDashboardDay !== 'all' && (
                 <button
                   type="button"
                   onClick={() => {
-                    setSelectedReport(report);
-                    if (profile.role !== 'receptionist') markAsRead(report.id);
+                    setSelectedDashboardDay('all');
+                    setShowAllLiveRows(false);
                   }}
-                  className="w-full py-2 px-3 bg-slate-100 hover:bg-amber-50 text-slate-800 hover:text-amber-800 border border-slate-200 rounded-xl text-xs font-bold flex items-center justify-center transition"
+                  className="px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold transition whitespace-nowrap shrink-0"
                 >
-                  <Eye className="w-3.5 h-3.5 mr-1.5" />
-                  View Details / ዝርዝር እይ
+                  All Days / ሁሉም ቀናት
                 </button>
-              </div>
-            ))}
+              )}
+            </div>
           </div>
 
-          <div className="hidden md:block overflow-x-auto scrollbar-hide touch-pan-x">
-            <table className="w-full text-left border-collapse min-w-[800px]">
-              <thead>
-                <tr className="bg-slate-950 text-slate-200 text-xs font-extrabold uppercase tracking-wider">
-                  <th className="px-6 py-4">Guest / እንግዳ</th>
-                  <th className="px-6 py-4">Hotel / ሆቴል</th>
-                  <th className="px-6 py-4">Date / ቀን</th>
-                  <th className="px-6 py-4">Status / ሁኔታ</th>
-                  <th className="px-6 py-4 text-center">Action / ተግባር</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 text-sm">
-                {reports.slice(0, 10).map((report) => (
-                  <tr key={report.id} className="hover:bg-amber-50/30 transition duration-150">
-                    <td className="px-6 py-4">
-                      <div className="flex items-center">
-                        <div className={cn(
-                          "w-10 h-10 rounded-2xl flex items-center justify-center mr-3 font-black text-white shadow-sm shrink-0",
-                          (report.isWantedMatch && profile?.role !== 'receptionist') ? "bg-rose-600" : "bg-slate-800"
-                        )}>
-                          {report.guestName?.[0] || 'G'}
-                        </div>
-                        <div className="min-w-0">
-                          <p className="font-extrabold text-slate-900 truncate">{report.guestName}</p>
-                          <p className="text-xs text-slate-500 font-semibold">{report.phoneNumber || 'No phone'}</p>
-                        </div>
-                      </div>
-                    </td>
-                    <td className="px-6 py-4">
-                      <p className="text-sm font-bold text-slate-800">{report.hotelName}</p>
-                      <p className="text-xs text-slate-400 font-medium">
-                        {formatAddressSummary(report.hotelAddress)}
-                      </p>
-                    </td>
-                    <td className="px-6 py-4">
-                      <div className="flex items-center text-xs font-semibold text-slate-600">
-                        <Calendar className="w-3.5 h-3.5 mr-1.5 text-slate-400" />
-                        {format(new Date(report.createdAt), 'MMM dd, yyyy')}
-                      </div>
-                      <div className="flex items-center text-[11px] text-slate-400 font-medium mt-0.5">
-                        <Clock className="w-3 h-3 mr-1 text-slate-400" />
-                        {format(new Date(report.createdAt), 'HH:mm')}
-                      </div>
-                    </td>
-                    <td className="px-6 py-4">
-                      {(report.isWantedMatch && profile?.role !== 'receptionist') ? (
-                        <span className="inline-flex items-center px-2.5 py-1 bg-rose-50 border border-rose-200 text-rose-700 text-[11px] font-extrabold rounded-full uppercase tracking-wider animate-pulse">
-                          <span className="w-1.5 h-1.5 rounded-full bg-rose-600 mr-1.5" />
-                          Wanted Match / ተፈላጊ
-                        </span>
-                      ) : (
-                        <span className="inline-flex items-center px-2.5 py-1 bg-emerald-50 border border-emerald-200 text-emerald-700 text-[11px] font-extrabold rounded-full uppercase tracking-wider">
-                          <span className="w-1.5 h-1.5 rounded-full bg-emerald-600 mr-1.5" />
-                          Clear / ሰላም
-                        </span>
+          {dailyCollectedList.length === 0 ? (
+            <div className="p-8 text-center text-xs text-slate-400 font-semibold">
+              እስካሁን የተላከ ሪፖርት የለም / No daily reports collected yet.
+            </div>
+          ) : (
+            <>
+              {/* Mobile Daily Collection Cards (< md) */}
+              <div className="md:hidden divide-y divide-slate-100">
+                {visibleDailyList.map((day) => {
+                  const isSelected = activeDayKey === day.dateKey;
+                  return (
+                    <button
+                      key={day.dateKey}
+                      type="button"
+                      onClick={() => {
+                        setSelectedDashboardDay(isSelected ? 'all' : day.dateKey);
+                        setShowAllLiveRows(false);
+                      }}
+                      className={cn(
+                        "w-full p-4 text-left flex items-center justify-between gap-3 transition",
+                        isSelected ? "bg-amber-50/90 border-l-4 border-l-amber-600" : "hover:bg-slate-50"
                       )}
-                    </td>
-                    <td className="px-6 py-4 text-center">
-                      <button 
-                        onClick={() => {
-                          setSelectedReport(report);
-                          if (profile.role !== 'receptionist') markAsRead(report.id);
-                        }}
-                        className="p-2.5 text-slate-600 hover:text-amber-600 hover:bg-amber-50 rounded-xl transition border border-slate-200 hover:border-amber-300 shadow-2xs active:scale-[0.96]"
-                        title="View Report Details"
-                      >
-                        <Eye className="w-4 h-4" />
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="font-extrabold text-sm text-slate-900 tabular-nums">{day.displayDate}</span>
+                          <span className={cn(
+                            "text-[10px] font-bold px-2 py-0.5 rounded-md",
+                            day.dateKey === todayKey ? "bg-emerald-100 text-emerald-800" : "bg-slate-100 text-slate-600"
+                          )}>
+                            {day.relativeLabel}
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-500 font-medium mt-1 tabular-nums">
+                          {day.hotelsCount} ሆቴሎች · Last: {day.latestTime}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        {profile?.role !== 'receptionist' && day.wantedCount > 0 && (
+                          <span className="px-2 py-0.5 bg-rose-100 text-rose-700 text-[10px] font-black rounded-md tabular-nums">
+                            {day.wantedCount} Wanted
+                          </span>
+                        )}
+                        <span className="px-2.5 py-1 bg-slate-900 text-white text-xs font-black rounded-xl tabular-nums">
+                          {day.total} ሪፖርቶች
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Desktop Daily Collection Table (>= md) */}
+              <div className="hidden md:block overflow-x-auto scrollbar-hide">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="bg-slate-900 text-slate-200 text-xs font-extrabold uppercase tracking-wider">
+                      <th className="px-6 py-3.5">Date / ቀን</th>
+                      <th className="px-6 py-3.5">Collected Reports / የተሰበሰቡ ሪፖርቶች</th>
+                      <th className="px-6 py-3.5">Hotels / ሆቴሎች</th>
+                      {profile?.role !== 'receptionist' && (
+                        <th className="px-6 py-3.5">Alerts / ማስጠንቀቂያ</th>
+                      )}
+                      <th className="px-6 py-3.5 text-right">Action / ተግባር</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 text-sm">
+                    {visibleDailyList.map((day) => {
+                      const isSelected = activeDayKey === day.dateKey;
+                      return (
+                        <tr
+                          key={day.dateKey}
+                          onClick={() => {
+                            setSelectedDashboardDay(isSelected ? 'all' : day.dateKey);
+                            setShowAllLiveRows(false);
+                          }}
+                          className={cn(
+                            "cursor-pointer transition duration-150",
+                            isSelected ? "bg-amber-50 hover:bg-amber-100/70" : "hover:bg-slate-50"
+                          )}
+                        >
+                          <td className="px-6 py-3.5">
+                            <div className="flex items-center gap-2.5">
+                              <span className={cn(
+                                "w-2.5 h-2.5 rounded-full shrink-0",
+                                isSelected ? "bg-amber-600" : day.dateKey === todayKey ? "bg-emerald-500" : "bg-slate-300"
+                              )} />
+                              <span className="font-extrabold text-slate-900 tabular-nums">{day.displayDate}</span>
+                              <span className={cn(
+                                "text-[11px] font-bold px-2 py-0.5 rounded-md",
+                                day.dateKey === todayKey ? "bg-emerald-100 text-emerald-800" : "bg-slate-100 text-slate-600"
+                              )}>
+                                {day.relativeLabel}
+                              </span>
+                            </div>
+                          </td>
+                          <td className="px-6 py-3.5">
+                            <span className="inline-flex items-center px-3 py-1 bg-slate-900 text-white text-xs font-black rounded-lg tabular-nums">
+                              {day.total} Guest Reports / እንግዶች
+                            </span>
+                          </td>
+                          <td className="px-6 py-3.5 font-bold text-slate-700 tabular-nums">
+                            {day.hotelsCount} ሆቴሎች / Establishments
+                          </td>
+                          {profile?.role !== 'receptionist' && (
+                            <td className="px-6 py-3.5">
+                              <div className="flex items-center gap-2">
+                                {day.wantedCount > 0 ? (
+                                  <span className="px-2.5 py-0.5 bg-rose-100 text-rose-700 text-xs font-extrabold rounded-md tabular-nums">
+                                    {day.wantedCount} Wanted
+                                  </span>
+                                ) : (
+                                  <span className="px-2.5 py-0.5 bg-emerald-50 text-emerald-700 text-xs font-bold rounded-md">
+                                    Clear / ሰላም
+                                  </span>
+                                )}
+                                {day.unreadCount > 0 && (
+                                  <span className="px-2 py-0.5 bg-amber-100 text-amber-800 text-[11px] font-bold rounded-md tabular-nums">
+                                    {day.unreadCount} New
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+                          )}
+                          <td className="px-6 py-3.5 text-right">
+                            <span className={cn(
+                              "inline-flex items-center px-3 py-1.5 rounded-xl text-xs font-bold border transition whitespace-nowrap",
+                              isSelected
+                                ? "bg-amber-600 text-white border-amber-600"
+                                : "bg-white text-slate-700 border-slate-200"
+                            )}>
+                              <Eye className="w-3.5 h-3.5 mr-1.5" />
+                              {isSelected ? 'Selected / ተመርጧል' : 'View Day / እይ'}
+                            </span>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+
+              {dailyCollectedList.length > 7 && (
+                <div className="p-3 bg-slate-50 border-t border-slate-100 text-center">
+                  <button
+                    type="button"
+                    onClick={() => setShowAllDashboardDays((prev) => !prev)}
+                    className="px-4 py-1.5 text-xs font-extrabold text-amber-700 hover:text-amber-800 hover:bg-amber-50 rounded-xl transition"
+                  >
+                    {showAllDashboardDays
+                      ? 'Show Recent 7 Days / የቅርብ 7 ቀናት ብቻ አሳይ'
+                      : `Show All ${dailyCollectedList.length} Days / ሁሉንም ቀናት አሳይ`}
+                  </button>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+
+        {/* Clickable Live Reports Table on Dashboard */}
+        <div className="bg-white rounded-3xl border border-slate-200/90 shadow-sm overflow-hidden">
+          <div className="p-4 sm:p-6 border-b border-slate-100 flex flex-col lg:flex-row lg:items-center justify-between gap-4 bg-slate-50/40">
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 bg-emerald-100 text-emerald-800 text-[11px] font-black rounded-md uppercase tracking-wider">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-600 animate-pulse" />
+                  Live
+                </span>
+                <h3 className="text-base sm:text-lg font-black text-slate-900 tracking-tight">
+                  ላይቭ ሪፖርቶች ሰንጠረዥ / Live Reports Table
+                </h3>
+                <span className="px-2.5 py-0.5 bg-slate-900 text-white text-xs font-black rounded-md tabular-nums">
+                  {liveTableReports.length}
+                </span>
+              </div>
+              <p className="text-xs text-slate-500 font-medium mt-1">
+                {activeDayKey === 'all'
+                  ? 'ሁሉንም በቀጥታ የሚገቡ ሪፖርቶች ከታች ባለው ሰንጠረዥ ክሊክ በማድረግ ዝርዝሩን ይመልከቱ (Click any row to inspect)'
+                  : `የተመረጠው ቀን (${activeDayKey}) የተሰበሰቡ ሪፖርቶች · Click any row to inspect details`}
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedDashboardDay('all');
+                  setShowAllLiveRows(false);
+                }}
+                className={cn(
+                  "px-3 py-2 rounded-xl text-xs font-bold border transition whitespace-nowrap shrink-0",
+                  selectedDashboardDay === 'all'
+                    ? "bg-slate-900 text-white border-slate-900"
+                    : "bg-white text-slate-700 border-slate-200 hover:bg-slate-50"
+                )}
+              >
+                ሁሉም / All Live
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedDashboardDay('today');
+                  setShowAllLiveRows(false);
+                }}
+                className={cn(
+                  "px-3 py-2 rounded-xl text-xs font-bold border transition whitespace-nowrap shrink-0",
+                  selectedDashboardDay === 'today' || selectedDashboardDay === todayKey
+                    ? "bg-amber-600 text-white border-amber-600"
+                    : "bg-white text-slate-700 border-slate-200 hover:bg-amber-50"
+                )}
+              >
+                ዛሬ / Today ({todayEntries})
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('reports')}
+                className="px-3 py-2 rounded-xl text-xs font-bold bg-white hover:bg-slate-100 text-slate-800 border border-slate-200 transition whitespace-nowrap shrink-0"
+              >
+                Search & Filter / ሙሉ ዝርዝር
+              </button>
+              {profile?.role === 'receptionist' && (
+                <button 
+                  onClick={() => setShowReportModal(true)}
+                  className="flex items-center justify-center px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-xl transition font-bold text-xs shadow-md shadow-amber-500/20 active:scale-[0.98] whitespace-nowrap shrink-0"
+                >
+                  <Plus className="w-4 h-4 mr-1.5" />
+                  New Report / አዲስ ሪፖርት
+                </button>
+              )}
+            </div>
           </div>
+
+          {liveTableReports.length === 0 ? (
+            <div className="p-8 sm:p-12 text-center space-y-3">
+              <p className="text-sm font-bold text-slate-500">
+                በተመረጠው ቀን የተመዘገበ ሪፖርት የለም / No live reports found for this date.
+              </p>
+              {selectedDashboardDay !== 'all' && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedDashboardDay('all')}
+                  className="px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-bold transition"
+                >
+                  View All Live Reports / ሁሉንም አሳይ
+                </button>
+              )}
+            </div>
+          ) : (
+            <>
+              {/* Mobile Clickable Live Table Rows (< md) */}
+              <div className="md:hidden divide-y divide-slate-100">
+                {visibleLiveReports.map((report) => {
+                  const isUnreadPolice = profile?.role !== 'receptionist' && !report.isReadByPolice;
+                  return (
+                    <div
+                      key={report.id}
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => {
+                        setSelectedReport(report);
+                        if (profile?.role !== 'receptionist') markAsRead(report.id);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          setSelectedReport(report);
+                          if (profile?.role !== 'receptionist') markAsRead(report.id);
+                        }
+                      }}
+                      className={cn(
+                        "p-4 space-y-2.5 cursor-pointer transition active:bg-amber-50",
+                        isUnreadPolice ? "bg-amber-50/40" : "hover:bg-amber-50/30"
+                      )}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex items-center min-w-0">
+                          <div className={cn(
+                            "w-9 h-9 rounded-xl flex items-center justify-center mr-3 font-black text-white shadow-sm shrink-0 text-sm",
+                            (report.isWantedMatch && profile?.role !== 'receptionist') ? "bg-rose-600" : "bg-slate-800"
+                          )}>
+                            {report.guestName?.[0] || 'G'}
+                          </div>
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5">
+                              {isUnreadPolice && (
+                                <span className="w-2 h-2 rounded-full bg-amber-500 shrink-0" />
+                              )}
+                              <p className="font-extrabold text-slate-900 text-sm truncate">{report.guestName}</p>
+                            </div>
+                            <p className="text-xs text-slate-500 font-semibold tabular-nums">
+                              {report.phoneNumber || 'No phone'} {report.roomNumber ? `· Room ${report.roomNumber}` : ''}
+                            </p>
+                          </div>
+                        </div>
+                        {(report.isWantedMatch && profile?.role !== 'receptionist') ? (
+                          <span className="inline-flex items-center px-2 py-0.5 bg-rose-50 border border-rose-200 text-rose-700 text-[10px] font-extrabold rounded-md uppercase shrink-0">
+                            Wanted
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center px-2 py-0.5 bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px] font-extrabold rounded-md uppercase shrink-0">
+                            Clear
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center justify-between gap-2 text-xs text-slate-600">
+                        <div className="min-w-0">
+                          <p className="font-bold text-slate-800 truncate">{report.hotelName}</p>
+                          <p className="text-[11px] text-slate-400 truncate">{formatAddressSummary(report.hotelAddress)}</p>
+                        </div>
+                        <div className="text-right shrink-0 tabular-nums text-[11px] text-slate-500">
+                          <p className="font-semibold">{format(new Date(report.createdAt), 'MMM dd')}</p>
+                          <p>{format(new Date(report.createdAt), 'HH:mm')}</p>
+                        </div>
+                      </div>
+                      <div className="pt-1 flex items-center justify-between text-xs font-bold text-amber-700">
+                        <span>{isUnreadPolice ? 'አዲስ ሪፖርት • Click to inspect' : 'ዝርዝር ለማየት ይንኩ / Tap to view'}</span>
+                        <Eye className="w-4 h-4 shrink-0" />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Desktop Clickable Live Reports Table (>= md) */}
+              <div className="hidden md:block overflow-x-auto scrollbar-hide touch-pan-x">
+                <table className="w-full text-left border-collapse min-w-[820px]">
+                  <thead>
+                    <tr className="bg-slate-950 text-slate-200 text-xs font-extrabold uppercase tracking-wider">
+                      <th className="px-6 py-4">Guest / እንግዳ</th>
+                      <th className="px-6 py-4">Hotel & Room / ሆቴል እና ክፍል</th>
+                      <th className="px-6 py-4">Date & Time / ቀን እና ሰዓት</th>
+                      <th className="px-6 py-4">Status / ሁኔታ</th>
+                      <th className="px-6 py-4 text-center">Action / እይ</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 text-sm">
+                    {visibleLiveReports.map((report) => {
+                      const isUnreadPolice = profile?.role !== 'receptionist' && !report.isReadByPolice;
+                      return (
+                        <tr
+                          key={report.id}
+                          onClick={() => {
+                            setSelectedReport(report);
+                            if (profile?.role !== 'receptionist') markAsRead(report.id);
+                          }}
+                          className={cn(
+                            "cursor-pointer transition duration-150",
+                            isUnreadPolice
+                              ? "bg-amber-50/45 hover:bg-amber-100/50"
+                              : "hover:bg-amber-50/35"
+                          )}
+                        >
+                          <td className="px-6 py-4">
+                            <div className="flex items-center">
+                              <div className={cn(
+                                "w-10 h-10 rounded-2xl flex items-center justify-center mr-3 font-black text-white shadow-sm shrink-0",
+                                (report.isWantedMatch && profile?.role !== 'receptionist') ? "bg-rose-600" : "bg-slate-800"
+                              )}>
+                                {report.guestName?.[0] || 'G'}
+                              </div>
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5">
+                                  {isUnreadPolice && (
+                                    <span className="w-2 h-2 rounded-full bg-amber-500 shrink-0" title="Unread / አዲስ" />
+                                  )}
+                                  <p className="font-extrabold text-slate-900 truncate">{report.guestName}</p>
+                                </div>
+                                <p className="text-xs text-slate-500 font-semibold tabular-nums">
+                                  {report.phoneNumber || 'No phone'}
+                                  {report.idNumber ? ` · ID: ${report.idNumber}` : ''}
+                                </p>
+                              </div>
+                            </div>
+                          </td>
+                          <td className="px-6 py-4">
+                            <p className="text-sm font-bold text-slate-800">
+                              {report.hotelName}
+                              {report.roomNumber && (
+                                <span className="ml-2 text-xs font-extrabold text-amber-700 tabular-nums">
+                                  (Room {report.roomNumber})
+                                </span>
+                              )}
+                            </p>
+                            <p className="text-xs text-slate-400 font-medium">
+                              {formatAddressSummary(report.hotelAddress)}
+                            </p>
+                          </td>
+                          <td className="px-6 py-4 tabular-nums">
+                            <div className="flex items-center text-xs font-semibold text-slate-700">
+                              <Calendar className="w-3.5 h-3.5 mr-1.5 text-slate-400" />
+                              {format(new Date(report.createdAt), 'MMM dd, yyyy')}
+                            </div>
+                            <div className="flex items-center text-[11px] text-slate-500 font-medium mt-0.5">
+                              <Clock className="w-3 h-3 mr-1 text-slate-400" />
+                              {format(new Date(report.createdAt), 'HH:mm')}
+                            </div>
+                          </td>
+                          <td className="px-6 py-4">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {(report.isWantedMatch && profile?.role !== 'receptionist') ? (
+                                <span className="inline-flex items-center px-2.5 py-1 bg-rose-50 border border-rose-200 text-rose-700 text-[11px] font-extrabold rounded-lg uppercase tracking-wider animate-pulse">
+                                  <span className="w-1.5 h-1.5 rounded-full bg-rose-600 mr-1.5" />
+                                  Wanted Match / ተፈላጊ
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center px-2.5 py-1 bg-emerald-50 border border-emerald-200 text-emerald-700 text-[11px] font-extrabold rounded-lg uppercase tracking-wider">
+                                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-600 mr-1.5" />
+                                  Clear / ሰላም
+                                </span>
+                              )}
+                              {isUnreadPolice && (
+                                <span className="px-2 py-0.5 bg-amber-100 text-amber-800 text-[10px] font-black rounded-md uppercase">
+                                  New / አዲስ
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="px-6 py-4 text-center">
+                            <button 
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSelectedReport(report);
+                                if (profile?.role !== 'receptionist') markAsRead(report.id);
+                              }}
+                              className="inline-flex items-center px-3 py-1.5 text-slate-700 hover:text-amber-700 hover:bg-amber-50 rounded-xl transition border border-slate-200 hover:border-amber-300 shadow-2xs text-xs font-bold whitespace-nowrap"
+                              title="View Report Details"
+                            >
+                              <Eye className="w-3.5 h-3.5 mr-1.5" />
+                              View / እይ
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+
+              {liveTableReports.length > 15 && (
+                <div className="p-3.5 bg-slate-50 border-t border-slate-100 text-center">
+                  <button
+                    type="button"
+                    onClick={() => setShowAllLiveRows((prev) => !prev)}
+                    className="px-4 py-1.5 text-xs font-extrabold text-amber-700 hover:text-amber-800 hover:bg-amber-50 rounded-xl transition"
+                  >
+                    {showAllLiveRows
+                      ? 'Show Top 15 / 15 ብቻ አሳይ'
+                      : `Show All ${liveTableReports.length} Reports / ሁሉንም (${liveTableReports.length}) አሳይ`}
+                  </button>
+                </div>
+              )}
+            </>
+          )}
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-3 gap-6 mt-6">
