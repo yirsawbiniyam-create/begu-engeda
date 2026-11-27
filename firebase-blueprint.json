@@ -6,6 +6,7 @@
       "type": "object",
       "properties": {
         "uid": { "type": "string" },
+        "username": { "type": "string" },
         "email": { "type": "string" },
         "fullName": { "type": "string" },
         "phoneNumber": { "type": "string" },
@@ -16,9 +17,23 @@
         "initialPassword": { "type": "string" },
         "password": { "type": "string" },
         "tradeLicenseUrl": { "type": "string" },
-        "createdAt": { "type": "string", "format": "date-time" }
+        "licenseDocUrl": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "email", "role"]
+    },
+    "UsernameMapping": {
+      "title": "Username Mapping",
+      "description": "Maps login usernames to user emails and UIDs",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string" },
+        "uid": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["email", "uid"]
     },
     "GuestReport": {
       "title": "Guest Report",
@@ -26,6 +41,7 @@
       "type": "object",
       "properties": {
         "guestName": { "type": "string" },
+        "idNumber": { "type": "string" },
         "phoneNumber": { "type": "string" },
         "origin": { "type": "string" },
         "purpose": { "type": "string" },
@@ -37,6 +53,14 @@
         "hotelAddress": { "type": "object" },
         "isWantedMatch": { "type": "boolean" },
         "isReadByPolice": { "type": "boolean" },
+        "stayDays": { "type": "integer", "description": "Planned number of stay days" },
+        "checkInAt": { "type": "string", "format": "date-time" },
+        "expectedCheckOutAt": { "type": "string", "format": "date-time" },
+        "stayStatus": { "type": "string", "enum": ["active", "extended", "checked_out"] },
+        "actualCheckOutAt": { "type": "string", "format": "date-time" },
+        "extendedDays": { "type": "integer" },
+        "checkOutType": { "type": "string", "enum": ["early", "on_time", "overdue"] },
+        "stayUpdatedAt": { "type": "string", "format": "date-time" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["guestName", "receptionistUid", "hotelName", "createdAt"]
@@ -74,6 +98,10 @@
     "/users/{uid}": {
       "schema": "User",
       "description": "User profiles"
+    },
+    "/usernames/{username}": {
+      "schema": "UsernameMapping",
+      "description": "Login username to email and UID mappings"
     },
     "/reports/{reportId}": {
       "schema": "GuestReport",

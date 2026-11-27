@@ -50,7 +50,8 @@ import {
   UserCheck,
   Youtube,
   TrendingUp,
-  Presentation
+  Presentation,
+  List
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { 
@@ -89,6 +90,7 @@ import { useAuth } from '../lib/AuthContext';
 import { useSystemConfig } from '../lib/useSystemConfig';
 import { cn, handleFirestoreError, OperationType, isSafeImageSrc, sanitizePhoneHref, playAlertChime } from '../lib/utils';
 import { AddressSelector } from './AddressSelector';
+import { DateRangePicker, DateRangeValue, DateRangePreset } from './DateRangePicker';
 import {
   REGION_NAME,
   StructuredAddress,
@@ -99,7 +101,7 @@ import {
   isWeredaRequiredForAddress,
   canonicalizeKebeleInput
 } from '../lib/locations';
-import { format } from 'date-fns';
+import { addDays, endOfMonth, format, startOfMonth, subDays } from 'date-fns';
 
 const SystemDocumentation = React.lazy(() =>
   import('./SystemDocumentation').then((m) => ({ default: m.SystemDocumentation }))
@@ -140,6 +142,72 @@ const StatCard = ({ label, value, icon: Icon, color, subtext }: any) => (
   </div>
 );
 
+const getGuestStayInfo = (report: any) => {
+  const rawCheckIn = report?.checkInAt || report?.createdAt;
+  const checkInDate = rawCheckIn ? new Date(rawCheckIn) : null;
+  const hasValidCheckIn = checkInDate !== null && !Number.isNaN(checkInDate.getTime());
+  const stayDays =
+    typeof report?.stayDays === 'number' && report.stayDays >= 1 ? report.stayDays : null;
+
+  let expectedCheckOutDate: Date | null = null;
+  if (report?.expectedCheckOutAt) {
+    const parsed = new Date(report.expectedCheckOutAt);
+    if (!Number.isNaN(parsed.getTime())) expectedCheckOutDate = parsed;
+  } else if (hasValidCheckIn && stayDays !== null) {
+    expectedCheckOutDate = new Date(checkInDate!.getTime() + stayDays * 86400000);
+  }
+
+  let actualCheckOutDate: Date | null = null;
+  if (report?.actualCheckOutAt) {
+    const parsed = new Date(report.actualCheckOutAt);
+    if (!Number.isNaN(parsed.getTime())) actualCheckOutDate = parsed;
+  }
+
+  const isCheckedOut = report?.stayStatus === 'checked_out';
+  const extendedDays = typeof report?.extendedDays === 'number' ? report.extendedDays : 0;
+  const isExtended = report?.stayStatus === 'extended' || extendedDays > 0;
+  const isOverdue =
+    !isCheckedOut &&
+    expectedCheckOutDate !== null &&
+    Date.now() > expectedCheckOutDate.getTime();
+  const isEarlyCheckOut =
+    isCheckedOut &&
+    (report?.checkOutType === 'early' ||
+      (actualCheckOutDate !== null &&
+        expectedCheckOutDate !== null &&
+        actualCheckOutDate.getTime() < expectedCheckOutDate.getTime()));
+
+  let badgeText = stayDays ? `${stayDays} ቀን / Active` : 'Active';
+  let badgeTone = 'bg-sky-50 text-sky-700 border-sky-200';
+  if (isEarlyCheckOut) {
+    badgeText = 'ቀድሞ ወጥቷል / Early Out';
+    badgeTone = 'bg-slate-100 text-slate-700 border-slate-300';
+  } else if (isCheckedOut) {
+    badgeText = 'ወጥቷል / Checked Out';
+    badgeTone = 'bg-slate-100 text-slate-700 border-slate-300';
+  } else if (isOverdue) {
+    badgeText = 'ቀኑ አልፏል / Overdue';
+    badgeTone = 'bg-rose-50 text-rose-700 border-rose-200';
+  } else if (isExtended) {
+    badgeText = `ተራዝሟል (${stayDays ?? ''} ቀን)`;
+    badgeTone = 'bg-amber-50 text-amber-800 border-amber-200';
+  }
+
+  return {
+    checkInDate: hasValidCheckIn ? checkInDate : null,
+    stayDays,
+    extendedDays,
+    expectedCheckOutDate,
+    actualCheckOutDate,
+    isCheckedOut,
+    isExtended,
+    isOverdue,
+    isEarlyCheckOut,
+    badgeText,
+    badgeTone,
+  };
+};
+
 // --- Main Dashboard ---
 
 export const Dashboard: React.FC = () => {
@@ -175,14 +243,43 @@ export const Dashboard: React.FC = () => {
   const [userSearchQuery, setUserSearchQuery] = useState('');
   const [userRoleFilter, setUserRoleFilter] = useState<'all' | 'police' | 'receptionist' | 'pre_registered'>('all');
   const [reportSearchQuery, setReportSearchQuery] = useState('');
-  const [reportDatePreset, setReportDatePreset] = useState<'all' | 'today' | '7d' | '30d' | 'custom'>('all');
-  const [reportDateFrom, setReportDateFrom] = useState('');
-  const [reportDateTo, setReportDateTo] = useState('');
+  const [arrivalDateRange, setArrivalDateRange] = useState<DateRangeValue>({ from: '', to: '' });
+  const [departureDateRange, setDepartureDateRange] = useState<DateRangeValue>({ from: '', to: '' });
   const [reportStatusFilter, setReportStatusFilter] = useState<'all' | 'wanted' | 'clear' | 'unread'>('all');
   const [editingPasswordMode, setEditingPasswordMode] = useState(false);
   const [newPasswordInput, setNewPasswordInput] = useState('');
   const [isUpdatingPassword, setIsUpdatingPassword] = useState(false);
   const [showClearPasswordMap, setShowClearPasswordMap] = useState<Record<string, boolean>>({});
+  const [hotelViewMode, setHotelViewMode] = useState<'list' | 'folders'>('list');
+  const [hotelSearchQuery, setHotelSearchQuery] = useState('');
+  const [hotelScopeFilter, setHotelScopeFilter] = useState<'all' | 'jurisdiction'>('all');
+  const [isEditingHotelDetails, setIsEditingHotelDetails] = useState(false);
+  const [isSavingHotelDetails, setIsSavingHotelDetails] = useState(false);
+  const [hotelEditFeedback, setHotelEditFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [hotelEditForm, setHotelEditForm] = useState<{
+    hotelName: string;
+    fullName: string;
+    phoneNumber: string;
+    username: string;
+    email: string;
+    password: string;
+    hotelAddress: StructuredAddress;
+  }>({
+    hotelName: '',
+    fullName: '',
+    phoneNumber: '',
+    username: '',
+    email: '',
+    password: '',
+    hotelAddress: {
+      region: REGION_NAME,
+      locationType: 'city_admin',
+      zone: '',
+      city: 'አሶሳ ከተማ',
+      wereda: '',
+      kebele: '',
+    },
+  });
   const [logoUploading, setLogoUploading] = useState(false);
   const [logoSuccess, setLogoSuccess] = useState(false);
   const [unreadCount, setUnreadCount] = useState(0);
@@ -199,6 +296,10 @@ export const Dashboard: React.FC = () => {
   const [selectedDashboardDay, setSelectedDashboardDay] = useState<string>('all');
   const [showAllDashboardDays, setShowAllDashboardDays] = useState(false);
   const [showAllLiveRows, setShowAllLiveRows] = useState(false);
+  const [reportSortOrder, setReportSortOrder] = useState<'desc' | 'asc'>('desc');
+  const [extendDaysInput, setExtendDaysInput] = useState<number>(1);
+  const [isUpdatingStay, setIsUpdatingStay] = useState(false);
+  const [stayActionFeedback, setStayActionFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [userFormData, setUserFormData] = useState<{
     fullName: string;
     username: string;
@@ -382,6 +483,7 @@ export const Dashboard: React.FC = () => {
     purpose: '',
     nationality: '',
     roomNumber: '',
+    stayDays: 1,
     idCardUrl: ''
   });
 
@@ -603,14 +705,31 @@ export const Dashboard: React.FC = () => {
         p.fullName.toLowerCase().includes(formData.guestName.toLowerCase())
       );
 
+      const now = new Date();
+      const checkInIso = now.toISOString();
+      const plannedDays = Math.max(1, Math.min(365, Math.floor(Number(formData.stayDays) || 1)));
+      const expectedCheckOutIso = new Date(now.getTime() + plannedDays * 86400000).toISOString();
+
       await addDoc(collection(db, 'reports'), {
-        ...formData,
+        guestName: formData.guestName.trim(),
+        idNumber: formData.idNumber.trim(),
+        phoneNumber: formData.phoneNumber.trim(),
+        origin: formData.origin.trim(),
+        purpose: formData.purpose.trim(),
+        nationality: formData.nationality.trim(),
+        roomNumber: formData.roomNumber.trim(),
+        idCardUrl: formData.idCardUrl,
         receptionistUid: user?.uid,
         hotelName: profile.hotelName,
         hotelAddress: profile.hotelAddress,
         isWantedMatch: isWanted,
         isReadByPolice: false,
-        createdAt: new Date().toISOString()
+        stayDays: plannedDays,
+        checkInAt: checkInIso,
+        expectedCheckOutAt: expectedCheckOutIso,
+        stayStatus: 'active',
+        extendedDays: 0,
+        createdAt: checkInIso
       });
 
       setShowReportModal(false);
@@ -624,11 +743,108 @@ export const Dashboard: React.FC = () => {
         purpose: '',
         nationality: '',
         roomNumber: '',
+        stayDays: 1,
         idCardUrl: ''
       });
     } catch (err) {
       console.error(err);
       alert('ሪፖርቱን መላክ አልተቻለም። እባክዎ ኢንተርኔትዎን ያረጋግጡና በድጋሚ ይሞክሩ። / Could not submit report. Please check your connection and try again.');
+    }
+  };
+
+  const handleExtendGuestStay = async (report: any, extraDaysRaw: number) => {
+    const extraDays = Math.max(1, Math.min(365, Math.floor(Number(extraDaysRaw) || 0)));
+    if (!report?.id || extraDays < 1) return;
+    try {
+      setIsUpdatingStay(true);
+      setStayActionFeedback(null);
+      const now = new Date();
+      const checkInMs = new Date(report.checkInAt || report.createdAt).getTime();
+      const prevDays = typeof report.stayDays === 'number' && report.stayDays >= 1 ? report.stayDays : 1;
+      const prevExpectedMs = report.expectedCheckOutAt
+        ? new Date(report.expectedCheckOutAt).getTime()
+        : checkInMs + prevDays * 86400000;
+      const baseMs = Math.max(prevExpectedMs, now.getTime());
+      const newExpectedIso = new Date(baseMs + extraDays * 86400000).toISOString();
+      const newTotalDays = Math.min(
+        3650,
+        Math.max(prevDays + extraDays, Math.ceil((new Date(newExpectedIso).getTime() - checkInMs) / 86400000))
+      );
+      const newExtendedDays = Math.min(3650, (Number(report.extendedDays) || 0) + extraDays);
+      const stayUpdatedAt = now.toISOString();
+
+      const updateFields = {
+        stayDays: newTotalDays,
+        expectedCheckOutAt: newExpectedIso,
+        stayStatus: 'extended' as const,
+        extendedDays: newExtendedDays,
+        stayUpdatedAt,
+      };
+      await updateDoc(doc(db, 'reports', report.id), updateFields);
+      setSelectedReport((prev: any) => (prev?.id === report.id ? { ...prev, ...updateFields } : prev));
+      setExtendDaysInput(1);
+      setStayActionFeedback({
+        type: 'success',
+        text: `የቆይታ ቀን በ+${extraDays} ቀን ተራዝሟል! / Stay extended by +${extraDays} day(s).`,
+      });
+    } catch (err) {
+      console.error('Extend stay failed:', err);
+      setStayActionFeedback({
+        type: 'error',
+        text: 'የቆይታ ቀኑን ማራዘም አልተቻለም። እባክዎ ደግመው ይሞክሩ።',
+      });
+    } finally {
+      setIsUpdatingStay(false);
+    }
+  };
+
+  const handleCheckOutGuest = async (report: any) => {
+    if (!report?.id) return;
+    try {
+      setIsUpdatingStay(true);
+      setStayActionFeedback(null);
+      const now = new Date();
+      const nowIso = now.toISOString();
+      const checkInMs = new Date(report.checkInAt || report.createdAt).getTime();
+      const prevDays = typeof report.stayDays === 'number' && report.stayDays >= 1 ? report.stayDays : null;
+      const expectedMs = report.expectedCheckOutAt
+        ? new Date(report.expectedCheckOutAt).getTime()
+        : prevDays
+          ? checkInMs + prevDays * 86400000
+          : null;
+
+      const checkOutType: 'early' | 'on_time' | 'overdue' =
+        expectedMs === null
+          ? 'on_time'
+          : now.getTime() < expectedMs
+            ? 'early'
+            : now.getTime() > expectedMs
+              ? 'overdue'
+              : 'on_time';
+
+      const updateFields = {
+        stayStatus: 'checked_out' as const,
+        actualCheckOutAt: nowIso,
+        checkOutType,
+        stayUpdatedAt: nowIso,
+      };
+      await updateDoc(doc(db, 'reports', report.id), updateFields);
+      setSelectedReport((prev: any) => (prev?.id === report.id ? { ...prev, ...updateFields } : prev));
+      setStayActionFeedback({
+        type: 'success',
+        text:
+          checkOutType === 'early'
+            ? 'እንግዳው ከተባለው ቀን ቀድሞ እንደወጣ ተመዝግቧል! / Guest marked as checked out early.'
+            : 'እንግዳው እንደወጣ ተመዝግቧል! / Guest marked as checked out.',
+      });
+    } catch (err) {
+      console.error('Check-out update failed:', err);
+      setStayActionFeedback({
+        type: 'error',
+        text: 'መውጣቱን መመዝገብ አልተቻለም። እባክዎ ደግመው ይሞክሩ።',
+      });
+    } finally {
+      setIsUpdatingStay(false);
     }
   };
 
@@ -1912,7 +2128,7 @@ export const Dashboard: React.FC = () => {
                       {/* Action buttons */}
                       <div className="flex items-center space-x-2 pt-1">
                         <button
-                          onClick={() => setSelectedHotelCredentials(u)}
+                          onClick={() => openHotelCredentialsModal(u, false)}
                           className="flex-1 py-1.5 px-3 bg-white hover:bg-amber-50 border border-slate-200 hover:border-amber-300 text-slate-700 hover:text-amber-800 rounded-lg text-xs font-bold transition flex items-center justify-center shadow-sm"
                         >
                           <Key className="w-3.5 h-3.5 mr-1.5 text-amber-600" />
@@ -2030,7 +2246,7 @@ export const Dashboard: React.FC = () => {
                       {/* Action buttons */}
                       <div className="flex items-center space-x-2 pt-1">
                         <button
-                          onClick={() => setSelectedHotelCredentials(u)}
+                          onClick={() => openHotelCredentialsModal(u, false)}
                           className="flex-1 py-1.5 px-3 bg-white hover:bg-amber-50 border border-slate-200 hover:border-amber-300 text-slate-700 hover:text-amber-800 rounded-lg text-xs font-bold transition flex items-center justify-center shadow-sm"
                         >
                           <Key className="w-3.5 h-3.5 mr-1.5 text-amber-600" />
@@ -2066,184 +2282,518 @@ export const Dashboard: React.FC = () => {
     );
   };
 
+  const openHotelCredentialsModal = (hotel: any, startInEdit = false) => {
+    const ha = hotel?.hotelAddress || {};
+    setSelectedHotelCredentials(hotel);
+    setEditingPasswordMode(false);
+    setNewPasswordInput('');
+    setHotelEditFeedback(null);
+    setIsEditingHotelDetails(startInEdit);
+    setHotelEditForm({
+      hotelName: hotel?.hotelName || '',
+      fullName: hotel?.fullName || '',
+      phoneNumber: hotel?.phoneNumber || '',
+      username: hotel?.username || '',
+      email: hotel?.email || '',
+      password: hotel?.password || hotel?.initialPassword || '',
+      hotelAddress: {
+        region: ha.region || REGION_NAME,
+        locationType: ha.locationType || (ha.zone && !ha.city ? 'zone' : 'city_admin'),
+        zone: ha.zone || '',
+        city: ha.city || (!ha.zone ? 'አሶሳ ከተማ' : ''),
+        wereda: ha.wereda || '',
+        kebele: ha.kebele || '',
+      },
+    });
+  };
+
   const renderHotelDirectory = () => {
     if (selectedHotelFolder) {
-      const hotelReports = reports.filter(r => r.receptionistUid === selectedHotelFolder.uid);
-      
-      return (
-        <div className="space-y-6">
-          <div className="flex items-center space-x-2 text-xs font-bold text-slate-500 mb-4 bg-white px-4 py-2.5 rounded-2xl border border-slate-200/80 w-fit">
-            <button onClick={() => setSelectedHotelFolder(null)} className="hover:text-amber-600 transition">Hotel Directory / የአልጋ ቤቶች ማውጫ</button>
-            <span className="text-slate-300">/</span>
-            <span className="text-slate-700">{selectedHotelFolder.hotelAddress.city || selectedHotelFolder.hotelAddress.wereda}</span>
-            <span className="text-slate-300">/</span>
-            <span className="text-amber-600 font-extrabold">{selectedHotelFolder.hotelName}</span>
-          </div>
+      const hotelReports = reports
+        .filter((r) => r.receptionistUid === selectedHotelFolder.uid)
+        .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
 
-          <div className="bg-white rounded-3xl border border-slate-200/90 shadow-sm overflow-hidden">
-            <div className="p-6 bg-slate-950 text-white flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
-              <div className="flex items-center">
-                <div className="w-12 h-12 rounded-2xl bg-amber-500/20 border border-amber-500/30 flex items-center justify-center mr-4">
-                  <Hotel className="w-6 h-6 text-amber-400" />
-                </div>
-                <div>
-                  <h4 className="text-xl font-black text-white">{selectedHotelFolder.hotelName} Records</h4>
-                  <p className="text-xs text-slate-400 font-medium mt-0.5">Total Records: {hotelReports.length} / ጠቅላላ የእንግዳ መረጃዎች</p>
-                </div>
-              </div>
-              <button 
-                onClick={() => setSelectedHotelFolder(null)}
-                className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-white rounded-xl text-xs font-extrabold border border-slate-700 transition active:scale-[0.98]"
+      const activeStayCount = hotelReports.filter((r) => r.stayStatus !== 'checked_out').length;
+      const checkedOutCount = hotelReports.filter((r) => r.stayStatus === 'checked_out').length;
+
+      return (
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-medium text-slate-600 bg-white px-3.5 py-2 rounded-xl border border-slate-200">
+            <div className="flex items-center space-x-2">
+              <button onClick={() => setSelectedHotelFolder(null)} className="hover:text-amber-600 font-semibold transition cursor-pointer">
+                የሆቴሎች ዝርዝር / Hotels Directory
+              </button>
+              <span className="text-slate-300">/</span>
+              <span>{selectedHotelFolder.hotelAddress?.city || selectedHotelFolder.hotelAddress?.wereda || selectedHotelFolder.hotelAddress?.zone || 'Benishangul-Gumuz'}</span>
+              <span className="text-slate-300">/</span>
+              <span className="text-amber-700 font-semibold">{selectedHotelFolder.hotelName || selectedHotelFolder.fullName}</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                onClick={() => openHotelCredentialsModal(selectedHotelFolder, false)}
+                className="px-3 py-1 bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 rounded-lg text-xs font-semibold transition cursor-pointer flex items-center gap-1"
               >
-                Back to Directory / ተመለስ
+                <Key className="w-3.5 h-3.5" />
+                መረጃና ቅየራ / Info & Edit
+              </button>
+              <button
+                onClick={() => setSelectedHotelFolder(null)}
+                className="px-3 py-1 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-lg text-xs font-semibold transition cursor-pointer"
+              >
+                ተመለስ / Back
               </button>
             </div>
-            
-            <div className="divide-y divide-slate-100">
-              {hotelReports.length === 0 ? (
-                <div className="p-12 text-center text-slate-400 italic font-medium">No reports found for this establishment / ለዚህ አልጋ ቤት ምንም ሪፖርት አልተገኘም</div>
-              ) : (
-                hotelReports.map(report => (
-                  <div key={report.id} className="p-4.5 hover:bg-amber-50/30 transition flex items-center justify-between group">
-                    <div className="flex items-center space-x-4">
-                      <div className={cn(
-                        "w-10 h-10 rounded-2xl flex items-center justify-center font-black text-white shadow-2xs",
-                        report.isWantedMatch ? "bg-rose-600" : "bg-slate-800"
-                      )}>
-                        {report.guestName?.[0] || 'G'}
-                      </div>
-                      <div>
-                        <p className="font-extrabold text-slate-900 text-sm">{report.guestName}</p>
-                        <p className="text-xs text-slate-500 font-medium">{format(new Date(report.createdAt), 'MMM dd, yyyy HH:mm')}</p>
-                      </div>
-                    </div>
-                    <div className="flex items-center space-x-3">
-                      {report.isWantedMatch && (
-                        <span className="px-2.5 py-0.5 bg-rose-100 text-rose-700 text-[10px] font-black rounded-full animate-pulse uppercase tracking-wider">
-                          WANTED MATCH
-                        </span>
-                      )}
-                      <button 
-                        onClick={() => setSelectedReport(report)}
-                        className="p-2 text-slate-600 hover:text-amber-600 hover:bg-amber-50 rounded-xl transition border border-slate-200 shadow-2xs"
-                        title="View Details"
-                      >
-                        <Eye className="w-4 h-4" />
-                      </button>
-                    </div>
-                  </div>
-                ))
-              )}
+          </div>
+
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+            <div className="px-4 py-3 bg-slate-900 text-white flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <FolderClosed className="w-5 h-5 text-amber-400 shrink-0" />
+                <div className="min-w-0">
+                  <h4 className="text-sm font-bold text-white truncate">{selectedHotelFolder.hotelName || selectedHotelFolder.fullName}</h4>
+                  <p className="text-[11px] text-slate-300 font-normal">
+                    ጠቅላላ: {hotelReports.length} · በቆይታ ላይ: {activeStayCount} · የወጡ: {checkedOutCount}
+                  </p>
+                </div>
+              </div>
+              <span className="text-[11px] text-amber-300 font-medium">
+                ዝርዝር ለማየት ሪፖርቱን ይንኩ (Click row to view)
+              </span>
             </div>
+
+            {hotelReports.length === 0 ? (
+              <div className="p-8 text-center text-slate-400 text-xs font-normal">
+                ለዚህ አልጋ ቤት ምንም ሪፖርት አልተገኘም / No reports found in this hotel folder
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
+                      <th className="px-3 py-2.5 w-10">#</th>
+                      <th className="px-3 py-2.5 whitespace-nowrap">ቀን / Date</th>
+                      <th className="px-3 py-2.5">እንግዳ / Guest</th>
+                      <th className="px-3 py-2.5 whitespace-nowrap">መታወቂያ / ID</th>
+                      <th className="px-3 py-2.5 whitespace-nowrap">ክፍል / Room</th>
+                      <th className="px-3 py-2.5 whitespace-nowrap">ቆይታ / Stay</th>
+                      <th className="px-3 py-2.5 whitespace-nowrap">ሁኔታ / Status</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 font-normal text-slate-700">
+                    {hotelReports.map((report, index) => {
+                      const stay = getGuestStayInfo(report);
+                      const isUnreadPolice = profile?.role !== 'receptionist' && !report.isReadByPolice;
+                      return (
+                        <tr
+                          key={report.id}
+                          onClick={() => {
+                            setStayActionFeedback(null);
+                            setSelectedReport(report);
+                            if (profile?.role !== 'receptionist') markAsRead(report.id);
+                          }}
+                          className={cn(
+                            'cursor-pointer transition-colors',
+                            isUnreadPolice ? 'bg-amber-50/40 hover:bg-amber-50' : 'hover:bg-slate-50'
+                          )}
+                        >
+                          <td className="px-3 py-2 text-slate-400 tabular-nums">{index + 1}</td>
+                          <td className="px-3 py-2 whitespace-nowrap tabular-nums text-slate-600">
+                            {format(new Date(report.createdAt), 'MMM dd, yyyy HH:mm')}
+                          </td>
+                          <td className="px-3 py-2">
+                            <div className="flex items-center gap-1.5">
+                              {isUnreadPolice && <span className="w-1.5 h-1.5 rounded-full bg-amber-500 shrink-0" />}
+                              <span className="font-medium text-slate-900">{report.guestName}</span>
+                            </div>
+                            {report.phoneNumber && (
+                              <span className="text-[11px] text-slate-400 tabular-nums block">{report.phoneNumber}</span>
+                            )}
+                          </td>
+                          <td className="px-3 py-2 font-mono text-[11px] text-slate-600 whitespace-nowrap tabular-nums">
+                            {report.idNumber || '—'}
+                          </td>
+                          <td className="px-3 py-2 whitespace-nowrap tabular-nums">
+                            {report.roomNumber || '—'}
+                          </td>
+                          <td className="px-3 py-2 whitespace-nowrap">
+                            <span className={cn('inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-medium', stay.badgeTone)}>
+                              {stay.badgeText}
+                            </span>
+                          </td>
+                          <td className="px-3 py-2 whitespace-nowrap">
+                            {(report.isWantedMatch && profile?.role !== 'receptionist') ? (
+                              <span className="inline-flex items-center px-2 py-0.5 bg-rose-50 border border-rose-200 text-rose-700 text-[11px] font-semibold rounded-md">
+                                Wanted / ተፈላጊ
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center px-2 py-0.5 bg-emerald-50 border border-emerald-200 text-emerald-700 text-[11px] font-medium rounded-md">
+                                Clear / ሰላም
+                              </span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
         </div>
       );
     }
 
-    let hotels = allUsers.filter(u => u.role === 'receptionist');
-    
-    // Filter hotels by exact hierarchical jurisdiction for non-regional police
-    if (profile?.role !== 'regional_police') {
-      hotels = hotels.filter(h =>
-        doesAddressMatchJurisdiction(h.hotelAddress, profile?.role, profile?.policeJurisdiction)
+    const allRegisteredHotels = allUsers
+      .filter((u) => u.role === 'receptionist')
+      .sort((a, b) =>
+        (a.hotelName || a.fullName || '').localeCompare(b.hotelName || b.fullName || '', undefined, {
+          sensitivity: 'base',
+        })
       );
-    }
-    
-    // Group hotels by Zone/City -> Sub-area
-    const groupedHotels: any = {};
-    hotels.forEach(hotel => {
+
+    const jurisdictionHotels =
+      profile?.role === 'regional_police'
+        ? allRegisteredHotels
+        : allRegisteredHotels.filter((h) =>
+            doesAddressMatchJurisdiction(h.hotelAddress, profile?.role, profile?.policeJurisdiction)
+          );
+
+    const scopedHotels =
+      profile?.role !== 'regional_police' && hotelScopeFilter === 'jurisdiction'
+        ? jurisdictionHotels
+        : allRegisteredHotels;
+
+    const searchLower = hotelSearchQuery.trim().toLowerCase();
+    const filteredHotels = !searchLower
+      ? scopedHotels
+      : scopedHotels.filter((h) => {
+          const haystack = [
+            h.hotelName,
+            h.fullName,
+            h.phoneNumber,
+            h.username,
+            h.email,
+            formatAddressSummary(h.hotelAddress),
+          ]
+            .filter(Boolean)
+            .join(' ')
+            .toLowerCase();
+          return haystack.includes(searchLower);
+        });
+
+    const reportCountByHotelUid = new Map<string, number>();
+    reports.forEach((r) => {
+      if (r.receptionistUid) {
+        reportCountByHotelUid.set(r.receptionistUid, (reportCountByHotelUid.get(r.receptionistUid) || 0) + 1);
+      }
+    });
+
+    // Group filtered hotels by Zone/City -> Sub-area for Folder View
+    const groupedHotels: Record<string, Record<string, any[]>> = {};
+    filteredHotels.forEach((hotel) => {
       const zone = hotel.hotelAddress?.city || hotel.hotelAddress?.zone || 'Benishangul-Gumuz';
       const city = hotel.hotelAddress?.wereda || hotel.hotelAddress?.kebele || 'Direct City Area / ቀጥታ ከተማ';
-      
       if (!groupedHotels[zone]) groupedHotels[zone] = {};
       if (!groupedHotels[zone][city]) groupedHotels[zone][city] = [];
-      
       groupedHotels[zone][city].push(hotel);
     });
 
     return (
-      <div className="space-y-6">
-        <div>
-          <h3 className="text-2xl font-black text-slate-900 tracking-tight">Establishment Directory / የአልጋ ቤቶች ማውጫ</h3>
-          <p className="text-xs text-slate-500 font-medium mt-0.5">በየአድራሻቸውና በየዞናቸው የተመደቡ ሆቴሎች በፎልደር መልክ</p>
+      <div className="space-y-4">
+        {/* Header & View Mode Toggle */}
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+          <div>
+            <h3 className="text-lg sm:text-xl font-bold text-slate-900 tracking-tight">
+              የሆቴሎች ዝርዝር / Registered Hotels Directory
+            </h3>
+            <p className="text-xs text-slate-500 font-normal mt-0.5">
+              በሲስተሙ ውስጥ የተመዘገቡ ሁሉም ሆቴሎች በስማቸው ተደርድረው ይታያሉ — መረጃቸውን፣ ዩዘርኔማቸውንና የይለፍ ቃላቸውን ማየትና መቀየር ይችላሉ
+            </p>
+          </div>
+
+          <div className="inline-flex items-center p-1 bg-slate-200/70 rounded-xl self-start md:self-auto">
+            <button
+              onClick={() => setHotelViewMode('list')}
+              className={cn(
+                'px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer',
+                hotelViewMode === 'list'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              )}
+            >
+              <List className="w-3.5 h-3.5 text-amber-600" />
+              በስም ሊስት (A–Z)
+            </button>
+            <button
+              onClick={() => setHotelViewMode('folders')}
+              className={cn(
+                'px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer',
+                hotelViewMode === 'folders'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              )}
+            >
+              <FolderClosed className="w-3.5 h-3.5 text-amber-600" />
+              በፎልደር / Folders
+            </button>
+          </div>
         </div>
 
-        <div className="space-y-6">
-          {Object.keys(groupedHotels).sort().map(zone => (
-            <div key={zone} className="bg-white rounded-3xl border border-slate-200/90 shadow-sm overflow-hidden">
-              <div className="p-5 bg-slate-950 text-white flex items-center justify-between">
-                <div className="flex items-center">
-                  <div className="w-9 h-9 bg-amber-500 rounded-xl flex items-center justify-center mr-3 shadow-md shadow-amber-500/20">
-                    <MapPin className="w-5 h-5 text-slate-950 font-black" />
-                  </div>
-                  <div>
-                    <h4 className="font-extrabold text-white text-base">{zone}</h4>
-                  </div>
-                </div>
-                <span className="px-3 py-1 bg-amber-500/20 border border-amber-500/40 text-amber-300 text-xs font-extrabold rounded-full">
-                  {(Object.values(groupedHotels[zone]) as any[]).reduce((acc: number, curr: any[]) => acc + curr.length, 0)} Establishments
-                </span>
+        {/* Search & Jurisdiction Scope Filter */}
+        <div className="bg-white p-3.5 rounded-2xl border border-slate-200/90 shadow-xs flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3">
+          <div className="relative flex-1">
+            <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+            <input
+              type="text"
+              placeholder="የሆቴል ስም፣ ኃላፊ፣ ስልክ፣ ዩዘርኔም፣ ኢሜል ወይም አድራሻ ፈልግ (Search hotels)..."
+              value={hotelSearchQuery}
+              onChange={(e) => setHotelSearchQuery(e.target.value)}
+              className="w-full pl-9 pr-8 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs outline-none focus:ring-2 focus:ring-amber-500 focus:bg-white transition"
+            />
+            {hotelSearchQuery && (
+              <button
+                onClick={() => setHotelSearchQuery('')}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 justify-between md:justify-end">
+            {profile?.role !== 'regional_police' && (
+              <div className="inline-flex items-center p-1 bg-slate-100 rounded-xl">
+                <button
+                  onClick={() => setHotelScopeFilter('all')}
+                  className={cn(
+                    'px-2.5 py-1 rounded-lg text-[11px] font-semibold transition cursor-pointer',
+                    hotelScopeFilter === 'all'
+                      ? 'bg-white text-slate-900 shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  )}
+                >
+                  ሁሉም ሆቴሎች ({allRegisteredHotels.length})
+                </button>
+                <button
+                  onClick={() => setHotelScopeFilter('jurisdiction')}
+                  className={cn(
+                    'px-2.5 py-1 rounded-lg text-[11px] font-semibold transition cursor-pointer',
+                    hotelScopeFilter === 'jurisdiction'
+                      ? 'bg-white text-amber-800 shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  )}
+                >
+                  የክልሌ ብቻ ({jurisdictionHotels.length})
+                </button>
               </div>
-              <div className="p-5 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                {Object.keys(groupedHotels[zone]).sort().map(city => (
-                  <div key={city} className="bg-slate-50/70 p-4.5 rounded-2xl border border-slate-200/80 hover:border-amber-300 transition-all group">
-                    <div className="flex items-center justify-between mb-3 pb-2.5 border-b border-slate-200">
-                      <div className="flex items-center">
-                        <FolderClosed className="w-5 h-5 text-amber-600 mr-2" />
-                        <span className="font-extrabold text-slate-900 text-sm">{city}</span>
-                      </div>
-                      <span className="bg-amber-100 text-amber-800 text-[10px] px-2 py-0.5 font-black rounded-full">
-                        {groupedHotels[zone][city].length}
-                      </span>
-                    </div>
-                    <div className="space-y-2 mt-2">
-                       <p className="text-[10px] text-slate-400 font-bold uppercase tracking-wider mb-2">Establishments in {city}</p>
-                       <div className="space-y-2 max-h-[180px] overflow-y-auto pr-1 custom-scrollbar">
-                        {groupedHotels[zone][city].map((hotel: any) => (
-                          <div key={hotel.id} className="flex items-center justify-between p-3 rounded-xl bg-white hover:bg-amber-50/40 transition-all shadow-2xs border border-slate-200/80 hover:border-amber-300">
-                            <div className="flex items-center min-w-0 pr-2">
-                              <Hotel className="w-4 h-4 text-amber-600 mr-2 shrink-0" />
+            )}
+            <span className="px-2.5 py-1 bg-amber-50 border border-amber-200 text-amber-900 rounded-lg text-[11px] font-semibold tabular-nums">
+              ጠቅላላ: {filteredHotels.length} ሆቴሎች
+            </span>
+          </div>
+        </div>
+
+        {/* Alphabetical Hotels List View */}
+        {hotelViewMode === 'list' ? (
+          <div className="bg-white rounded-2xl border border-slate-200/90 shadow-xs overflow-hidden">
+            {filteredHotels.length === 0 ? (
+              <div className="p-10 text-center text-slate-400 text-xs">
+                <Building2 className="w-9 h-9 mx-auto mb-2 text-slate-300" />
+                ምንም የተመዘገበ ሆቴል አልተገኘም / No registered hotels match your search
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
+                      <th className="px-3 py-2.5 w-10">#</th>
+                      <th className="px-3 py-2.5">የሆቴሉ ስም / Hotel Name (A–Z)</th>
+                      <th className="px-3 py-2.5">ኃላፊና ስልክ / Manager</th>
+                      <th className="px-3 py-2.5">አድራሻ / Address</th>
+                      <th className="px-3 py-2.5">ዩዘርኔም እና ኢሜል / Login ID</th>
+                      <th className="px-3 py-2.5 whitespace-nowrap">የይለፍ ቃል / Password</th>
+                      <th className="px-3 py-2.5 text-right whitespace-nowrap">ድርጊት / Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 font-normal text-slate-700">
+                    {filteredHotels.map((hotel, index) => {
+                      const hotelId = hotel.uid || hotel.id;
+                      const folderCount = reportCountByHotelUid.get(hotelId) || 0;
+                      const pw = hotel.password || hotel.initialPassword || '';
+                      const isPwShown = !!showClearPasswordMap[hotelId];
+
+                      return (
+                        <tr
+                          key={hotel.id}
+                          onClick={() => openHotelCredentialsModal(hotel, false)}
+                          className="hover:bg-amber-50/40 transition-colors cursor-pointer"
+                        >
+                          <td className="px-3 py-2.5 text-slate-400 tabular-nums">{index + 1}</td>
+                          <td className="px-3 py-2.5">
+                            <div className="flex items-center gap-2">
+                              <div className="w-7 h-7 rounded-lg bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
+                                <Hotel className="w-3.5 h-3.5" />
+                              </div>
                               <div className="min-w-0">
-                                <span className="text-xs font-extrabold text-slate-900 truncate block">{hotel.hotelName}</span>
-                                <span className="text-[10px] text-slate-500 truncate block font-medium">{hotel.fullName}</span>
+                                <span className="font-semibold text-slate-900 block">
+                                  {hotel.hotelName || hotel.fullName || 'Unnamed Hotel'}
+                                </span>
+                                <span className="text-[11px] text-slate-400 tabular-nums">
+                                  {folderCount} ሪፖርቶች
+                                </span>
                               </div>
                             </div>
-                            <div className="flex items-center space-x-1.5 shrink-0">
-                              {profile?.role === 'regional_police' && (
-                                <button 
-                                  onClick={() => setSelectedHotelCredentials(hotel)}
-                                  className="flex items-center justify-center px-2.5 py-1.5 rounded-xl bg-amber-50 text-amber-800 hover:bg-amber-100 border border-amber-200/60 text-[11px] font-extrabold transition active:scale-95 shadow-2xs"
-                                  title="View Credentials / መረጃና የይለፍ ቃል"
+                          </td>
+                          <td className="px-3 py-2.5">
+                            <span className="text-slate-800 block">{hotel.fullName || '—'}</span>
+                            <span className="text-[11px] text-amber-700 tabular-nums">{hotel.phoneNumber || 'ስልክ የለም'}</span>
+                          </td>
+                          <td className="px-3 py-2.5 text-slate-600 max-w-[200px]">
+                            <span className="line-clamp-2">{formatAddressSummary(hotel.hotelAddress)}</span>
+                          </td>
+                          <td className="px-3 py-2.5 font-mono text-[11px]">
+                            {hotel.username ? (
+                              <span className="inline-block px-1.5 py-0.5 bg-amber-50 text-amber-900 border border-amber-200 rounded font-semibold mr-1 mb-0.5">
+                                @{hotel.username}
+                              </span>
+                            ) : (
+                              <span className="text-[11px] text-slate-400 italic block">ዩዘርኔም የለም</span>
+                            )}
+                            <span className="text-slate-600 block truncate max-w-[180px]">{hotel.email}</span>
+                          </td>
+                          <td className="px-3 py-2.5 whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
+                            <div className="inline-flex items-center gap-1.5">
+                              <span className="font-mono text-[11px] px-2 py-0.5 bg-slate-100 border border-slate-200 rounded text-slate-800">
+                                {pw ? (isPwShown ? pw : '••••••') : '—'}
+                              </span>
+                              {pw && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setShowClearPasswordMap((prev) => ({
+                                      ...prev,
+                                      [hotelId]: !prev[hotelId],
+                                    }))
+                                  }
+                                  className="p-1 text-slate-400 hover:text-amber-700 rounded cursor-pointer"
+                                  title={isPwShown ? 'ደብቅ / Hide' : 'አሳይ / Show'}
                                 >
-                                  <Key className="w-3.5 h-3.5 mr-1" />
-                                  <span>መረጃ</span>
+                                  {isPwShown ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
                                 </button>
                               )}
-                              <button 
-                                onClick={() => setSelectedHotelFolder(hotel)}
-                                className="flex items-center justify-center w-8 h-8 rounded-xl bg-amber-600 text-white hover:bg-amber-700 transition shadow-sm active:scale-95"
-                                title="Open Folder / ሪፖርቶች ፎልደር ክፈት"
+                            </div>
+                          </td>
+                          <td className="px-3 py-2.5 text-right whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => openHotelCredentialsModal(hotel, true)}
+                                className="inline-flex items-center px-2.5 py-1 rounded-lg bg-amber-50 text-amber-900 hover:bg-amber-100 border border-amber-200 text-[11px] font-semibold transition cursor-pointer"
+                                title="መረጃ፣ ዩዘርኔም እና ፓስዎርድ ቀይር / View & Edit Hotel"
                               >
-                                <FolderClosed className="w-4 h-4" />
+                                <Edit2 className="w-3 h-3 mr-1" />
+                                ቀይር
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setSelectedHotelFolder(hotel)}
+                                className="inline-flex items-center px-2.5 py-1 rounded-lg bg-slate-900 text-white hover:bg-slate-800 text-[11px] font-semibold transition cursor-pointer"
+                                title="የሆቴሉን ሪፖርቶች ክፈት / Open Hotel Reports"
+                              >
+                                <FolderClosed className="w-3 h-3 mr-1 text-amber-400" />
+                                ሪፖርት
                               </button>
                             </div>
-                          </div>
-                        ))}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="space-y-5">
+            {Object.keys(groupedHotels).sort().map((zone) => (
+              <div key={zone} className="bg-white rounded-2xl border border-slate-200/90 shadow-xs overflow-hidden">
+                <div className="px-5 py-3.5 bg-slate-950 text-white flex items-center justify-between">
+                  <div className="flex items-center">
+                    <div className="w-8 h-8 bg-amber-500 rounded-xl flex items-center justify-center mr-3">
+                      <MapPin className="w-4 h-4 text-slate-950" />
+                    </div>
+                    <h4 className="font-bold text-white text-sm sm:text-base">{zone}</h4>
+                  </div>
+                  <span className="px-2.5 py-0.5 bg-amber-500/20 border border-amber-500/40 text-amber-300 text-xs font-bold rounded-full">
+                    {Object.values(groupedHotels[zone]).reduce((acc, curr) => acc + curr.length, 0)} ሆቴሎች
+                  </span>
+                </div>
+                <div className="p-4 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                  {Object.keys(groupedHotels[zone]).sort().map((city) => (
+                    <div key={city} className="bg-slate-50/70 p-4 rounded-2xl border border-slate-200/80 hover:border-amber-300 transition-all">
+                      <div className="flex items-center justify-between mb-2.5 pb-2 border-b border-slate-200">
+                        <div className="flex items-center">
+                          <FolderClosed className="w-4 h-4 text-amber-600 mr-2" />
+                          <span className="font-bold text-slate-900 text-xs sm:text-sm">{city}</span>
+                        </div>
+                        <span className="bg-amber-100 text-amber-800 text-[10px] px-2 py-0.5 font-bold rounded-full">
+                          {groupedHotels[zone][city].length}
+                        </span>
+                      </div>
+                      <div className="space-y-2 max-h-[220px] overflow-y-auto pr-1 custom-scrollbar">
+                        {groupedHotels[zone][city].map((hotel: any) => {
+                          const folderCount = reportCountByHotelUid.get(hotel.uid || hotel.id) || 0;
+                          return (
+                            <div
+                              key={hotel.id}
+                              onClick={() => setSelectedHotelFolder(hotel)}
+                              className="flex items-center justify-between p-2.5 rounded-xl bg-white hover:bg-amber-50/50 transition-all shadow-2xs border border-slate-200/80 hover:border-amber-300 cursor-pointer"
+                            >
+                              <div className="flex items-center min-w-0 pr-2">
+                                <FolderClosed className="w-4 h-4 text-amber-600 mr-2 shrink-0" />
+                                <div className="min-w-0">
+                                  <span className="text-xs font-semibold text-slate-900 truncate block">{hotel.hotelName || hotel.fullName}</span>
+                                  <span className="text-[11px] text-slate-500 truncate block font-normal">
+                                    {hotel.fullName} · {folderCount} ሪፖርቶች
+                                  </span>
+                                </div>
+                              </div>
+                              <div className="flex items-center space-x-1.5 shrink-0" onClick={(e) => e.stopPropagation()}>
+                                <button
+                                  onClick={() => openHotelCredentialsModal(hotel, false)}
+                                  className="flex items-center justify-center px-2 py-1 rounded-lg bg-amber-50 text-amber-800 hover:bg-amber-100 border border-amber-200/60 text-[11px] font-semibold transition cursor-pointer"
+                                  title="View & Edit Credentials / መረጃና የይለፍ ቃል"
+                                >
+                                  <Key className="w-3 h-3 mr-1" />
+                                  <span>መረጃ</span>
+                                </button>
+                                <button
+                                  onClick={() => setSelectedHotelFolder(hotel)}
+                                  className="flex items-center justify-center px-2.5 py-1 rounded-lg bg-amber-600 text-white hover:bg-amber-700 transition text-[11px] font-semibold cursor-pointer"
+                                  title="Open Folder / ፎልደር ክፈት"
+                                >
+                                  <Eye className="w-3.5 h-3.5 mr-1" />
+                                  ክፈት
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
                       </div>
                     </div>
-                  </div>
-                ))}
+                  ))}
+                </div>
               </div>
-            </div>
-          ))}
-          
-          {Object.keys(groupedHotels).length === 0 && (
-            <div className="bg-white p-12 text-center rounded-3xl border border-slate-200/90 shadow-sm">
-              <MapIcon className="w-12 h-12 mx-auto mb-3 text-slate-300" />
-              <p className="text-slate-500 font-bold">No districts found / ምንም የተመዘገቡ ወረዳዎች ወይም ከተማዎች የሉም</p>
-            </div>
-          )}
-        </div>
+            ))}
+
+            {Object.keys(groupedHotels).length === 0 && (
+              <div className="bg-white p-10 text-center rounded-2xl border border-slate-200/90 shadow-xs">
+                <MapIcon className="w-10 h-10 mx-auto mb-2 text-slate-300" />
+                <p className="text-slate-500 text-xs font-medium">No hotels found / ምንም የተመዘገቡ ሆቴሎች የሉም</p>
+              </div>
+            )}
+          </div>
+        )}
       </div>
     );
   };
@@ -2354,125 +2904,219 @@ export const Dashboard: React.FC = () => {
   );
 
   const renderReports = () => {
-    const todayStr = format(new Date(), 'yyyy-MM-dd');
+    const arrivalPresets: DateRangePreset[] = [
+      {
+        id: 'today',
+        label: 'ዛሬ / Today',
+        getRange: () => {
+          const d = format(new Date(), 'yyyy-MM-dd');
+          return { from: d, to: d };
+        },
+      },
+      {
+        id: '7d',
+        label: 'Last 7 Days',
+        getRange: () => ({
+          from: format(subDays(new Date(), 6), 'yyyy-MM-dd'),
+          to: format(new Date(), 'yyyy-MM-dd'),
+        }),
+      },
+      {
+        id: '30d',
+        label: 'Last 30 Days',
+        getRange: () => ({
+          from: format(subDays(new Date(), 29), 'yyyy-MM-dd'),
+          to: format(new Date(), 'yyyy-MM-dd'),
+        }),
+      },
+      {
+        id: 'month',
+        label: 'This Month',
+        getRange: () => ({
+          from: format(startOfMonth(new Date()), 'yyyy-MM-dd'),
+          to: format(endOfMonth(new Date()), 'yyyy-MM-dd'),
+        }),
+      },
+    ];
 
-    const filteredReports = reports.filter((report) => {
-      // 1. Search by Name, Identification Number, Phone, Hotel, Room, or Address
-      if (reportSearchQuery.trim()) {
-        const q = reportSearchQuery.toLowerCase().trim();
-        const haystack = [
-          report.guestName,
-          report.idNumber,
-          report.phoneNumber,
-          report.hotelName,
-          report.roomNumber,
-          report.origin,
-          report.id,
-          formatAddressSummary(report.hotelAddress),
-        ]
-          .filter(Boolean)
-          .join(' ')
-          .toLowerCase();
-        if (!haystack.includes(q)) return false;
-      }
+    const departurePresets: DateRangePreset[] = [
+      {
+        id: 'today',
+        label: 'ዛሬ / Today',
+        getRange: () => {
+          const d = format(new Date(), 'yyyy-MM-dd');
+          return { from: d, to: d };
+        },
+      },
+      {
+        id: 'next7d',
+        label: 'Next 7 Days',
+        getRange: () => ({
+          from: format(new Date(), 'yyyy-MM-dd'),
+          to: format(addDays(new Date(), 6), 'yyyy-MM-dd'),
+        }),
+      },
+      {
+        id: 'next30d',
+        label: 'Next 30 Days',
+        getRange: () => ({
+          from: format(new Date(), 'yyyy-MM-dd'),
+          to: format(addDays(new Date(), 29), 'yyyy-MM-dd'),
+        }),
+      },
+      {
+        id: 'month',
+        label: 'This Month',
+        getRange: () => ({
+          from: format(startOfMonth(new Date()), 'yyyy-MM-dd'),
+          to: format(endOfMonth(new Date()), 'yyyy-MM-dd'),
+        }),
+      },
+    ];
 
-      // 2. Filter by Status
-      if (reportStatusFilter === 'wanted' && !report.isWantedMatch) return false;
-      if (reportStatusFilter === 'clear' && report.isWantedMatch) return false;
-      if (reportStatusFilter === 'unread' && report.isReadByPolice) return false;
-
-      // 3. Filter by Date
-      if (reportDatePreset !== 'all' || reportDateFrom || reportDateTo) {
-        const created = report.createdAt ? new Date(report.createdAt) : null;
-        if (!created || Number.isNaN(created.getTime())) return false;
-        const createdDateStr = format(created, 'yyyy-MM-dd');
-
-        if (reportDatePreset === 'today') {
-          if (createdDateStr !== todayStr) return false;
-        } else if (reportDatePreset === '7d') {
-          const cutoff = new Date();
-          cutoff.setDate(cutoff.getDate() - 6);
-          if (createdDateStr < format(cutoff, 'yyyy-MM-dd')) return false;
-        } else if (reportDatePreset === '30d') {
-          const cutoff = new Date();
-          cutoff.setDate(cutoff.getDate() - 29);
-          if (createdDateStr < format(cutoff, 'yyyy-MM-dd')) return false;
-        } else if (reportDatePreset === 'custom') {
-          if (reportDateFrom && createdDateStr < reportDateFrom) return false;
-          if (reportDateTo && createdDateStr > reportDateTo) return false;
+    const filteredReports = reports
+      .filter((report) => {
+        // 1. Search by Name, Identification Number, Phone, Hotel, Room, or Address
+        if (reportSearchQuery.trim()) {
+          const q = reportSearchQuery.toLowerCase().trim();
+          const haystack = [
+            report.guestName,
+            report.idNumber,
+            report.phoneNumber,
+            report.hotelName,
+            report.roomNumber,
+            report.origin,
+            report.id,
+            formatAddressSummary(report.hotelAddress),
+          ]
+            .filter(Boolean)
+            .join(' ')
+            .toLowerCase();
+          if (!haystack.includes(q)) return false;
         }
-      }
 
-      return true;
-    });
+        // 2. Filter by Status
+        if (reportStatusFilter === 'wanted' && !report.isWantedMatch) return false;
+        if (reportStatusFilter === 'clear' && report.isWantedMatch) return false;
+        if (reportStatusFilter === 'unread' && report.isReadByPolice) return false;
+
+        // 3. Filter by Arrival & Departure Date Ranges
+        const stayInfo = getGuestStayInfo(report);
+        const arrivalDateStr = stayInfo.checkInDate
+          ? format(stayInfo.checkInDate, 'yyyy-MM-dd')
+          : '';
+        const departureDateObj = stayInfo.actualCheckOutDate || stayInfo.expectedCheckOutDate;
+        const departureDateStr = departureDateObj
+          ? format(departureDateObj, 'yyyy-MM-dd')
+          : '';
+
+        if (arrivalDateRange.from || arrivalDateRange.to) {
+          if (!arrivalDateStr) return false;
+          if (arrivalDateRange.from && arrivalDateStr < arrivalDateRange.from) return false;
+          if (arrivalDateRange.to && arrivalDateStr > arrivalDateRange.to) return false;
+        }
+
+        if (departureDateRange.from || departureDateRange.to) {
+          if (!departureDateStr) return false;
+          if (departureDateRange.from && departureDateStr < departureDateRange.from) return false;
+          if (departureDateRange.to && departureDateStr > departureDateRange.to) return false;
+        }
+
+        return true;
+      })
+      .sort((a, b) => {
+        const ta = new Date(a.createdAt || 0).getTime();
+        const tb = new Date(b.createdAt || 0).getTime();
+        return reportSortOrder === 'desc' ? tb - ta : ta - tb;
+      });
 
     const hasActiveReportFilters =
       Boolean(reportSearchQuery.trim()) ||
-      reportDatePreset !== 'all' ||
-      Boolean(reportDateFrom) ||
-      Boolean(reportDateTo) ||
+      Boolean(arrivalDateRange.from) ||
+      Boolean(arrivalDateRange.to) ||
+      Boolean(departureDateRange.from) ||
+      Boolean(departureDateRange.to) ||
       reportStatusFilter !== 'all';
 
     const clearReportFilters = () => {
       setReportSearchQuery('');
-      setReportDatePreset('all');
-      setReportDateFrom('');
-      setReportDateTo('');
+      setArrivalDateRange({ from: '', to: '' });
+      setDepartureDateRange({ from: '', to: '' });
       setReportStatusFilter('all');
     };
 
     return (
-      <div className="space-y-6">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+      <div className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h3 className="text-2xl font-black text-slate-900 tracking-tight">Reports Log / የእንግዶች ምዝገባ ሪፖርቶች</h3>
-            <p className="text-xs text-slate-500 font-medium mt-0.5">በክልሉ ሆቴሎች የተመዘገቡ እንግዶች ሙሉ ዝርዝርና ሁኔታ</p>
+            <h3 className="text-base sm:text-lg font-bold text-slate-900">
+              የእንግዶች ሪፖርቶች / Guest Reports
+            </h3>
+            <p className="text-[11px] text-slate-500 font-normal">
+              በቀን ቅደም ተከተል የተደረደሩ ሪፖርቶች · ለማየት የፈለጉትን ክሊክ ያድርጉ ({filteredReports.length})
+            </p>
           </div>
           {profile?.role === 'receptionist' && (
-            <button 
+            <button
+              type="button"
               onClick={() => setShowReportModal(true)}
-              className="flex items-center justify-center px-5 py-2.5 bg-amber-600 hover:bg-amber-700 text-white rounded-xl transition font-extrabold text-xs shadow-md shadow-amber-500/20 active:scale-[0.98]"
+              className="flex items-center justify-center px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-xl transition font-semibold text-xs shadow-xs cursor-pointer"
             >
-              <Plus className="w-4 h-4 mr-2" />
-              New Guest Registration / አዲስ እንግዳ መመዝገቢያ
+              <Plus className="w-4 h-4 mr-1.5" />
+              አዲስ እንግዳ መዝግብ / New Registration
             </button>
           )}
         </div>
 
-        {/* Search & Filter Toolbar */}
-        <div className="bg-white p-4 md:p-5 rounded-3xl border border-slate-200/90 shadow-sm space-y-4">
-          <div className="flex flex-col lg:flex-row items-stretch lg:items-center gap-3">
-            {/* Search by Name, ID Number, Phone, Hotel */}
-            <div className="relative flex-1">
-              <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+        {/* Compact Search, Arrival/Departure Date Range Pickers & Status Filter */}
+        <div className="bg-white p-3 rounded-2xl border border-slate-200/90 shadow-2xs space-y-2.5">
+          <div className="flex flex-col xl:flex-row items-stretch xl:items-center gap-2">
+            <div className="relative flex-1 min-w-[200px]">
+              <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-slate-400" />
               <input
                 type="text"
                 value={reportSearchQuery}
                 onChange={(e) => setReportSearchQuery(e.target.value)}
-                placeholder="በእንግዳ ስም፣ የመታወቂያ ቁጥር፣ ስልክ ወይም ሆቴል ፈልግ (Search name, ID number, phone, hotel)..."
-                className="w-full pl-10 pr-9 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm font-medium outline-none focus:ring-2 focus:ring-amber-500 focus:bg-white transition"
+                placeholder="ስም፣ መታወቂያ ቁጥር ወይም ሆቴል ፈልግ (Search name, ID, hotel)..."
+                className="w-full pl-8 pr-8 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-normal outline-none focus:ring-2 focus:ring-amber-500 focus:bg-white transition"
               />
               {reportSearchQuery && (
                 <button
                   type="button"
                   onClick={() => setReportSearchQuery('')}
-                  className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
                   title="Clear search"
                 >
-                  <X className="w-4 h-4" />
+                  <X className="w-3.5 h-3.5" />
                 </button>
               )}
             </div>
 
-            {/* Status Filter */}
-            {profile?.role !== 'receptionist' && (
-              <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-xl border border-slate-200/70 shrink-0">
-                {(
+            <div className="flex flex-wrap items-center gap-2">
+              <DateRangePicker
+                label="Arrival Date / የገቡበት ቀን"
+                placeholder="All arrival dates"
+                value={arrivalDateRange}
+                onChange={setArrivalDateRange}
+                presets={arrivalPresets}
+                accent="amber"
+              />
+
+              <DateRangePicker
+                label="Departure Date / የሚወጡበት ቀን"
+                placeholder="All departure dates"
+                value={departureDateRange}
+                onChange={setDepartureDateRange}
+                presets={departurePresets}
+                accent="sky"
+              />
+
+              {profile?.role !== 'receptionist' &&
+                (
                   [
-                    { id: 'all', label: 'All / ሁሉም' },
-                    { id: 'wanted', label: 'Wanted / ተፈላጊ' },
-                    { id: 'clear', label: 'Clear / ሰላም' },
-                    { id: 'unread', label: 'Unread / ያልተነበበ' },
+                    { id: 'all', label: 'All' },
+                    { id: 'wanted', label: 'Wanted' },
+                    { id: 'unread', label: 'Unread' },
                   ] as const
                 ).map((item) => (
                   <button
@@ -2480,276 +3124,128 @@ export const Dashboard: React.FC = () => {
                     type="button"
                     onClick={() => setReportStatusFilter(item.id)}
                     className={cn(
-                      "px-3 py-1.5 rounded-lg text-xs font-bold transition whitespace-nowrap shrink-0",
+                      'px-2.5 py-2 rounded-xl text-[11px] font-medium border transition whitespace-nowrap cursor-pointer',
                       reportStatusFilter === item.id
                         ? item.id === 'wanted'
-                          ? "bg-rose-600 text-white shadow-xs"
-                          : "bg-white text-slate-900 shadow-xs"
-                        : "text-slate-600 hover:text-slate-900"
+                          ? 'bg-rose-600 text-white border-rose-600'
+                          : 'bg-amber-600 text-white border-amber-600'
+                        : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
                     )}
                   >
                     {item.label}
                   </button>
                 ))}
-              </div>
-            )}
-          </div>
 
-          {/* Date Filter Row */}
-          <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 pt-3 border-t border-slate-100">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-xs font-bold text-slate-500 flex items-center mr-1">
-                <Calendar className="w-3.5 h-3.5 mr-1.5 text-amber-600" />
-                Date / ቀን:
-              </span>
-              <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-xl border border-slate-200/70">
-                {(
-                  [
-                    { id: 'all', label: 'All Dates / ሁሉም' },
-                    { id: 'today', label: 'Today / ዛሬ' },
-                    { id: '7d', label: '7 Days' },
-                    { id: '30d', label: '30 Days' },
-                    { id: 'custom', label: 'Custom / ቀን ምረጥ' },
-                  ] as const
-                ).map((preset) => (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    onClick={() => {
-                      setReportDatePreset(preset.id);
-                      if (preset.id !== 'custom') {
-                        setReportDateFrom('');
-                        setReportDateTo('');
-                      }
-                    }}
-                    className={cn(
-                      "px-2.5 py-1 rounded-lg text-xs font-bold transition whitespace-nowrap shrink-0",
-                      reportDatePreset === preset.id
-                        ? "bg-white text-amber-700 shadow-xs"
-                        : "text-slate-600 hover:text-slate-900"
-                    )}
-                  >
-                    {preset.label}
-                  </button>
-                ))}
-              </div>
-
-              {reportDatePreset === 'custom' && (
-                <div className="flex flex-wrap items-center gap-2">
-                  <input
-                    type="date"
-                    aria-label="From date"
-                    value={reportDateFrom}
-                    onChange={(e) => setReportDateFrom(e.target.value)}
-                    className="px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-700 outline-none focus:ring-2 focus:ring-amber-500"
-                  />
-                  <span className="text-xs text-slate-400 font-bold">–</span>
-                  <input
-                    type="date"
-                    aria-label="To date"
-                    value={reportDateTo}
-                    onChange={(e) => setReportDateTo(e.target.value)}
-                    className="px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-700 outline-none focus:ring-2 focus:ring-amber-500"
-                  />
-                </div>
-              )}
-            </div>
-
-            <div className="flex items-center justify-between md:justify-end gap-3 text-xs">
-              <span className="font-semibold text-slate-500 tabular-nums">
-                Showing <strong className="text-slate-900">{filteredReports.length}</strong> of{' '}
-                <strong className="text-slate-900">{reports.length}</strong> records
-              </span>
               {hasActiveReportFilters && (
                 <button
                   type="button"
                   onClick={clearReportFilters}
-                  className="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold transition whitespace-nowrap shrink-0"
+                  className="px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-semibold transition cursor-pointer"
                 >
-                  Reset Filters / አጽዳ
+                  አጽዳ / Clear
                 </button>
               )}
             </div>
           </div>
         </div>
 
-        <div className="bg-white rounded-3xl border border-slate-200/90 shadow-sm overflow-hidden">
-          {/* Mobile Guest Cards (< md) */}
-          <div className="md:hidden divide-y divide-slate-100">
-            {filteredReports.map((report) => (
-              <div key={report.id} className="p-4 space-y-3 hover:bg-amber-50/30 transition">
-                <div className="flex items-start justify-between gap-2">
-                  <div className="flex items-center min-w-0">
-                    <div className={cn(
-                      "w-10 h-10 rounded-xl flex items-center justify-center mr-3 font-black text-white shadow-sm shrink-0",
-                      (report.isWantedMatch && profile?.role !== 'receptionist') ? "bg-rose-600" : "bg-slate-800"
-                    )}>
-                      {report.guestName?.[0] || 'G'}
-                    </div>
-                    <div className="min-w-0">
-                      <p className="font-extrabold text-slate-900 text-sm truncate">{report.guestName}</p>
-                      <p className="text-xs text-slate-500 font-semibold tabular-nums">{report.phoneNumber || 'No phone'}</p>
-                    </div>
-                  </div>
-                  {(report.isWantedMatch && profile?.role !== 'receptionist') ? (
-                    <span className="inline-flex items-center px-2 py-0.5 bg-rose-50 border border-rose-200 text-rose-700 text-[10px] font-extrabold rounded-full uppercase shrink-0">
-                      Wanted
-                    </span>
-                  ) : (
-                    <span className="inline-flex items-center px-2 py-0.5 bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px] font-extrabold rounded-full uppercase shrink-0">
-                      Clear
-                    </span>
-                  )}
-                </div>
-
-                <div className="grid grid-cols-2 gap-2 bg-slate-50 rounded-xl p-2.5 border border-slate-100 text-xs">
-                  <div className="min-w-0">
-                    <span className="text-[10px] text-slate-400 font-bold uppercase block">ID Number</span>
-                    <span className="font-mono font-bold text-slate-800 truncate block tabular-nums">
-                      {report.idNumber || '—'}
-                    </span>
-                  </div>
-                  <div className="min-w-0 text-right tabular-nums">
-                    <span className="text-[10px] text-slate-400 font-bold uppercase block">Date</span>
-                    <span className="font-semibold text-slate-700">
-                      {format(new Date(report.createdAt), 'MMM dd, HH:mm')}
-                    </span>
-                  </div>
-                  <div className="col-span-2 min-w-0 pt-1 border-t border-slate-200/60">
-                    <span className="font-bold text-slate-800 truncate block">{report.hotelName}</span>
-                    <span className="text-[11px] text-slate-500 truncate block">{formatAddressSummary(report.hotelAddress)}</span>
-                  </div>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSelectedReport(report);
-                    if (profile.role !== 'receptionist') markAsRead(report.id);
-                  }}
-                  className="w-full py-2.5 px-3 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold flex items-center justify-center transition"
-                >
-                  <Eye className="w-4 h-4 mr-1.5 text-amber-400" />
-                  View Guest Details / ዝርዝር እይ
-                </button>
-              </div>
-            ))}
-            {filteredReports.length === 0 && (
-              <div className="px-6 py-10 text-center text-slate-400">
-                <FileText className="w-10 h-10 mx-auto mb-3 opacity-20" />
-                <p className="font-bold text-sm">
-                  {hasActiveReportFilters
-                    ? 'በዚህ መስፈርት የተመዘገበ እንግዳ አልተገኘም / No matching guest records found'
-                    : 'No reports found / ምንም ሪፖርት አልተገኘም'}
-                </p>
-                {hasActiveReportFilters && (
-                  <button
-                    type="button"
-                    onClick={clearReportFilters}
-                    className="mt-3 px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-bold transition"
-                  >
-                    Clear Filters / ማጣሪያውን አጽዳ
-                  </button>
-                )}
-              </div>
-            )}
-          </div>
-
-          <div className="hidden md:block overflow-x-auto scrollbar-hide touch-pan-x">
-            <table className="w-full text-left border-collapse min-w-[880px]">
+        {/* Clean Compact Chronological Table (Small/Normal Font, Clickable Rows) */}
+        <div className="bg-white rounded-2xl border border-slate-200/90 shadow-xs overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs">
               <thead>
-                <tr className="bg-slate-950 text-slate-200 text-xs font-extrabold uppercase tracking-wider">
-                  <th className="px-6 py-4">Guest / እንግዳ</th>
-                  <th className="px-6 py-4">ID Number / የመታወቂያ ቁጥር</th>
-                  <th className="px-6 py-4">Hotel / ሆቴል</th>
-                  <th className="px-6 py-4">Date / ቀን</th>
-                  <th className="px-6 py-4">Status / ሁኔታ</th>
-                  <th className="px-6 py-4 text-center">Action / ተግባር</th>
+                <tr className="bg-slate-900 text-slate-200 text-[11px] font-semibold">
+                  <th className="px-3 py-2.5 w-10">#</th>
+                  <th
+                    onClick={() => setReportSortOrder((prev) => (prev === 'desc' ? 'asc' : 'desc'))}
+                    className="px-3 py-2.5 whitespace-nowrap cursor-pointer hover:text-amber-300 select-none"
+                    title="ቀን ቅደም ተከተል ቀይር"
+                  >
+                    የገቡበት / Arrival {reportSortOrder === 'desc' ? '↓' : '↑'}
+                  </th>
+                  <th className="px-3 py-2.5">እንግዳ / Guest</th>
+                  <th className="px-3 py-2.5 whitespace-nowrap">መታወቂያ / ID No.</th>
+                  <th className="px-3 py-2.5">ሆቴል እና ክፍል / Hotel & Room</th>
+                  <th className="px-3 py-2.5 whitespace-nowrap">ቆይታና መውጫ / Stay & Departure</th>
+                  <th className="px-3 py-2.5 whitespace-nowrap">ሁኔታ / Status</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100 text-sm">
-                {filteredReports.map((report) => (
-                  <tr key={report.id} className="hover:bg-amber-50/30 transition duration-150">
-                    <td className="px-6 py-4">
-                      <div className="flex items-center">
-                        <div className={cn(
-                          "w-10 h-10 rounded-2xl flex items-center justify-center mr-3 font-black text-white shadow-sm shrink-0",
-                          (report.isWantedMatch && profile?.role !== 'receptionist') ? "bg-rose-600" : "bg-slate-800"
-                        )}>
-                          {report.guestName?.[0] || 'G'}
-                        </div>
-                        <div className="min-w-0">
-                          <p className="font-extrabold text-slate-900 truncate">{report.guestName}</p>
-                          <p className="text-xs text-slate-500 font-semibold tabular-nums">{report.phoneNumber || 'No phone'}</p>
-                        </div>
-                      </div>
-                    </td>
-                    <td className="px-6 py-4">
-                      <span className="font-mono text-xs font-bold text-slate-700 tabular-nums">
-                        {report.idNumber || '—'}
-                      </span>
-                    </td>
-                    <td className="px-6 py-4">
-                      <p className="text-sm font-bold text-slate-800">{report.hotelName}</p>
-                      <p className="text-xs text-slate-400 font-medium">
-                        {formatAddressSummary(report.hotelAddress)}
-                      </p>
-                    </td>
-                    <td className="px-6 py-4">
-                      <div className="flex items-center text-xs font-semibold text-slate-600 tabular-nums">
-                        <Calendar className="w-3.5 h-3.5 mr-1.5 text-slate-400" />
-                        {format(new Date(report.createdAt), 'MMM dd, yyyy')}
-                      </div>
-                      <div className="flex items-center text-[11px] text-slate-400 font-medium mt-0.5 tabular-nums">
-                        <Clock className="w-3 h-3 mr-1 text-slate-400" />
-                        {format(new Date(report.createdAt), 'HH:mm')}
-                      </div>
-                    </td>
-                    <td className="px-6 py-4">
-                      {(report.isWantedMatch && profile?.role !== 'receptionist') ? (
-                        <span className="inline-flex items-center px-2.5 py-1 bg-rose-50 border border-rose-200 text-rose-700 text-[11px] font-extrabold rounded-full uppercase tracking-wider animate-pulse">
-                          <span className="w-1.5 h-1.5 rounded-full bg-rose-600 mr-1.5" />
-                          Wanted Match / ተፈላጊ
-                        </span>
-                      ) : (
-                        <span className="inline-flex items-center px-2.5 py-1 bg-emerald-50 border border-emerald-200 text-emerald-700 text-[11px] font-extrabold rounded-full uppercase tracking-wider">
-                          <span className="w-1.5 h-1.5 rounded-full bg-emerald-600 mr-1.5" />
-                          Clear / ሰላም
-                        </span>
+              <tbody className="divide-y divide-slate-100 font-normal text-slate-700">
+                {filteredReports.map((report, index) => {
+                  const stay = getGuestStayInfo(report);
+                  const departureDisplayDate = stay.actualCheckOutDate || stay.expectedCheckOutDate;
+                  const isUnreadPolice = profile?.role !== 'receptionist' && !report.isReadByPolice;
+                  return (
+                    <tr
+                      key={report.id}
+                      onClick={() => {
+                        setStayActionFeedback(null);
+                        setSelectedReport(report);
+                        if (profile?.role !== 'receptionist') markAsRead(report.id);
+                      }}
+                      className={cn(
+                        'cursor-pointer transition-colors',
+                        isUnreadPolice ? 'bg-amber-50/40 hover:bg-amber-50' : 'hover:bg-slate-50'
                       )}
-                    </td>
-                    <td className="px-6 py-4 text-center">
-                      <button 
-                        onClick={() => {
-                          setSelectedReport(report);
-                          if (profile.role !== 'receptionist') markAsRead(report.id);
-                        }}
-                        className="p-2.5 text-slate-600 hover:text-amber-600 hover:bg-amber-50 rounded-xl transition border border-slate-200 hover:border-amber-300 shadow-2xs active:scale-[0.96]"
-                        title="View Report Details"
-                      >
-                        <Eye className="w-4 h-4" />
-                      </button>
-                    </td>
-                  </tr>
-                ))}
+                    >
+                      <td className="px-3 py-2 text-slate-400 tabular-nums">{index + 1}</td>
+                      <td className="px-3 py-2 whitespace-nowrap tabular-nums text-slate-600">
+                        {stay.checkInDate
+                          ? format(stay.checkInDate, 'MMM dd, yyyy HH:mm')
+                          : format(new Date(report.createdAt), 'MMM dd, yyyy HH:mm')}
+                      </td>
+                      <td className="px-3 py-2">
+                        <div className="flex items-center gap-1.5">
+                          {isUnreadPolice && <span className="w-1.5 h-1.5 rounded-full bg-amber-500 shrink-0" />}
+                          <span className="font-medium text-slate-900">{report.guestName}</span>
+                        </div>
+                        <span className="text-[11px] text-slate-400 tabular-nums block">
+                          {report.phoneNumber || '—'}
+                        </span>
+                      </td>
+                      <td className="px-3 py-2 font-mono text-[11px] text-slate-600 whitespace-nowrap tabular-nums">
+                        {report.idNumber || '—'}
+                      </td>
+                      <td className="px-3 py-2">
+                        <span className="text-slate-800 font-medium">{report.hotelName}</span>
+                        {report.roomNumber && (
+                          <span className="text-slate-500 ml-1 tabular-nums">(ክፍል {report.roomNumber})</span>
+                        )}
+                        <span className="text-[11px] text-slate-400 block truncate max-w-[220px]">
+                          {formatAddressSummary(report.hotelAddress)}
+                        </span>
+                      </td>
+                      <td className="px-3 py-2 whitespace-nowrap">
+                        <span className={cn('inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-medium', stay.badgeTone)}>
+                          {stay.badgeText}
+                        </span>
+                        {departureDisplayDate && (
+                          <span className="text-[11px] text-slate-500 block mt-0.5 tabular-nums">
+                            {stay.actualCheckOutDate ? 'የወጡበት: ' : 'መውጫ: '}
+                            {format(departureDisplayDate, 'MMM dd, yyyy')}
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-3 py-2 whitespace-nowrap">
+                        {(report.isWantedMatch && profile?.role !== 'receptionist') ? (
+                          <span className="inline-flex items-center px-2 py-0.5 bg-rose-50 border border-rose-200 text-rose-700 text-[11px] font-semibold rounded-md">
+                            Wanted / ተፈላጊ
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center px-2 py-0.5 bg-emerald-50 border border-emerald-200 text-emerald-700 text-[11px] font-medium rounded-md">
+                            Clear / ሰላም
+                          </span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
                 {filteredReports.length === 0 && (
                   <tr>
-                    <td colSpan={6} className="px-6 py-12 text-center text-slate-400">
-                      <FileText className="w-12 h-12 mx-auto mb-3 opacity-20" />
-                      <p className="font-bold">
-                        {hasActiveReportFilters
-                          ? 'በዚህ መስፈርት የተመዘገበ እንግዳ አልተገኘም / No matching guest records found'
-                          : 'No reports found / ምንም ሪፖርት አልተገኘም'}
-                      </p>
-                      {hasActiveReportFilters && (
-                        <button
-                          type="button"
-                          onClick={clearReportFilters}
-                          className="mt-3 px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-bold transition"
-                        >
-                          Clear Filters / ማጣሪያውን አጽዳ
-                        </button>
-                      )}
+                    <td colSpan={7} className="px-4 py-10 text-center text-slate-400 text-xs">
+                      {hasActiveReportFilters
+                        ? 'በዚህ መስፈርት የተመዘገበ እንግዳ አልተገኘም / No matching guest records found'
+                        : 'ምንም ሪፖርት አልተገኘም / No reports found'}
                     </td>
                   </tr>
                 )}
@@ -2757,11 +3253,11 @@ export const Dashboard: React.FC = () => {
             </table>
           </div>
           {profile?.role === 'regional_police' && reports.length >= reportFetchLimit && (
-            <div className="p-4 border-t border-slate-100 bg-slate-50/60 flex justify-center">
+            <div className="p-3 border-t border-slate-100 bg-slate-50/60 flex justify-center">
               <button
                 type="button"
                 onClick={() => setReportFetchLimit((prev) => prev + 150)}
-                className="px-5 py-2 rounded-xl bg-white hover:bg-amber-50 border border-slate-200 hover:border-amber-300 text-xs font-extrabold text-slate-700 transition shadow-2xs"
+                className="px-4 py-1.5 rounded-xl bg-white hover:bg-amber-50 border border-slate-200 hover:border-amber-300 text-xs font-semibold text-slate-700 transition cursor-pointer"
               >
                 Load Older Reports / ተጨማሪ ሪፖርቶች ጫን
               </button>
@@ -3409,11 +3905,15 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
 
   const handleUpdateUserPassword = async (targetUser: any, newPass: string) => {
     if (!newPass || newPass.trim().length < 6) {
-      alert("የይለፍ ቃል ቢያንስ 6 ፊደላት/ቁጥሮች መሆን አለበት! / Password must be at least 6 characters!");
+      setHotelEditFeedback({
+        type: 'error',
+        text: 'የይለፍ ቃል ቢያንስ 6 ፊደላት/ቁጥሮች መሆን አለበት! / Password must be at least 6 characters!',
+      });
       return;
     }
     try {
       setIsUpdatingPassword(true);
+      setHotelEditFeedback(null);
       const cleanPass = newPass.trim();
       if (targetUser.isPreRegistered) {
         await updateDoc(doc(db, 'pre_registered_users', targetUser.id), {
@@ -3428,14 +3928,172 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
         });
       }
       setSelectedHotelCredentials((prev: any) => prev ? { ...prev, password: cleanPass, initialPassword: cleanPass } : null);
-      alert("የይለፍ ቃል በተሳካ ሁኔታ ተቀይሯል! / Password updated successfully!");
+      setHotelEditForm((prev) => ({ ...prev, password: cleanPass }));
+      setHotelEditFeedback({
+        type: 'success',
+        text: 'የይለፍ ቃል በተሳካ ሁኔታ ተቀይሯል! / Password updated successfully!',
+      });
       setEditingPasswordMode(false);
       setNewPasswordInput('');
     } catch (err: any) {
       console.error(err);
-      alert("የይለፍ ቃል መቀየር አልተቻለም: " + (err.message || 'Error'));
+      setHotelEditFeedback({
+        type: 'error',
+        text: 'የይለፍ ቃል መቀየር አልተቻለም: ' + (err.message || 'Error'),
+      });
     } finally {
       setIsUpdatingPassword(false);
+    }
+  };
+
+  const handleUpdateHotelDetails = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedHotelCredentials) return;
+
+    const targetUser = selectedHotelCredentials;
+    const isReceptionistTarget = targetUser.role === 'receptionist';
+    const cleanHotelName = hotelEditForm.hotelName.trim();
+    const cleanFullName = hotelEditForm.fullName.trim();
+    const cleanPhone = hotelEditForm.phoneNumber.trim();
+    const cleanEmail = hotelEditForm.email.trim().toLowerCase();
+    const cleanUsername = hotelEditForm.username
+      .trim()
+      .toLowerCase()
+      .replace(/\s+/g, '_')
+      .replace(/[^a-z0-9._-]/g, '');
+    const cleanPassword = hotelEditForm.password.trim();
+
+    if (isReceptionistTarget && !cleanHotelName) {
+      setHotelEditFeedback({ type: 'error', text: 'እባክዎ የሆቴሉን ስም ያስገቡ / Hotel name is required.' });
+      return;
+    }
+    if (!cleanFullName) {
+      setHotelEditFeedback({ type: 'error', text: 'እባክዎ የኃላፊውን ስም ያስገቡ / Full name is required.' });
+      return;
+    }
+    if (!/^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test(cleanEmail)) {
+      setHotelEditFeedback({ type: 'error', text: 'እባክዎ ትክክለኛ ኢሜል ያስገቡ / Please enter a valid email.' });
+      return;
+    }
+    if (cleanUsername.length > 60) {
+      setHotelEditFeedback({ type: 'error', text: 'ዩዘርኔም ከ60 ፊደላት መብለጥ የለበትም / Username max 60 chars.' });
+      return;
+    }
+    if (cleanUsername) {
+      const duplicate = allUsers.some(
+        (u: any) =>
+          u.id !== targetUser.id &&
+          (u.username || '').trim().toLowerCase() === cleanUsername
+      );
+      if (duplicate) {
+        setHotelEditFeedback({
+          type: 'error',
+          text: 'ይህ ዩዘርኔም ቀድሞም በሌላ ተጠቃሚ ተይዟል! እባክዎ ሌላ ይምረጡ። / Username already in use.',
+        });
+        return;
+      }
+    }
+    if (cleanPassword && cleanPassword.length < 6) {
+      setHotelEditFeedback({
+        type: 'error',
+        text: 'የይለፍ ቃል ቢያንስ 6 ፊደላት መሆን አለበት / Password must be at least 6 characters.',
+      });
+      return;
+    }
+
+    let normalizedAddress: StructuredAddress | undefined;
+    if (isReceptionistTarget) {
+      const ha = hotelEditForm.hotelAddress;
+      const isZoneAddr = ha.locationType === 'zone';
+      if (!isZoneAddr && !ha.city.trim()) {
+        setHotelEditFeedback({ type: 'error', text: 'እባክዎ ከተማ አስተዳደር ይምረጡ / Please select a City Administration.' });
+        return;
+      }
+      if (isZoneAddr && !ha.zone.trim()) {
+        setHotelEditFeedback({ type: 'error', text: 'እባክዎ ዞን ይምረጡ / Please select a Zone.' });
+        return;
+      }
+      if (isWeredaRequiredForAddress(ha) && !ha.wereda.trim()) {
+        setHotelEditFeedback({ type: 'error', text: 'እባክዎ ወረዳውን ይምረጡ ወይም ይጻፉ / Please enter Wereda.' });
+        return;
+      }
+      const normalizedKebele = canonicalizeKebeleInput(ha.kebele);
+      if (!normalizedKebele) {
+        setHotelEditFeedback({ type: 'error', text: 'እባክዎ ቀበሌውን ይምረጡ ወይም ይጻፉ / Please enter Kebele.' });
+        return;
+      }
+      normalizedAddress = {
+        region: REGION_NAME,
+        locationType: ha.locationType || (isZoneAddr ? 'zone' : 'city_admin'),
+        zone: isZoneAddr ? ha.zone.trim() : '',
+        city: !isZoneAddr ? ha.city.trim() : '',
+        wereda: ha.wereda.trim(),
+        kebele: normalizedKebele,
+      };
+    }
+
+    try {
+      setIsSavingHotelDetails(true);
+      setHotelEditFeedback(null);
+      const nowIso = new Date().toISOString();
+      const targetUid = targetUser.uid || targetUser.id;
+      const updatePayload: Record<string, any> = {
+        fullName: cleanFullName,
+        phoneNumber: cleanPhone,
+        email: cleanEmail,
+        username: cleanUsername,
+        updatedAt: nowIso,
+      };
+      if (cleanPassword) {
+        updatePayload.password = cleanPassword;
+        updatePayload.initialPassword = cleanPassword;
+      }
+      if (isReceptionistTarget && normalizedAddress) {
+        updatePayload.hotelName = cleanHotelName;
+        updatePayload.hotelAddress = normalizedAddress;
+      }
+
+      if (targetUser.isPreRegistered) {
+        await updateDoc(doc(db, 'pre_registered_users', targetUser.id), updatePayload);
+      } else {
+        await updateDoc(doc(db, 'users', targetUser.id), updatePayload);
+        const oldUsername = (targetUser.username || '')
+          .trim()
+          .toLowerCase()
+          .replace(/[^a-z0-9._-]/g, '');
+        if (oldUsername && oldUsername !== cleanUsername) {
+          await deleteDoc(doc(db, 'usernames', oldUsername)).catch(() => {});
+        }
+        if (cleanUsername) {
+          await setDoc(doc(db, 'usernames', cleanUsername), {
+            email: cleanEmail,
+            uid: targetUid,
+            updatedAt: nowIso,
+          });
+        }
+      }
+
+      setSelectedHotelCredentials((prev: any) =>
+        prev
+          ? {
+              ...prev,
+              ...updatePayload,
+            }
+          : null
+      );
+      setIsEditingHotelDetails(false);
+      setHotelEditFeedback({
+        type: 'success',
+        text: 'የሆቴሉ መረጃ፣ ዩዘርኔም እና የይለፍ ቃል በተሳካ ሁኔታ ተቀይሯል! / Hotel details updated successfully!',
+      });
+    } catch (err: any) {
+      console.error('Error updating hotel details:', err);
+      setHotelEditFeedback({
+        type: 'error',
+        text: 'መረጃውን ማዘመን አልተቻለም: ' + (err?.message || 'Permission or network error'),
+      });
+    } finally {
+      setIsSavingHotelDetails(false);
     }
   };
 
@@ -3932,25 +4590,27 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
               )}
             </AnimatePresence>
 
-            {/* Strict Warning Message */}
-            <div className="mb-8 bg-rose-50/80 border-l-4 border-rose-600 p-5 rounded-r-3xl shadow-sm">
-              <div className="flex items-start">
-                <div className="w-10 h-10 rounded-xl bg-rose-100 border border-rose-200 flex items-center justify-center mr-4 shrink-0 text-rose-700">
-                  <ShieldAlert className="w-6 h-6" />
-                </div>
-                <div>
-                  <h4 className="text-rose-900 font-extrabold text-sm mb-1 uppercase tracking-widest flex items-center">
-                    ጥብቅ ማሳሰቢያ / STRICT WARNING
-                  </h4>
-                  <p className="text-rose-800 text-sm md:text-base leading-relaxed font-bold mb-1.5">
-                    በሆቴሉ ወይም አልጋ ቤት ውስጥ አልጋ የያዙ እንግዶችን ሳይመዘግብ የቀረ እና መረጃውን ሞልቶ ለፖሊስ ያልላከ ሪሴፕሽን ተጠያቂ ይሆናል፤ እንግዳው ለሚፈጥረው ለእያንዳንዱ ነገር ኃላፊነቱን የሚወስድ ይሆናል፡፡
-                  </p>
-                  <p className="text-rose-700 text-xs leading-relaxed font-medium italic opacity-90">
-                    Any receptionist who fails to register guests staying in the hotel or guest house and fails to send the information to the police will be held accountable; they will be responsible for everything the guest creates.
-                  </p>
+            {/* Strict Warning Message (shown on Overview only, removed from Reports & Hotel Folders) */}
+            {activeTab === 'overview' && (
+              <div className="mb-8 bg-rose-50/80 border-l-4 border-rose-600 p-5 rounded-r-3xl shadow-sm">
+                <div className="flex items-start">
+                  <div className="w-10 h-10 rounded-xl bg-rose-100 border border-rose-200 flex items-center justify-center mr-4 shrink-0 text-rose-700">
+                    <ShieldAlert className="w-6 h-6" />
+                  </div>
+                  <div>
+                    <h4 className="text-rose-900 font-extrabold text-sm mb-1 uppercase tracking-widest flex items-center">
+                      ጥብቅ ማሳሰቢያ / STRICT WARNING
+                    </h4>
+                    <p className="text-rose-800 text-sm md:text-base leading-relaxed font-bold mb-1.5">
+                      በሆቴሉ ወይም አልጋ ቤት ውስጥ አልጋ የያዙ እንግዶችን ሳይመዘግብ የቀረ እና መረጃውን ሞልቶ ለፖሊስ ያልላከ ሪሴፕሽን ተጠያቂ ይሆናል፤ እንግዳው ለሚፈጥረው ለእያንዳንዱ ነገር ኃላፊነቱን የሚወስድ ይሆናል፡፡
+                    </p>
+                    <p className="text-rose-700 text-xs leading-relaxed font-medium italic opacity-90">
+                      Any receptionist who fails to register guests staying in the hotel or guest house and fails to send the information to the police will be held accountable; they will be responsible for everything the guest creates.
+                    </p>
+                  </div>
                 </div>
               </div>
-            </div>
+            )}
 
             {activeTab === 'overview' && renderOverview()}
             {activeTab === 'users' && renderUserManagement()}
@@ -4070,14 +4730,70 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                       onChange={(e) => setFormData({...formData, roomNumber: e.target.value})}
                     />
                   </div>
-                  <div className="space-y-1 md:col-span-2">
-                    <label className="text-xs font-bold text-slate-500 uppercase">ID / Passport Number / የመታወቂያ ወይም ፓስፖርት ቁጥር</label>
+                  <div className="space-y-1">
+                    <label className="text-xs font-bold text-slate-500 uppercase">ID / Passport Number / የመታወቂያ ቁጥር</label>
                     <input 
                       placeholder="e.g. ET-12345678 or Kebele ID No."
                       className="w-full px-4 py-2.5 rounded-xl border border-slate-200 outline-none focus:ring-2 focus:ring-amber-500 font-mono"
                       value={formData.idNumber}
                       onChange={(e) => setFormData({...formData, idNumber: e.target.value})}
                     />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-xs font-bold text-slate-500 uppercase">Check-in Date / የገባበት ቀን (Auto)</label>
+                    <input
+                      type="text"
+                      readOnly
+                      value={format(new Date(), 'MMM dd, yyyy · HH:mm')}
+                      className="w-full px-4 py-2.5 rounded-xl border border-slate-200 bg-slate-100 text-slate-700 font-semibold text-sm outline-none cursor-not-allowed tabular-nums"
+                    />
+                  </div>
+                  <div className="space-y-1 md:col-span-2">
+                    <label className="text-xs font-bold text-slate-500 uppercase">
+                      Stay Duration (Days) / ስንት ቀን ይቆያል? *
+                    </label>
+                    <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
+                      <input
+                        type="number"
+                        required
+                        min={1}
+                        max={365}
+                        className="w-full sm:w-36 px-4 py-2.5 rounded-xl border border-slate-200 outline-none focus:ring-2 focus:ring-amber-500 font-bold tabular-nums"
+                        value={formData.stayDays}
+                        onChange={(e) =>
+                          setFormData({
+                            ...formData,
+                            stayDays: Math.max(1, Math.min(365, parseInt(e.target.value || '1', 10) || 1)),
+                          })
+                        }
+                      />
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {[1, 2, 3, 5, 7].map((d) => (
+                          <button
+                            key={d}
+                            type="button"
+                            onClick={() => setFormData({ ...formData, stayDays: d })}
+                            className={cn(
+                              'px-2.5 py-1.5 rounded-lg text-xs font-bold border transition cursor-pointer',
+                              formData.stayDays === d
+                                ? 'bg-amber-600 text-white border-amber-600'
+                                : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                            )}
+                          >
+                            {d} ቀን
+                          </button>
+                        ))}
+                      </div>
+                      <span className="text-xs text-slate-500 font-medium sm:ml-auto tabular-nums">
+                        መውጫ ቀን:{' '}
+                        <strong className="text-slate-800">
+                          {format(
+                            new Date(Date.now() + Math.max(1, Number(formData.stayDays) || 1) * 86400000),
+                            'MMM dd, yyyy'
+                          )}
+                        </strong>
+                      </span>
+                    </div>
                   </div>
                 </div>
                 <div className="space-y-2">
@@ -4599,92 +5315,219 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                   </button>
                 </div>
               </div>
-              <div className="p-4 md:p-8 grid grid-cols-1 md:grid-cols-2 gap-8 overflow-y-auto flex-1 touch-pan-y">
-                <div className="space-y-6">
-                  <section>
-                    <h4 className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-3">Identity / ማንነት</h4>
-                    <div className="space-y-3">
-                      <DetailRow label="Full Name" value={selectedReport.guestName} />
-                      <DetailRow label="ID / Passport No." value={selectedReport.idNumber || 'Not provided / አልተገለጸም'} />
-                      <DetailRow label="Phone" value={selectedReport.phoneNumber} />
-                      <DetailRow label="Nationality" value={selectedReport.nationality} />
+              {(() => {
+                const stay = getGuestStayInfo(selectedReport);
+                const canManageStay =
+                  profile?.role === 'receptionist' && selectedReport.receptionistUid === user?.uid;
+                const previewBaseMs = Math.max(
+                  stay.expectedCheckOutDate?.getTime() || Date.now(),
+                  Date.now()
+                );
+                const previewNewExpected = new Date(
+                  previewBaseMs + Math.max(1, extendDaysInput) * 86400000
+                );
+                const isLeavingEarlyNow =
+                  stay.expectedCheckOutDate !== null &&
+                  Date.now() < stay.expectedCheckOutDate.getTime();
+
+                return (
+                  <div className="p-4 md:p-8 grid grid-cols-1 md:grid-cols-2 gap-8 overflow-y-auto flex-1 touch-pan-y">
+                    <div className="space-y-6">
+                      <section>
+                        <h4 className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-3">Identity / ማንነት</h4>
+                        <div className="space-y-3">
+                          <DetailRow label="Full Name" value={selectedReport.guestName} />
+                          <DetailRow label="ID / Passport No." value={selectedReport.idNumber || 'Not provided / አልተገለጸም'} />
+                          <DetailRow label="Phone" value={selectedReport.phoneNumber} />
+                          <DetailRow label="Nationality" value={selectedReport.nationality} />
+                        </div>
+                      </section>
+                      <section>
+                        <h4 className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-3">Visit & Stay Info / የጉብኝት እና የቆይታ መረጃ</h4>
+                        <div className="space-y-3">
+                          <DetailRow label="Origin" value={selectedReport.origin} />
+                          <DetailRow label="Purpose" value={selectedReport.purpose} />
+                          <DetailRow label="Room" value={selectedReport.roomNumber} />
+                          {stay.checkInDate && (
+                            <DetailRow
+                              label="Check-in / የገባበት ቀን"
+                              value={format(stay.checkInDate, 'MMM dd, yyyy HH:mm')}
+                            />
+                          )}
+                          {stay.stayDays !== null && (
+                            <DetailRow
+                              label="Stay Days / የቆይታ ቀናት"
+                              value={`${stay.stayDays} ቀን${stay.extendedDays > 0 ? ` (+${stay.extendedDays} የተራዘመ)` : ''}`}
+                            />
+                          )}
+                          {stay.expectedCheckOutDate && (
+                            <DetailRow
+                              label="Expected Out / የሚወጣበት"
+                              value={format(stay.expectedCheckOutDate, 'MMM dd, yyyy HH:mm')}
+                            />
+                          )}
+                          {stay.actualCheckOutDate && (
+                            <DetailRow
+                              label="Checked Out / የወጣበት ቀን"
+                              value={format(stay.actualCheckOutDate, 'MMM dd, yyyy HH:mm')}
+                            />
+                          )}
+                          <div className="flex justify-between items-center">
+                            <span className="text-sm text-slate-500">Stay Status / ሁኔታ</span>
+                            <span className={cn('px-2.5 py-0.5 rounded-md border text-xs font-semibold', stay.badgeTone)}>
+                              {stay.badgeText}
+                            </span>
+                          </div>
+                        </div>
+                      </section>
+                      <section>
+                        <h4 className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-3">Hotel Info / የሆቴል መረጃ</h4>
+                        <div className="space-y-3">
+                          <DetailRow label="Hotel" value={selectedReport.hotelName} />
+                          <DetailRow 
+                            label="Location" 
+                            value={formatAddressSummary(selectedReport.hotelAddress)} 
+                          />
+                        </div>
+                      </section>
                     </div>
-                  </section>
-                  <section>
-                    <h4 className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-3">Visit Info / የጉብኝት መረጃ</h4>
-                    <div className="space-y-3">
-                      <DetailRow label="Origin" value={selectedReport.origin} />
-                      <DetailRow label="Purpose" value={selectedReport.purpose} />
-                      <DetailRow label="Room" value={selectedReport.roomNumber} />
-                    </div>
-                  </section>
-                  <section>
-                    <h4 className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-3">Hotel Info / የሆቴል መረጃ</h4>
-                    <div className="space-y-3">
-                      <DetailRow label="Hotel" value={selectedReport.hotelName} />
-                      <DetailRow 
-                        label="Location" 
-                        value={formatAddressSummary(selectedReport.hotelAddress)} 
-                      />
-                    </div>
-                  </section>
-                </div>
-                <div className="space-y-6">
-                  <h4 className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-3">ID Document / መታወቂያ</h4>
-                  <div
-                    className="aspect-[4/3] bg-slate-100 rounded-2xl border-2 border-dashed border-slate-200 flex items-center justify-center overflow-hidden group relative cursor-pointer"
-                    onClick={() => isSafeImageSrc(selectedReport.idCardUrl) && setEnlargedImage(selectedReport.idCardUrl)}
-                  >
-                    {isSafeImageSrc(selectedReport.idCardUrl) ? (
-                      <img 
-                        src={selectedReport.idCardUrl} 
-                        alt="ID Card" 
-                        className="w-full h-full object-cover"
-                        referrerPolicy="no-referrer"
-                      />
-                    ) : (
-                      <div className="text-center p-6">
-                        <FileText className="w-12 h-12 text-slate-300 mx-auto mb-2" />
-                        <p className="text-xs text-slate-400">No ID photo uploaded</p>
+                    <div className="space-y-5">
+                      <h4 className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-3">ID Document / መታወቂያ</h4>
+                      <div
+                        className="aspect-[4/3] bg-slate-100 rounded-2xl border-2 border-dashed border-slate-200 flex items-center justify-center overflow-hidden group relative cursor-pointer"
+                        onClick={() => isSafeImageSrc(selectedReport.idCardUrl) && setEnlargedImage(selectedReport.idCardUrl)}
+                      >
+                        {isSafeImageSrc(selectedReport.idCardUrl) ? (
+                          <img 
+                            src={selectedReport.idCardUrl} 
+                            alt="ID Card" 
+                            className="w-full h-full object-cover"
+                            referrerPolicy="no-referrer"
+                          />
+                        ) : (
+                          <div className="text-center p-6">
+                            <FileText className="w-12 h-12 text-slate-300 mx-auto mb-2" />
+                            <p className="text-xs text-slate-400">No ID photo uploaded</p>
+                          </div>
+                        )}
+                        {isSafeImageSrc(selectedReport.idCardUrl) && (
+                          <div className="absolute inset-x-0 bottom-3 flex justify-center md:inset-0 md:bottom-0 md:bg-slate-900/40 md:opacity-0 md:group-hover:opacity-100 transition md:items-center">
+                            <button 
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setEnlargedImage(selectedReport.idCardUrl);
+                              }}
+                              className="px-4 py-2 bg-white/95 text-slate-900 rounded-xl font-bold text-xs sm:text-sm shadow-xl flex items-center"
+                            >
+                              <ZoomIn className="w-4 h-4 mr-2" />
+                              View Full Size
+                            </button>
+                          </div>
+                        )}
                       </div>
-                    )}
-                    {isSafeImageSrc(selectedReport.idCardUrl) && (
-                      <div className="absolute inset-x-0 bottom-3 flex justify-center md:inset-0 md:bottom-0 md:bg-slate-900/40 md:opacity-0 md:group-hover:opacity-100 transition md:items-center">
-                        <button 
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setEnlargedImage(selectedReport.idCardUrl);
-                          }}
-                          className="px-4 py-2 bg-white/95 text-slate-900 rounded-xl font-bold text-xs sm:text-sm shadow-xl flex items-center"
+
+                      {stayActionFeedback && (
+                        <div
+                          className={cn(
+                            'p-3 rounded-xl border text-xs font-semibold',
+                            stayActionFeedback.type === 'success'
+                              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                              : 'bg-rose-50 border-rose-200 text-rose-800'
+                          )}
                         >
-                          <ZoomIn className="w-4 h-4 mr-2" />
-                          View Full Size
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                  {selectedReport.isWantedMatch && profile?.role !== 'receptionist' && (
-                    <div className="p-4 bg-red-50 border border-red-100 rounded-2xl flex items-start">
-                      <ShieldAlert className="w-6 h-6 text-red-600 mr-3 shrink-0" />
-                      <div>
-                        <p className="text-sm font-bold text-red-700">Wanted Person Alert!</p>
-                        <p className="text-xs text-red-600 mt-1">This guest matches a profile in the regional wanted database.</p>
-                      </div>
+                          {stayActionFeedback.text}
+                        </div>
+                      )}
+
+                      {canManageStay && !stay.isCheckedOut && (
+                        <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-3 no-print">
+                          <h4 className="text-xs font-bold text-slate-800">
+                            የቆይታ ቀን ማስተካከያ / Extend or Check Out
+                          </h4>
+                          <div className="space-y-2">
+                            <label className="text-[11px] font-semibold text-slate-600 block">
+                              ከተባለው ቀን አሳልፎ የሚቆይ ከሆነ ቀን አራዝም (Extend Days):
+                            </label>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {[1, 2, 3].map((d) => (
+                                <button
+                                  key={d}
+                                  type="button"
+                                  onClick={() => setExtendDaysInput(d)}
+                                  className={cn(
+                                    'px-2.5 py-1 rounded-lg text-xs font-semibold border cursor-pointer',
+                                    extendDaysInput === d
+                                      ? 'bg-amber-600 text-white border-amber-600'
+                                      : 'bg-white text-slate-700 border-slate-200'
+                                  )}
+                                >
+                                  +{d} ቀን
+                                </button>
+                              ))}
+                              <input
+                                type="number"
+                                min={1}
+                                max={365}
+                                value={extendDaysInput}
+                                onChange={(e) =>
+                                  setExtendDaysInput(Math.max(1, Math.min(365, parseInt(e.target.value || '1', 10) || 1)))
+                                }
+                                className="w-16 px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-xs font-bold tabular-nums"
+                              />
+                              <button
+                                type="button"
+                                disabled={isUpdatingStay}
+                                onClick={() => handleExtendGuestStay(selectedReport, extendDaysInput)}
+                                className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-bold transition disabled:opacity-50 cursor-pointer"
+                              >
+                                ቀን አራዝም / Extend
+                              </button>
+                            </div>
+                            <p className="text-[11px] text-slate-500 tabular-nums">
+                              አዲሱ መውጫ ቀን: {format(previewNewExpected, 'MMM dd, yyyy')}
+                            </p>
+                          </div>
+
+                          <div className="pt-2 border-t border-slate-200">
+                            <button
+                              type="button"
+                              disabled={isUpdatingStay}
+                              onClick={() => handleCheckOutGuest(selectedReport)}
+                              className="w-full py-2 px-3 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition disabled:opacity-50 cursor-pointer"
+                            >
+                              <LogOut className="w-3.5 h-3.5 text-emerald-400" />
+                              {isLeavingEarlyNow
+                                ? 'ከተባለው ቀን ቀድሞ ወጥቷል ብለህ መዝግብ / Mark Early Check-Out'
+                                : 'እንግዳው ወጥቷል ብለህ መዝግብ / Mark Checked Out'}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {selectedReport.isWantedMatch && profile?.role !== 'receptionist' && (
+                        <div className="p-4 bg-red-50 border border-red-100 rounded-2xl flex items-start">
+                          <ShieldAlert className="w-6 h-6 text-red-600 mr-3 shrink-0" />
+                          <div>
+                            <p className="text-sm font-bold text-red-700">Wanted Person Alert!</p>
+                            <p className="text-xs text-red-600 mt-1">This guest matches a profile in the regional wanted database.</p>
+                          </div>
+                        </div>
+                      )}
                     </div>
-                  )}
-                </div>
-              </div>
+                  </div>
+                );
+              })()}
             </motion.div>
           </div>
         )}
       </AnimatePresence>
 
-      {/* User Credentials & Password Recovery Modal */}
+      {/* User Credentials & Hotel Info Edit Modal */}
       <AnimatePresence>
         {selectedHotelCredentials && (
           <div className="fixed inset-0 z-[100] flex items-center justify-center p-4">
-            <motion.div 
+            <motion.div
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
@@ -4692,260 +5535,458 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                 setSelectedHotelCredentials(null);
                 setEditingPasswordMode(false);
                 setNewPasswordInput('');
+                setIsEditingHotelDetails(false);
+                setHotelEditFeedback(null);
               }}
               className="absolute inset-0 bg-slate-900/70 backdrop-blur-sm"
             />
-            <motion.div 
+            <motion.div
               initial={{ opacity: 0, scale: 0.95, y: 20 }}
               animate={{ opacity: 1, scale: 1, y: 0 }}
               exit={{ opacity: 0, scale: 0.95, y: 20 }}
-              className="relative w-full max-w-lg bg-white rounded-3xl shadow-2xl overflow-hidden max-h-[92vh] flex flex-col border border-slate-200"
+              className="relative w-full max-w-xl bg-white rounded-3xl shadow-2xl overflow-hidden max-h-[92vh] flex flex-col border border-slate-200"
             >
               {/* Modal Header */}
-              <div className="p-4 sm:p-6 border-b border-slate-100 bg-gradient-to-r from-slate-950 via-slate-900 to-amber-950 text-white flex items-center justify-between shrink-0 gap-2">
+              <div className="p-4 sm:p-5 border-b border-slate-100 bg-gradient-to-r from-slate-950 via-slate-900 to-amber-950 text-white flex items-center justify-between shrink-0 gap-2">
                 <div className="flex items-center space-x-3 min-w-0">
-                  <div className="w-10 h-10 sm:w-12 sm:h-12 rounded-2xl bg-amber-500/20 border border-amber-400/30 flex items-center justify-center text-amber-400 shrink-0">
-                    <Key className="w-5 h-5 sm:w-6 sm:h-6" />
+                  <div className="w-10 h-10 sm:w-11 sm:h-11 rounded-2xl bg-amber-500/20 border border-amber-400/30 flex items-center justify-center text-amber-400 shrink-0">
+                    <Key className="w-5 h-5" />
                   </div>
                   <div className="min-w-0">
                     <h3 className="text-base sm:text-lg font-bold text-white truncate">
-                      {selectedHotelCredentials.role === 'receptionist' ? 'የሆቴል መረጃና የይለፍ ቃል' : 'የፖሊስ አባል መረጃና የይለፍ ቃል'}
+                      {selectedHotelCredentials.role === 'receptionist'
+                        ? selectedHotelCredentials.hotelName || 'የሆቴል መረጃና የይለፍ ቃል'
+                        : 'የፖሊስ አባል መረጃና የይለፍ ቃል'}
                     </h3>
-                    <p className="text-[11px] sm:text-xs text-amber-200/80 truncate">Account Credentials & Access Recovery</p>
+                    <p className="text-[11px] sm:text-xs text-amber-200/80 truncate">
+                      Hotel Details, Username & Password Management
+                    </p>
                   </div>
                 </div>
-                <button 
-                  onClick={() => {
-                    setSelectedHotelCredentials(null);
-                    setEditingPasswordMode(false);
-                    setNewPasswordInput('');
-                  }} 
-                  className="p-2 hover:bg-white/10 rounded-xl text-white/80 hover:text-white transition shrink-0"
-                >
-                  <X className="w-5 h-5 sm:w-6 sm:h-6" />
-                </button>
+                <div className="flex items-center gap-2 shrink-0">
+                  {(selectedHotelCredentials.role === 'receptionist' || profile?.role === 'regional_police') && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!isEditingHotelDetails) {
+                          openHotelCredentialsModal(selectedHotelCredentials, true);
+                        } else {
+                          setIsEditingHotelDetails(false);
+                          setHotelEditFeedback(null);
+                        }
+                      }}
+                      className={cn(
+                        'px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1 transition cursor-pointer',
+                        isEditingHotelDetails
+                          ? 'bg-white/20 text-white hover:bg-white/30'
+                          : 'bg-amber-500 text-slate-950 hover:bg-amber-400'
+                      )}
+                    >
+                      <Edit2 className="w-3.5 h-3.5" />
+                      {isEditingHotelDetails ? 'እይታ / View' : 'መረጃ ቀይር / Edit'}
+                    </button>
+                  )}
+                  <button
+                    onClick={() => {
+                      setSelectedHotelCredentials(null);
+                      setEditingPasswordMode(false);
+                      setNewPasswordInput('');
+                      setIsEditingHotelDetails(false);
+                      setHotelEditFeedback(null);
+                    }}
+                    className="p-2 hover:bg-white/10 rounded-xl text-white/80 hover:text-white transition shrink-0 cursor-pointer"
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
+                </div>
               </div>
 
-              <div className="p-4 sm:p-6 space-y-5 overflow-y-auto flex-1 touch-pan-y custom-scrollbar">
-                {/* Admin Notice */}
-                <div className="bg-amber-50 border border-amber-200/80 rounded-2xl p-4 text-xs text-amber-950 space-y-1">
-                  <p className="font-bold flex items-center text-amber-900">
-                    <Sparkles className="w-4 h-4 mr-1.5 text-amber-600" />
-                    የአድሚን መመሪያ / Admin Notice:
-                  </p>
-                  <p className="text-slate-700 leading-relaxed">
-                    ተጠቃሚው የይለፍ ቃል ከረሳ ወይም አዲስ መግቢያ ከፈለገ ይህንን የይለፍ ቃል እና የተመዘገበውን ኢሜል ተጠቅመው እንዲገቡ ያግዟቸው። ወይም ከታች ያለውን <b>"ሙሉ መረጃውን ኮፒ አድርግ"</b> በመጫን በቴሌግራም/SMS ይላኩላቸው።
-                  </p>
-                </div>
-
-                {/* Profile Information Box */}
-                <div className="bg-slate-50 rounded-2xl p-4 space-y-3 border border-slate-200/80">
-                  <div className="flex justify-between items-center text-xs pb-2 border-b border-slate-200/60">
-                    <span className="text-slate-500 font-bold">
-                      {selectedHotelCredentials.role === 'receptionist' ? 'የሆቴሉ / ማረፊያው ስም:' : 'የተጠቃሚው ሙሉ ስም:'}
-                    </span>
-                    <span className="font-bold text-slate-900">
-                      {selectedHotelCredentials.hotelName || selectedHotelCredentials.fullName}
-                    </span>
-                  </div>
-
-                  {selectedHotelCredentials.role === 'receptionist' && selectedHotelCredentials.hotelName && (
-                    <div className="flex justify-between items-center text-xs pb-2 border-b border-slate-200/60">
-                      <span className="text-slate-500 font-bold">የኃላፊው / ሪሴፕሽኑ ስም:</span>
-                      <span className="font-bold text-slate-800">{selectedHotelCredentials.fullName}</span>
-                    </div>
-                  )}
-
-                  <div className="flex justify-between items-center text-xs pb-2 border-b border-slate-200/60">
-                    <span className="text-slate-500 font-bold">ድርሻ / Role:</span>
-                    <span className="font-bold px-2 py-0.5 bg-amber-100 text-amber-900 rounded text-[11px] uppercase">
-                      {selectedHotelCredentials.role?.replace('_', ' ')}
-                    </span>
-                  </div>
-
-                  <div className="flex justify-between items-center text-xs pb-2 border-b border-slate-200/60">
-                    <span className="text-slate-500 font-bold">ስልክ ቁጥር:</span>
-                    <a href={`tel:${sanitizePhoneHref(selectedHotelCredentials.phoneNumber)}`} className="font-bold text-amber-700 hover:underline">
-                      {selectedHotelCredentials.phoneNumber || 'ያልተሞላ'}
-                    </a>
-                  </div>
-
-                  <div className="flex justify-between items-center text-xs">
-                    <span className="text-slate-500 font-bold">አድራሻ / Location:</span>
-                    <span className="font-bold text-slate-700">
-                      {selectedHotelCredentials.role === 'receptionist'
-                        ? formatAddressSummary(selectedHotelCredentials.hotelAddress)
-                        : formatAddressSummary(selectedHotelCredentials.policeJurisdiction || selectedHotelCredentials.jurisdiction)}
-                    </span>
-                  </div>
-                </div>
-
-                {/* Login Credentials Box */}
-                <div className="space-y-4">
-                  <h4 className="text-xs font-bold text-slate-500 uppercase tracking-widest">
-                    የመግቢያ መረጃዎች / Login Access Credentials
-                  </h4>
-                  
-                  {/* Email Box */}
-                  <div className="p-4 bg-slate-50 rounded-2xl border border-slate-200 flex items-center justify-between">
-                    <div>
-                      <span className="text-[10px] text-slate-400 font-bold block uppercase tracking-wider">
-                        Username / Email (ኢሜል መለያ)
-                      </span>
-                      <span className="font-mono text-sm font-bold text-slate-900">{selectedHotelCredentials.email}</span>
-                    </div>
-                    <button
-                      onClick={() => handleCopyEmail(selectedHotelCredentials.email)}
-                      className="px-3 py-1.5 bg-white hover:bg-slate-100 rounded-xl text-slate-700 border border-slate-200 text-xs font-bold flex items-center shadow-sm transition"
-                      title="Copy Email"
-                    >
-                      <Copy className="w-3.5 h-3.5 mr-1" />
-                      ኮፒ
-                    </button>
-                  </div>
-
-                  {/* Password Box */}
-                  <div className="p-4 bg-amber-50/80 border-2 border-amber-400 rounded-2xl flex flex-col space-y-3 shadow-sm">
-                    <div className="flex items-center justify-between">
-                      <div>
-                        <span className="text-[11px] text-amber-900 font-bold block uppercase tracking-wider flex items-center">
-                          <Key className="w-3.5 h-3.5 mr-1 text-amber-600" />
-                          የተመዘገበው የይለፍ ቃል (Registered Password)
-                        </span>
-                        <span className="font-mono text-xl font-extrabold text-amber-950 tracking-wider">
-                          {selectedHotelCredentials.initialPassword || selectedHotelCredentials.password || '••••••••'}
-                        </span>
-                      </div>
-                      <div className="flex items-center space-x-2">
-                        <button
-                          onClick={() => handleCopyPassword(selectedHotelCredentials.initialPassword || selectedHotelCredentials.password || '')}
-                          className={cn(
-                            "px-4 py-2 rounded-xl text-xs font-bold flex items-center shadow-md transition",
-                            copiedPassword ? "bg-green-600 text-white" : "bg-amber-600 hover:bg-amber-700 text-white"
-                          )}
-                        >
-                          {copiedPassword ? <Check className="w-4 h-4 mr-1.5" /> : <Copy className="w-4 h-4 mr-1.5" />}
-                          {copiedPassword ? "ተገልብጧል!" : "ኮፒ አድርግ"}
-                        </button>
-                      </div>
-                    </div>
-
-                    {/* Quick Password Reset / Edit Section */}
-                    {!editingPasswordMode ? (
-                      <div className="pt-2 border-t border-amber-200/80 flex justify-end">
-                        <button
-                          onClick={() => {
-                            setEditingPasswordMode(true);
-                            setNewPasswordInput(selectedHotelCredentials.password || selectedHotelCredentials.initialPassword || '');
-                          }}
-                          className="text-xs text-amber-800 hover:text-amber-950 font-bold flex items-center hover:underline"
-                        >
-                          <Edit2 className="w-3.5 h-3.5 mr-1" />
-                          የይለፍ ቃል ቀይር / Reset Password
-                        </button>
-                      </div>
-                    ) : (
-                      <div className="pt-3 border-t border-amber-300 space-y-2 bg-white/80 p-3 rounded-xl">
-                        <label className="text-xs font-bold text-slate-700 block">አዲስ የይለፍ ቃል ያስገቡ (New Password):</label>
-                        <div className="flex items-center space-x-2">
-                          <input 
-                            type="text"
-                            value={newPasswordInput}
-                            onChange={(e) => setNewPasswordInput(e.target.value)}
-                            placeholder="አዲስ የይለፍ ቃል..."
-                            className="flex-1 px-3 py-1.5 bg-white border border-slate-300 rounded-lg text-sm font-mono outline-none focus:ring-2 focus:ring-amber-500"
-                          />
-                          <button
-                            onClick={() => handleUpdateUserPassword(selectedHotelCredentials, newPasswordInput)}
-                            disabled={isUpdatingPassword}
-                            className="px-3 py-1.5 bg-amber-700 hover:bg-amber-800 text-white rounded-lg text-xs font-bold flex items-center shadow-sm disabled:opacity-50"
-                          >
-                            {isUpdatingPassword ? <Loader2 className="w-3.5 h-3.5 animate-spin mr-1" /> : <Save className="w-3.5 h-3.5 mr-1" />}
-                            አስቀምጥ
-                          </button>
-                          <button
-                            onClick={() => {
-                              setEditingPasswordMode(false);
-                              setNewPasswordInput('');
-                            }}
-                            className="px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-bold"
-                          >
-                            ሰርዝ
-                          </button>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                </div>
-
-                {/* Big Share CTA Button */}
-                <div className="pt-2">
-                  <button
-                    onClick={() => handleCopyFormattedMessage(selectedHotelCredentials)}
+              <div className="p-4 sm:p-5 space-y-4 overflow-y-auto flex-1 touch-pan-y custom-scrollbar">
+                {hotelEditFeedback && (
+                  <div
                     className={cn(
-                      "w-full py-3.5 px-4 rounded-2xl font-bold text-sm transition flex items-center justify-center shadow-md",
-                      copiedMessage 
-                        ? "bg-green-600 text-white shadow-green-100" 
-                        : "bg-slate-900 hover:bg-slate-800 text-white"
+                      'p-3 rounded-xl border text-xs font-medium',
+                      hotelEditFeedback.type === 'success'
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                        : 'bg-rose-50 border-rose-200 text-rose-800'
                     )}
                   >
-                    {copiedMessage ? <CheckCheck className="w-5 h-5 mr-2" /> : <Send className="w-5 h-5 mr-2 text-amber-400" />}
-                    {copiedMessage ? "ሙሉ መልዕክቱ ተገልብጧል! (Ready for SMS/Telegram)" : "መረጃውን ለተጠቃሚው ለመላክ ሙሉ ኮፒ አድርግ (Copy Formatted Message)"}
-                  </button>
-                  <p className="text-[11px] text-slate-400 text-center mt-1.5">
-                    ይህንን ኮፒ በማድረግ በቴሌግራም ወይም በሜሴጅ በቀላሉ መላክ ይችላሉ።
-                  </p>
-                </div>
+                    {hotelEditFeedback.text}
+                  </div>
+                )}
 
-                {/* Trade License (if available) */}
-                {selectedHotelCredentials.role === 'receptionist' && (
-                  <div>
-                    <h4 className="text-xs font-bold text-slate-500 uppercase tracking-widest mb-2">
-                      የንግድ ፈቃድ / መመዝገቢያ ሰነድ (Trade License)
-                    </h4>
-                    {isSafeImageSrc(selectedHotelCredentials.tradeLicenseUrl) ? (
-                      <div
-                        className="relative rounded-2xl border border-slate-200 overflow-hidden bg-slate-50 group cursor-pointer"
-                        onClick={() => setEnlargedImage(selectedHotelCredentials.tradeLicenseUrl)}
-                      >
-                        <img 
-                          src={selectedHotelCredentials.tradeLicenseUrl} 
-                          alt="Trade License" 
-                          className="w-full h-48 object-cover"
-                          referrerPolicy="no-referrer"
-                        />
-                        <div className="absolute inset-x-0 bottom-3 flex justify-center md:inset-0 md:bottom-0 md:bg-slate-900/40 md:opacity-0 md:group-hover:opacity-100 transition md:items-center">
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setEnlargedImage(selectedHotelCredentials.tradeLicenseUrl);
-                            }}
-                            className="px-4 py-2 bg-white/95 text-slate-900 font-bold text-xs rounded-xl shadow-lg flex items-center"
-                          >
-                            <ZoomIn className="w-4 h-4 mr-1" />
-                            ሙሉ መጠን እይ (Full Preview)
-                          </button>
+                {isEditingHotelDetails ? (
+                  <form onSubmit={handleUpdateHotelDetails} className="space-y-4">
+                    <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-950">
+                      የሆቴሉን ስም፣ የኃላፊውን መረጃ፣ አድራሻ፣ ዩዘርኔም እና የይለፍ ቃል በቀጥታ ማስተካከል ይችላሉ።
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      {selectedHotelCredentials.role === 'receptionist' && (
+                        <div className="sm:col-span-2">
+                          <label className="text-xs font-semibold text-slate-700 block mb-1">
+                            የሆቴሉ / ማረፊያው ስም (Hotel Name)
+                          </label>
+                          <input
+                            type="text"
+                            required
+                            value={hotelEditForm.hotelName}
+                            onChange={(e) => setHotelEditForm((prev) => ({ ...prev, hotelName: e.target.value }))}
+                            className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-medium outline-none focus:ring-2 focus:ring-amber-500 focus:bg-white"
+                          />
                         </div>
+                      )}
+
+                      <div>
+                        <label className="text-xs font-semibold text-slate-700 block mb-1">
+                          የኃላፊው / ሪሴፕሽኑ ስም (Full Name)
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          value={hotelEditForm.fullName}
+                          onChange={(e) => setHotelEditForm((prev) => ({ ...prev, fullName: e.target.value }))}
+                          className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-medium outline-none focus:ring-2 focus:ring-amber-500 focus:bg-white"
+                        />
                       </div>
-                    ) : (
-                      <div className="p-4 bg-slate-50 border border-slate-200 rounded-2xl text-center text-xs text-slate-400">
-                        ምንም የተያያዘ የንግድ ፈቃድ ሰነድ የለም / No document uploaded
+
+                      <div>
+                        <label className="text-xs font-semibold text-slate-700 block mb-1">
+                          ስልክ ቁጥር (Phone Number)
+                        </label>
+                        <input
+                          type="text"
+                          value={hotelEditForm.phoneNumber}
+                          onChange={(e) => setHotelEditForm((prev) => ({ ...prev, phoneNumber: e.target.value }))}
+                          className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-medium outline-none focus:ring-2 focus:ring-amber-500 focus:bg-white"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="text-xs font-semibold text-slate-700 block mb-1">
+                          ዩዘርኔም (Username)
+                        </label>
+                        <input
+                          type="text"
+                          value={hotelEditForm.username}
+                          onChange={(e) => setHotelEditForm((prev) => ({ ...prev, username: e.target.value }))}
+                          placeholder="ለምሳሌ: assosa_hotel"
+                          className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-mono font-medium outline-none focus:ring-2 focus:ring-amber-500 focus:bg-white"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="text-xs font-semibold text-slate-700 block mb-1">
+                          ኢሜል (Email)
+                        </label>
+                        <input
+                          type="email"
+                          required
+                          value={hotelEditForm.email}
+                          onChange={(e) => setHotelEditForm((prev) => ({ ...prev, email: e.target.value }))}
+                          className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-mono font-medium outline-none focus:ring-2 focus:ring-amber-500 focus:bg-white"
+                        />
+                      </div>
+
+                      <div className="sm:col-span-2">
+                        <label className="text-xs font-semibold text-slate-700 block mb-1">
+                          የይለፍ ቃል (Password - ቢያንስ 6 ፊደላት/ቁጥሮች)
+                        </label>
+                        <input
+                          type="text"
+                          value={hotelEditForm.password}
+                          onChange={(e) => setHotelEditForm((prev) => ({ ...prev, password: e.target.value }))}
+                          placeholder="የይለፍ ቃል..."
+                          className="w-full px-3 py-2 bg-amber-50/60 border border-amber-300 rounded-xl text-xs font-mono font-bold outline-none focus:ring-2 focus:ring-amber-500 focus:bg-white"
+                        />
+                      </div>
+                    </div>
+
+                    {selectedHotelCredentials.role === 'receptionist' && (
+                      <div className="pt-2 border-t border-slate-200">
+                        <label className="text-xs font-semibold text-slate-700 block mb-2">
+                          የሆቴሉ አድራሻ (Hotel Address)
+                        </label>
+                        <AddressSelector
+                          value={hotelEditForm.hotelAddress}
+                          onChange={(nextAddr) =>
+                            setHotelEditForm((prev) => ({ ...prev, hotelAddress: nextAddr }))
+                          }
+                          theme="light"
+                        />
                       </div>
                     )}
-                  </div>
+
+                    <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-200">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsEditingHotelDetails(false);
+                          setHotelEditFeedback(null);
+                        }}
+                        className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold cursor-pointer"
+                      >
+                        ሰርዝ / Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={isSavingHotelDetails}
+                        className="px-5 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-semibold flex items-center gap-1.5 shadow-sm disabled:opacity-50 cursor-pointer"
+                      >
+                        {isSavingHotelDetails ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : (
+                          <Save className="w-4 h-4" />
+                        )}
+                        ለውጦችን አስቀምጥ / Save Changes
+                      </button>
+                    </div>
+                  </form>
+                ) : (
+                  <>
+                    {/* Admin Notice */}
+                    <div className="bg-amber-50 border border-amber-200/80 rounded-2xl p-3.5 text-xs text-amber-950 space-y-1">
+                      <p className="font-bold flex items-center text-amber-900">
+                        <Sparkles className="w-4 h-4 mr-1.5 text-amber-600" />
+                        የፖሊስ መቆጣጠሪያ መመሪያ / Access Notice:
+                      </p>
+                      <p className="text-slate-700 leading-relaxed">
+                        የሆቴሉን መረጃ፣ ዩዘርኔም እና የይለፍ ቃል መመልከት፣ ኮፒ አድርገው መላክ ወይም ከላይ <b>"መረጃ ቀይር / Edit"</b> የሚለውን ተጭነው ማስተካከል ይችላሉ።
+                      </p>
+                    </div>
+
+                    {/* Profile Information Box */}
+                    <div className="bg-slate-50 rounded-2xl p-4 space-y-2.5 border border-slate-200/80">
+                      <div className="flex justify-between items-center text-xs pb-2 border-b border-slate-200/60">
+                        <span className="text-slate-500 font-semibold">
+                          {selectedHotelCredentials.role === 'receptionist' ? 'የሆቴሉ / ማረፊያው ስም:' : 'የተጠቃሚው ሙሉ ስም:'}
+                        </span>
+                        <span className="font-bold text-slate-900">
+                          {selectedHotelCredentials.hotelName || selectedHotelCredentials.fullName}
+                        </span>
+                      </div>
+
+                      {selectedHotelCredentials.role === 'receptionist' && selectedHotelCredentials.hotelName && (
+                        <div className="flex justify-between items-center text-xs pb-2 border-b border-slate-200/60">
+                          <span className="text-slate-500 font-semibold">የኃላፊው / ሪሴፕሽኑ ስም:</span>
+                          <span className="font-semibold text-slate-800">{selectedHotelCredentials.fullName}</span>
+                        </div>
+                      )}
+
+                      <div className="flex justify-between items-center text-xs pb-2 border-b border-slate-200/60">
+                        <span className="text-slate-500 font-semibold">ድርሻ / Role:</span>
+                        <span className="font-semibold px-2 py-0.5 bg-amber-100 text-amber-900 rounded text-[11px] uppercase">
+                          {selectedHotelCredentials.role?.replace('_', ' ')}
+                        </span>
+                      </div>
+
+                      <div className="flex justify-between items-center text-xs pb-2 border-b border-slate-200/60">
+                        <span className="text-slate-500 font-semibold">ስልክ ቁጥር:</span>
+                        <a href={`tel:${sanitizePhoneHref(selectedHotelCredentials.phoneNumber)}`} className="font-semibold text-amber-700 hover:underline">
+                          {selectedHotelCredentials.phoneNumber || 'ያልተሞላ'}
+                        </a>
+                      </div>
+
+                      <div className="flex justify-between items-center text-xs">
+                        <span className="text-slate-500 font-semibold">አድራሻ / Location:</span>
+                        <span className="font-semibold text-slate-700 text-right">
+                          {selectedHotelCredentials.role === 'receptionist'
+                            ? formatAddressSummary(selectedHotelCredentials.hotelAddress)
+                            : formatAddressSummary(selectedHotelCredentials.policeJurisdiction || selectedHotelCredentials.jurisdiction)}
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Login Credentials Box */}
+                    <div className="space-y-3">
+                      <h4 className="text-xs font-bold text-slate-500 uppercase tracking-widest">
+                        የመግቢያ መረጃዎች / Login Access Credentials
+                      </h4>
+
+                      {/* Username Box */}
+                      <div className="p-3.5 bg-slate-50 rounded-2xl border border-slate-200 flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <span className="text-[10px] text-slate-400 font-bold block uppercase tracking-wider">
+                            Username (ዩዘርኔም)
+                          </span>
+                          <span className="font-mono text-sm font-bold text-slate-900 truncate block">
+                            {selectedHotelCredentials.username || 'ያልተመዘገበ (Not set)'}
+                          </span>
+                        </div>
+                        {selectedHotelCredentials.username && (
+                          <button
+                            onClick={() => handleCopyEmail(selectedHotelCredentials.username)}
+                            className="px-3 py-1.5 bg-white hover:bg-slate-100 rounded-xl text-slate-700 border border-slate-200 text-xs font-semibold flex items-center shadow-2xs transition cursor-pointer shrink-0"
+                            title="Copy Username"
+                          >
+                            <Copy className="w-3.5 h-3.5 mr-1" />
+                            ኮፒ
+                          </button>
+                        )}
+                      </div>
+
+                      {/* Email Box */}
+                      <div className="p-3.5 bg-slate-50 rounded-2xl border border-slate-200 flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <span className="text-[10px] text-slate-400 font-bold block uppercase tracking-wider">
+                            Email (ኢሜል መለያ)
+                          </span>
+                          <span className="font-mono text-sm font-bold text-slate-900 truncate block">{selectedHotelCredentials.email}</span>
+                        </div>
+                        <button
+                          onClick={() => handleCopyEmail(selectedHotelCredentials.email)}
+                          className="px-3 py-1.5 bg-white hover:bg-slate-100 rounded-xl text-slate-700 border border-slate-200 text-xs font-semibold flex items-center shadow-2xs transition cursor-pointer shrink-0"
+                          title="Copy Email"
+                        >
+                          <Copy className="w-3.5 h-3.5 mr-1" />
+                          ኮፒ
+                        </button>
+                      </div>
+
+                      {/* Password Box */}
+                      <div className="p-4 bg-amber-50/80 border-2 border-amber-400 rounded-2xl flex flex-col space-y-3 shadow-sm">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <span className="text-[11px] text-amber-900 font-bold block uppercase tracking-wider flex items-center">
+                              <Key className="w-3.5 h-3.5 mr-1 text-amber-600" />
+                              የተመዘገበው የይለፍ ቃል (Password)
+                            </span>
+                            <span className="font-mono text-lg font-extrabold text-amber-950 tracking-wider break-all">
+                              {selectedHotelCredentials.initialPassword || selectedHotelCredentials.password || '••••••••'}
+                            </span>
+                          </div>
+                          <button
+                            onClick={() => handleCopyPassword(selectedHotelCredentials.initialPassword || selectedHotelCredentials.password || '')}
+                            className={cn(
+                              'px-3.5 py-2 rounded-xl text-xs font-bold flex items-center shadow-sm transition shrink-0 cursor-pointer',
+                              copiedPassword ? 'bg-green-600 text-white' : 'bg-amber-600 hover:bg-amber-700 text-white'
+                            )}
+                          >
+                            {copiedPassword ? <Check className="w-4 h-4 mr-1.5" /> : <Copy className="w-4 h-4 mr-1.5" />}
+                            {copiedPassword ? 'ተገልብጧል!' : 'ኮፒ አድርግ'}
+                          </button>
+                        </div>
+
+                        {/* Quick Password Reset / Edit Section */}
+                        {!editingPasswordMode ? (
+                          <div className="pt-2 border-t border-amber-200/80 flex justify-end">
+                            <button
+                              onClick={() => {
+                                setEditingPasswordMode(true);
+                                setNewPasswordInput(selectedHotelCredentials.password || selectedHotelCredentials.initialPassword || '');
+                              }}
+                              className="text-xs text-amber-800 hover:text-amber-950 font-bold flex items-center hover:underline cursor-pointer"
+                            >
+                              <Edit2 className="w-3.5 h-3.5 mr-1" />
+                              የይለፍ ቃል ቀይር / Reset Password
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="pt-3 border-t border-amber-300 space-y-2 bg-white/80 p-3 rounded-xl">
+                            <label className="text-xs font-bold text-slate-700 block">አዲስ የይለፍ ቃል ያስገቡ (New Password):</label>
+                            <div className="flex items-center space-x-2">
+                              <input
+                                type="text"
+                                value={newPasswordInput}
+                                onChange={(e) => setNewPasswordInput(e.target.value)}
+                                placeholder="አዲስ የይለፍ ቃል..."
+                                className="flex-1 px-3 py-1.5 bg-white border border-slate-300 rounded-lg text-sm font-mono outline-none focus:ring-2 focus:ring-amber-500"
+                              />
+                              <button
+                                onClick={() => handleUpdateUserPassword(selectedHotelCredentials, newPasswordInput)}
+                                disabled={isUpdatingPassword}
+                                className="px-3 py-1.5 bg-amber-700 hover:bg-amber-800 text-white rounded-lg text-xs font-bold flex items-center shadow-sm disabled:opacity-50 cursor-pointer"
+                              >
+                                {isUpdatingPassword ? <Loader2 className="w-3.5 h-3.5 animate-spin mr-1" /> : <Save className="w-3.5 h-3.5 mr-1" />}
+                                አስቀምጥ
+                              </button>
+                              <button
+                                onClick={() => {
+                                  setEditingPasswordMode(false);
+                                  setNewPasswordInput('');
+                                }}
+                                className="px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-bold cursor-pointer"
+                              >
+                                ሰርዝ
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Big Share CTA Button */}
+                    <div className="pt-1">
+                      <button
+                        onClick={() => handleCopyFormattedMessage(selectedHotelCredentials)}
+                        className={cn(
+                          'w-full py-3 px-4 rounded-2xl font-bold text-xs sm:text-sm transition flex items-center justify-center shadow-sm cursor-pointer',
+                          copiedMessage
+                            ? 'bg-green-600 text-white'
+                            : 'bg-slate-900 hover:bg-slate-800 text-white'
+                        )}
+                      >
+                        {copiedMessage ? <CheckCheck className="w-4 h-4 mr-2" /> : <Send className="w-4 h-4 mr-2 text-amber-400" />}
+                        {copiedMessage ? 'ሙሉ መልዕክቱ ተገልብጧል! (Ready for SMS/Telegram)' : 'መረጃውን ለተጠቃሚው ለመላክ ሙሉ ኮፒ አድርግ (Copy Message)'}
+                      </button>
+                    </div>
+
+                    {/* Trade License (if available) */}
+                    {selectedHotelCredentials.role === 'receptionist' && (() => {
+                      const licenseUrl = selectedHotelCredentials.tradeLicenseUrl || selectedHotelCredentials.licenseDocUrl;
+                      return (
+                        <div>
+                          <h4 className="text-xs font-bold text-slate-500 uppercase tracking-widest mb-2">
+                            የንግድ ፈቃድ / መመዝገቢያ ሰነድ (Trade License)
+                          </h4>
+                          {isSafeImageSrc(licenseUrl) ? (
+                            <div
+                              className="relative rounded-2xl border border-slate-200 overflow-hidden bg-slate-50 group cursor-pointer"
+                              onClick={() => setEnlargedImage(licenseUrl)}
+                            >
+                              <img
+                                src={licenseUrl}
+                                alt="Trade License"
+                                className="w-full h-44 object-cover"
+                                referrerPolicy="no-referrer"
+                              />
+                              <div className="absolute inset-x-0 bottom-3 flex justify-center md:inset-0 md:bottom-0 md:bg-slate-900/40 md:opacity-0 md:group-hover:opacity-100 transition md:items-center">
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setEnlargedImage(licenseUrl);
+                                  }}
+                                  className="px-4 py-2 bg-white/95 text-slate-900 font-bold text-xs rounded-xl shadow-lg flex items-center cursor-pointer"
+                                >
+                                  <ZoomIn className="w-4 h-4 mr-1" />
+                                  ሙሉ መጠን እይ (Full Preview)
+                                </button>
+                              </div>
+                            </div>
+                          ) : (
+                            <div className="p-4 bg-slate-50 border border-slate-200 rounded-2xl text-center text-xs text-slate-400">
+                              ምንም የተያያዘ የንግድ ፈቃድ ሰነድ የለም / No document uploaded
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
+                  </>
                 )}
               </div>
 
               {/* Modal Footer */}
-              <div className="p-4 bg-slate-50 border-t border-slate-100 flex justify-end">
+              <div className="p-3.5 bg-slate-50 border-t border-slate-100 flex justify-end">
                 <button
                   onClick={() => {
                     setSelectedHotelCredentials(null);
                     setEditingPasswordMode(false);
                     setNewPasswordInput('');
+                    setIsEditingHotelDetails(false);
+                    setHotelEditFeedback(null);
                   }}
-                  className="px-6 py-2.5 bg-slate-800 hover:bg-slate-900 text-white rounded-xl text-xs font-bold transition shadow-sm"
+                  className="px-5 py-2 bg-slate-800 hover:bg-slate-900 text-white rounded-xl text-xs font-bold transition shadow-xs cursor-pointer"
                 >
                   ዝጋ / Close
                 </button>

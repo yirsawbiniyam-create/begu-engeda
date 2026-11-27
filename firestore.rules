@@ -82,10 +82,22 @@ service cloud.firestore {
              (!('username' in data) || (data.username is string && data.username.size() <= 60)) &&
              (!('phoneNumber' in data) || (data.phoneNumber is string && data.phoneNumber.size() <= 30)) &&
              (!('hotelName' in data) || (data.hotelName is string && data.hotelName.size() <= 100)) &&
+             (!('hotelAddress' in data) || data.hotelAddress is map) &&
+             (!('policeJurisdiction' in data) || data.policeJurisdiction is map) &&
              (!('initialPassword' in data) || (data.initialPassword is string && data.initialPassword.size() <= 128)) &&
              (!('password' in data) || (data.password is string && data.password.size() <= 128)) &&
              (!('licenseDocUrl' in data) || (data.licenseDocUrl is string && data.licenseDocUrl.size() <= 900000)) &&
              (!('tradeLicenseUrl' in data) || (data.tradeLicenseUrl is string && data.tradeLicenseUrl.size() <= 900000)) &&
+             (!('createdAt' in data) || isValidDateString(data.createdAt)) &&
+             (!('updatedAt' in data) || isValidDateString(data.updatedAt));
+    }
+
+    function isValidUsernameMapping(data) {
+      let allowedFields = ['email', 'uid', 'createdAt', 'updatedAt'];
+      return data.keys().hasAll(['email', 'uid']) &&
+             data.keys().hasOnly(allowedFields) &&
+             isValidEmail(data.email) &&
+             data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
              (!('createdAt' in data) || isValidDateString(data.createdAt)) &&
              (!('updatedAt' in data) || isValidDateString(data.updatedAt));
     }
@@ -99,7 +111,9 @@ service cloud.firestore {
       let allowedFields = [
         'guestName', 'idNumber', 'phoneNumber', 'origin', 'purpose', 'nationality',
         'roomNumber', 'idCardUrl', 'receptionistUid', 'hotelName',
-        'hotelAddress', 'isWantedMatch', 'isReadByPolice', 'createdAt'
+        'hotelAddress', 'isWantedMatch', 'isReadByPolice', 'createdAt',
+        'stayDays', 'checkInAt', 'expectedCheckOutAt', 'stayStatus',
+        'actualCheckOutAt', 'extendedDays', 'checkOutType', 'stayUpdatedAt'
       ];
       return data.keys().hasAll(requiredFields) &&
              data.keys().hasOnly(allowedFields) &&
@@ -111,12 +125,20 @@ service cloud.firestore {
              data.nationality is string && data.nationality.size() >= 1 && data.nationality.size() <= 100 &&
              data.roomNumber is string && data.roomNumber.size() >= 1 && data.roomNumber.size() <= 20 &&
              data.idCardUrl is string && data.idCardUrl.size() > 0 && data.idCardUrl.size() < 800000 &&
-             data.receptionistUid == request.auth.uid &&
+             data.receptionistUid is string && data.receptionistUid.size() >= 1 && data.receptionistUid.size() <= 128 &&
              data.hotelName is string && data.hotelName.size() >= 1 && data.hotelName.size() <= 100 &&
              data.hotelAddress is map &&
              data.isWantedMatch is bool &&
-             data.isReadByPolice == false &&
-             isValidDateString(data.createdAt);
+             data.isReadByPolice is bool &&
+             isValidDateString(data.createdAt) &&
+             (!('stayDays' in data) || (data.stayDays is int && data.stayDays >= 1 && data.stayDays <= 3650)) &&
+             (!('checkInAt' in data) || isValidDateString(data.checkInAt)) &&
+             (!('expectedCheckOutAt' in data) || isValidDateString(data.expectedCheckOutAt)) &&
+             (!('stayStatus' in data) || data.stayStatus in ['active', 'extended', 'checked_out']) &&
+             (!('actualCheckOutAt' in data) || isValidDateString(data.actualCheckOutAt)) &&
+             (!('extendedDays' in data) || (data.extendedDays is int && data.extendedDays >= 0 && data.extendedDays <= 3650)) &&
+             (!('checkOutType' in data) || data.checkOutType in ['early', 'on_time', 'overdue']) &&
+             (!('stayUpdatedAt' in data) || isValidDateString(data.stayUpdatedAt));
     }
 
     function isValidWantedPerson(data) {
@@ -161,6 +183,11 @@ service cloud.firestore {
          isValidUser(request.resource.data, userId) &&
          request.resource.data.role == resource.data.role &&
          request.resource.data.get('policeJurisdiction', null) == resource.data.get('policeJurisdiction', null)) ||
+        (isPolice() &&
+         resource.data.role == 'receptionist' &&
+         request.resource.data.role == 'receptionist' &&
+         request.resource.data.get('uid', userId) == resource.data.get('uid', userId) &&
+         isValidUser(request.resource.data, userId)) ||
         (isRegionalPolice() && isValidUser(request.resource.data, userId))
       );
 
@@ -170,8 +197,28 @@ service cloud.firestore {
     match /usernames/{username} {
       // Allow single-document lookup during login while preventing public user enumeration via list queries.
       allow get: if isValidId(username);
-      allow list: if isRegionalPolice();
-      allow write: if isValidId(username) && isRegionalPolice();
+      allow list: if isPolice();
+      allow create: if isValidId(username) && isAuthenticated() &&
+                    isValidUsernameMapping(request.resource.data) && (
+                      isRegionalPolice() ||
+                      (isPolice() &&
+                       exists(/databases/$(database)/documents/users/$(request.resource.data.uid)) &&
+                       get(/databases/$(database)/documents/users/$(request.resource.data.uid)).data.role == 'receptionist')
+                    );
+      allow update: if isValidId(username) && isAuthenticated() &&
+                    isValidUsernameMapping(request.resource.data) && (
+                      isRegionalPolice() ||
+                      (isPolice() &&
+                       request.resource.data.uid == resource.data.uid &&
+                       exists(/databases/$(database)/documents/users/$(resource.data.uid)) &&
+                       get(/databases/$(database)/documents/users/$(resource.data.uid)).data.role == 'receptionist')
+                    );
+      allow delete: if isValidId(username) && isAuthenticated() && (
+                      isRegionalPolice() ||
+                      (isPolice() &&
+                       exists(/databases/$(database)/documents/users/$(resource.data.uid)) &&
+                       get(/databases/$(database)/documents/users/$(resource.data.uid)).data.role == 'receptionist')
+                    );
     }
 
     match /reports/{reportId} {
@@ -190,6 +237,8 @@ service cloud.firestore {
       allow create: if isValidId(reportId) && isAuthenticated() &&
                     exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
                     getUserData().get('role', '') == 'receptionist' &&
+                    request.resource.data.receptionistUid == request.auth.uid &&
+                    request.resource.data.isReadByPolice == false &&
                     isValidReport(request.resource.data);
 
       allow update: if isValidId(reportId) && isAuthenticated() && (
@@ -197,7 +246,14 @@ service cloud.firestore {
         (isPolice() &&
          matchesPoliceScope(resource.data.hotelAddress) &&
          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isReadByPolice']) &&
-         request.resource.data.isReadByPolice is bool)
+         request.resource.data.isReadByPolice is bool) ||
+        (resource.data.receptionistUid == request.auth.uid &&
+         isValidReport(request.resource.data) &&
+         request.resource.data.receptionistUid == resource.data.receptionistUid &&
+         request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+           'stayDays', 'expectedCheckOutAt', 'stayStatus', 'actualCheckOutAt',
+           'extendedDays', 'checkOutType', 'stayUpdatedAt'
+         ]))
       );
 
       allow delete: if isValidId(reportId) && isRegionalPolice();
