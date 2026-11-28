@@ -234,6 +234,14 @@ service cloud.firestore {
          matchesPoliceScope(resource.data.hotelAddress) &&
          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isReadByPolice']) &&
          request.resource.data.isReadByPolice is bool) ||
+        (isPolice() &&
+         matchesPoliceScope(resource.data.hotelAddress) &&
+         isValidReport(request.resource.data) &&
+         request.resource.data.receptionistUid == resource.data.receptionistUid &&
+         request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+           'stayDays', 'expectedCheckOutAt', 'stayStatus', 'actualCheckOutAt',
+           'extendedDays', 'checkOutType', 'stayUpdatedAt', 'isReadByPolice'
+         ])) ||
         (resource.data.receptionistUid == request.auth.uid &&
          isValidReport(request.resource.data) &&
          request.resource.data.receptionistUid == resource.data.receptionistUid &&

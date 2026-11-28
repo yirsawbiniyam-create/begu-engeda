@@ -84,6 +84,7 @@ import {
   getDoc,
   getDocs,
   writeBatch,
+  deleteField,
   type Query,
   type DocumentData
 } from 'firebase/firestore';
@@ -169,33 +170,53 @@ const getGuestStayInfo = (report: any) => {
   }
 
   const isCheckedOut = report?.stayStatus === 'checked_out';
+  const isPresent = !isCheckedOut;
   const extendedDays = typeof report?.extendedDays === 'number' ? report.extendedDays : 0;
   const isExtended = report?.stayStatus === 'extended' || extendedDays > 0;
-  const isOverdue =
-    !isCheckedOut &&
-    expectedCheckOutDate !== null &&
-    Date.now() > expectedCheckOutDate.getTime();
+  const overdueMs =
+    !isCheckedOut && expectedCheckOutDate !== null
+      ? Date.now() - expectedCheckOutDate.getTime()
+      : 0;
+  const isOverdue = overdueMs > 0;
+  const overdueDays = isOverdue ? Math.floor(overdueMs / 86400000) : 0;
+  const overdueHours = isOverdue ? Math.max(1, Math.floor(overdueMs / 3600000)) : 0;
+  const overdueLabel = isOverdue
+    ? overdueDays >= 1
+      ? `ከ${overdueDays} ቀን በፊት አልፏል`
+      : `ከ${overdueHours} ሰዓት በፊት አልፏል`
+    : '';
   const isEarlyCheckOut =
     isCheckedOut &&
     (report?.checkOutType === 'early' ||
       (actualCheckOutDate !== null &&
         expectedCheckOutDate !== null &&
         actualCheckOutDate.getTime() < expectedCheckOutDate.getTime()));
+  const isOverdueCheckOut = isCheckedOut && report?.checkOutType === 'overdue';
 
-  let badgeText = stayDays ? `${stayDays} ቀን / Active` : 'Active';
-  let badgeTone = 'bg-sky-50 text-sky-700 border-sky-200';
+  let badgeText = stayDays ? `ሆቴሉ ውስጥ ያለ (${stayDays} ቀን)` : 'ሆቴሉ ውስጥ ያለ / Present';
+  let badgeTone = 'bg-emerald-50 text-emerald-700 border-emerald-200';
+  let presenceLabel = 'ያለ / Present';
+
   if (isEarlyCheckOut) {
-    badgeText = 'ቀድሞ ወጥቷል / Early Out';
-    badgeTone = 'bg-slate-100 text-slate-700 border-slate-300';
+    badgeText = 'የለም · ቀድሞ ወጥቷል / Early Out';
+    badgeTone = 'bg-slate-100 text-slate-600 border-slate-300';
+    presenceLabel = 'የለም · ወጥቷል';
+  } else if (isOverdueCheckOut) {
+    badgeText = 'የለም · ቀኑ ካለፈ በኋላ ወጥቷል';
+    badgeTone = 'bg-slate-100 text-slate-600 border-slate-300';
+    presenceLabel = 'የለም · ወጥቷል';
   } else if (isCheckedOut) {
-    badgeText = 'ወጥቷል / Checked Out';
-    badgeTone = 'bg-slate-100 text-slate-700 border-slate-300';
+    badgeText = 'የለም · ወጥቷል / Left';
+    badgeTone = 'bg-slate-100 text-slate-600 border-slate-300';
+    presenceLabel = 'የለም · ወጥቷል';
   } else if (isOverdue) {
-    badgeText = 'ቀኑ አልፏል / Overdue';
-    badgeTone = 'bg-rose-50 text-rose-700 border-rose-200';
+    badgeText = 'መውጫ ቀኑ አልፏል / Overdue';
+    badgeTone = 'bg-rose-50 text-rose-700 border-rose-300';
+    presenceLabel = 'ቀኑ አልፏል (ያልወጣ)';
   } else if (isExtended) {
-    badgeText = `ተራዝሟል (${stayDays ?? ''} ቀን)`;
+    badgeText = `ያለ · ተራዝሟል (${stayDays ?? ''} ቀን)`;
     badgeTone = 'bg-amber-50 text-amber-800 border-amber-200';
+    presenceLabel = 'ያለ (ተራዝሟል)';
   }
 
   return {
@@ -205,12 +226,54 @@ const getGuestStayInfo = (report: any) => {
     expectedCheckOutDate,
     actualCheckOutDate,
     isCheckedOut,
+    isPresent,
     isExtended,
     isOverdue,
+    overdueDays,
+    overdueHours,
+    overdueLabel,
     isEarlyCheckOut,
+    isOverdueCheckOut,
+    presenceLabel,
     badgeText,
     badgeTone,
   };
+};
+
+const toLocalMidnight = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate());
+
+const enumerateCalendarDaysDescending = (
+  startCandidate: Date,
+  endDate: Date,
+  maxDays = 365
+) => {
+  const endMid = toLocalMidnight(endDate);
+  const minAllowed = subDays(endMid, maxDays - 1);
+  const rawStart = toLocalMidnight(startCandidate);
+  const startMid = rawStart.getTime() < minAllowed.getTime() ? minAllowed : rawStart;
+  const effectiveStart = startMid.getTime() > endMid.getTime() ? endMid : startMid;
+
+  const todayKey = format(endMid, 'yyyy-MM-dd');
+  const yesterdayKey = format(subDays(endMid, 1), 'yyyy-MM-dd');
+
+  const days: { dateKey: string; displayDate: string; relativeLabel: string }[] = [];
+  const cursor = new Date(endMid);
+  while (cursor.getTime() >= effectiveStart.getTime()) {
+    const dateKey = format(cursor, 'yyyy-MM-dd');
+    const relativeLabel =
+      dateKey === todayKey
+        ? 'ዛሬ / Today'
+        : dateKey === yesterdayKey
+          ? 'ትናንት / Yesterday'
+          : format(cursor, 'EEEE');
+    days.push({
+      dateKey,
+      displayDate: format(cursor, 'MMM dd, yyyy'),
+      relativeLabel,
+    });
+    cursor.setDate(cursor.getDate() - 1);
+  }
+  return days;
 };
 
 // --- Main Dashboard ---
@@ -245,6 +308,10 @@ export const Dashboard: React.FC = () => {
   const [preRegisteredList, setPreRegisteredList] = useState<any[]>([]);
   const [selectedHotelFolder, setSelectedHotelFolder] = useState<any>(null);
   const [selectedFolderDayFilter, setSelectedFolderDayFilter] = useState<string>('all');
+  const [folderDailyStatusFilter, setFolderDailyStatusFilter] = useState<'all' | 'missed' | 'reported'>('all');
+  const [showAllFolderDays, setShowAllFolderDays] = useState(false);
+  const [currentDayKey, setCurrentDayKey] = useState(() => format(new Date(), 'yyyy-MM-dd'));
+  const [dashboardDailyStatusFilter, setDashboardDailyStatusFilter] = useState<'all' | 'missed' | 'reported'>('all');
   const [selectedHotelCredentials, setSelectedHotelCredentials] = useState<any | null>(null);
   const [copiedPassword, setCopiedPassword] = useState(false);
   const [copiedMessage, setCopiedMessage] = useState(false);
@@ -255,6 +322,12 @@ export const Dashboard: React.FC = () => {
   const [arrivalDateRange, setArrivalDateRange] = useState<DateRangeValue>({ from: '', to: '' });
   const [departureDateRange, setDepartureDateRange] = useState<DateRangeValue>({ from: '', to: '' });
   const [reportStatusFilter, setReportStatusFilter] = useState<'all' | 'wanted' | 'clear' | 'unread'>('all');
+  const [reportPresenceFilter, setReportPresenceFilter] = useState<'all' | 'present' | 'overdue' | 'left'>('all');
+  const [folderPresenceFilter, setFolderPresenceFilter] = useState<'all' | 'present' | 'overdue' | 'left'>('all');
+  const [overviewPresenceFilter, setOverviewPresenceFilter] = useState<'all' | 'present' | 'overdue' | 'left'>('present');
+  const [updatingStayId, setUpdatingStayId] = useState<string | null>(null);
+  const [confirmBulkOverdueScope, setConfirmBulkOverdueScope] = useState<'none' | 'overview' | 'reports' | 'folder'>('none');
+  const [isBulkCheckingOutOverdue, setIsBulkCheckingOutOverdue] = useState(false);
   const [editingPasswordMode, setEditingPasswordMode] = useState(false);
   const [newPasswordInput, setNewPasswordInput] = useState('');
   const [isUpdatingPassword, setIsUpdatingPassword] = useState(false);
@@ -517,8 +590,24 @@ export const Dashboard: React.FC = () => {
     );
   }, [allUsers, profile]);
 
+  useEffect(() => {
+    const syncDayKey = () => {
+      const next = format(new Date(), 'yyyy-MM-dd');
+      setCurrentDayKey((prev) => (prev === next ? prev : next));
+    };
+    const interval = setInterval(syncDayKey, 60000);
+    window.addEventListener('focus', syncDayKey);
+    document.addEventListener('visibilitychange', syncDayKey);
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener('focus', syncDayKey);
+      document.removeEventListener('visibilitychange', syncDayKey);
+    };
+  }, []);
+
   const hotelCompliance = React.useMemo(() => {
-    const todayKey = format(new Date(), 'yyyy-MM-dd');
+    const todayDate = new Date();
+    const todayKey = currentDayKey || format(todayDate, 'yyyy-MM-dd');
     const reportsByUid = new Map<string, any[]>();
     reports.forEach((r) => {
       if (!r.receptionistUid) return;
@@ -534,14 +623,29 @@ export const Dashboard: React.FC = () => {
         .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
 
       let todayCount = 0;
+      let earliestMs = Infinity;
+      if (hotel.createdAt) {
+        const createdMs = new Date(hotel.createdAt).getTime();
+        if (!Number.isNaN(createdMs)) earliestMs = Math.min(earliestMs, createdMs);
+      }
+
       const dayMap = new Map<
         string,
-        { dateKey: string; displayDate: string; count: number; wantedCount: number; reports: any[] }
+        {
+          dateKey: string;
+          displayDate: string;
+          relativeLabel: string;
+          count: number;
+          wantedCount: number;
+          reports: any[];
+          lastSubmittedTime: string;
+        }
       >();
 
       hotelReports.forEach((r) => {
         const parsed = r.createdAt ? new Date(r.createdAt) : null;
         if (!parsed || Number.isNaN(parsed.getTime())) return;
+        earliestMs = Math.min(earliestMs, parsed.getTime());
         const dKey = format(parsed, 'yyyy-MM-dd');
         if (dKey === todayKey) todayCount += 1;
         const existing = dayMap.get(dKey);
@@ -553,26 +657,39 @@ export const Dashboard: React.FC = () => {
           dayMap.set(dKey, {
             dateKey: dKey,
             displayDate: format(parsed, 'MMM dd, yyyy'),
+            relativeLabel: format(parsed, 'EEEE'),
             count: 1,
             wantedCount: r.isWantedMatch ? 1 : 0,
             reports: [r],
+            lastSubmittedTime: format(parsed, 'HH:mm'),
           });
         }
       });
 
-      if (!dayMap.has(todayKey)) {
-        dayMap.set(todayKey, {
-          dateKey: todayKey,
-          displayDate: format(new Date(), 'MMM dd, yyyy'),
+      const startCandidate = Number.isFinite(earliestMs) ? new Date(earliestMs) : subDays(todayDate, 6);
+      const calendarDays = enumerateCalendarDaysDescending(startCandidate, todayDate, 365);
+
+      const dailyLog = calendarDays.map((calDay) => {
+        const existing = dayMap.get(calDay.dateKey);
+        if (existing) {
+          return {
+            ...existing,
+            relativeLabel: calDay.relativeLabel,
+          };
+        }
+        return {
+          dateKey: calDay.dateKey,
+          displayDate: calDay.displayDate,
+          relativeLabel: calDay.relativeLabel,
           count: 0,
           wantedCount: 0,
-          reports: [],
-        });
-      }
+          reports: [] as any[],
+          lastSubmittedTime: '',
+        };
+      });
 
-      const dailyLog = Array.from(dayMap.values()).sort((a, b) =>
-        b.dateKey.localeCompare(a.dateKey)
-      );
+      const reportedDays = dailyLog.filter((d) => d.count > 0);
+      const missedDays = dailyLog.filter((d) => d.count === 0);
 
       return {
         hotel,
@@ -583,6 +700,10 @@ export const Dashboard: React.FC = () => {
         hasReportedToday: todayCount > 0,
         lastReportAt: hotelReports[0]?.createdAt || null,
         dailyLog,
+        reportedDays,
+        missedDays,
+        reportedDaysCount: reportedDays.length,
+        missedDaysCount: missedDays.length,
       };
     });
 
@@ -590,7 +711,46 @@ export const Dashboard: React.FC = () => {
     const reportingToday = entries.filter((e) => e.hasReportedToday);
     const notReportedToday = entries.filter((e) => !e.hasReportedToday);
     return { entries, byUid, reportingToday, notReportedToday, todayKey };
-  }, [scopedRegisteredHotels, reports]);
+  }, [scopedRegisteredHotels, reports, currentDayKey]);
+
+  const guestPresenceSummary = React.useMemo(() => {
+    const presentReports: any[] = [];
+    const overdueReports: any[] = [];
+    const leftReports: any[] = [];
+    const byHotelUid = new Map<string, { present: number; overdue: number; left: number }>();
+
+    reports.forEach((r) => {
+      const stay = getGuestStayInfo(r);
+      const uid = r.receptionistUid || '';
+      const hotelCounts = uid ? byHotelUid.get(uid) || { present: 0, overdue: 0, left: 0 } : null;
+
+      if (stay.isCheckedOut) {
+        leftReports.push(r);
+        if (hotelCounts) hotelCounts.left += 1;
+      } else {
+        presentReports.push(r);
+        if (hotelCounts) hotelCounts.present += 1;
+        if (stay.isOverdue) {
+          overdueReports.push(r);
+          if (hotelCounts) hotelCounts.overdue += 1;
+        }
+      }
+
+      if (uid && hotelCounts) {
+        byHotelUid.set(uid, hotelCounts);
+      }
+    });
+
+    return {
+      presentReports,
+      overdueReports,
+      leftReports,
+      presentCount: presentReports.length,
+      overdueCount: overdueReports.length,
+      leftCount: leftReports.length,
+      byHotelUid,
+    };
+  }, [reports]);
 
   useEffect(() => {
     if (!profile) return;
@@ -1020,10 +1180,18 @@ export const Dashboard: React.FC = () => {
     }
   };
 
+  const canManageReportStay = (report: any) =>
+    Boolean(
+      report?.id &&
+        ((profile?.role === 'receptionist' && report.receptionistUid === user?.uid) ||
+          (profile?.role && profile.role !== 'receptionist'))
+    );
+
   const handleCheckOutGuest = async (report: any) => {
     if (!report?.id) return;
     try {
       setIsUpdatingStay(true);
+      setUpdatingStayId(report.id);
       setStayActionFeedback(null);
       const now = new Date();
       const nowIso = now.toISOString();
@@ -1072,7 +1240,9 @@ export const Dashboard: React.FC = () => {
           ? 'መውጣቱ በስልክዎ ላይ ተመዝግቧል — ኢንተርኔት ሲገኝ በራሱ ይላካል። / Checked out offline, will sync on reconnect.'
           : checkOutType === 'early'
             ? 'እንግዳው ከተባለው ቀን ቀድሞ እንደወጣ ተመዝግቧል! / Guest marked as checked out early.'
-            : 'እንግዳው እንደወጣ ተመዝግቧል! / Guest marked as checked out.',
+            : checkOutType === 'overdue'
+              ? 'መውጫ ቀኑ ያለፈበት እንግዳ እንደወጣ ተመዝግቧል! / Overdue guest marked as checked out.'
+              : 'እንግዳው እንደወጣ ተመዝግቧል! / Guest marked as checked out.',
       });
     } catch (err) {
       console.error('Check-out update failed:', err);
@@ -1082,6 +1252,119 @@ export const Dashboard: React.FC = () => {
       });
     } finally {
       setIsUpdatingStay(false);
+      setUpdatingStayId(null);
+    }
+  };
+
+  const handleReactivateGuest = async (report: any) => {
+    if (!report?.id) return;
+    try {
+      setIsUpdatingStay(true);
+      setUpdatingStayId(report.id);
+      setStayActionFeedback(null);
+      const nowIso = new Date().toISOString();
+      const updatePromise = updateDoc(doc(db, 'reports', report.id), {
+        stayStatus: 'active',
+        actualCheckOutAt: deleteField(),
+        checkOutType: deleteField(),
+        stayUpdatedAt: nowIso,
+      });
+
+      let queuedOffline = typeof navigator !== 'undefined' && !navigator.onLine;
+      if (!queuedOffline) {
+        const res = await Promise.race([
+          updatePromise.then(() => 'synced' as const),
+          new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 2000))
+        ]);
+        if (res === 'timeout') {
+          queuedOffline = true;
+          updatePromise.catch((e) => console.error('Deferred reactivate sync error:', e));
+        }
+      } else {
+        updatePromise.catch((e) => console.error('Offline reactivate sync error:', e));
+      }
+
+      setSelectedReport((prev: any) => {
+        if (prev?.id !== report.id) return prev;
+        const copy = { ...prev, stayStatus: 'active', stayUpdatedAt: nowIso };
+        delete copy.actualCheckOutAt;
+        delete copy.checkOutType;
+        return copy;
+      });
+      setStayActionFeedback({
+        type: 'success',
+        text: queuedOffline
+          ? 'እንግዳው በስልክዎ ላይ እንደ አክቲቭ ተመልሷል — ኢንተርኔት ሲገኝ ይላካል።'
+          : 'እንግዳው ሆቴሉ ውስጥ እንዳለ (Active) ተመዝግቧል! / Guest marked as present in hotel.',
+      });
+    } catch (err) {
+      console.error('Reactivate stay failed:', err);
+      setStayActionFeedback({
+        type: 'error',
+        text: 'ሁኔታውን መመለስ አልተቻለም። እባክዎ ደግመው ይሞክሩ።',
+      });
+    } finally {
+      setIsUpdatingStay(false);
+      setUpdatingStayId(null);
+    }
+  };
+
+  const handleCheckOutAllOverdue = async (targetReports: any[]) => {
+    const overdueList = targetReports.filter((r) => getGuestStayInfo(r).isOverdue && r.id);
+    if (overdueList.length === 0) {
+      setConfirmBulkOverdueScope('none');
+      return;
+    }
+
+    try {
+      setIsBulkCheckingOutOverdue(true);
+      const nowIso = new Date().toISOString();
+      const chunks: any[][] = [];
+      for (let i = 0; i < overdueList.length; i += 400) {
+        chunks.push(overdueList.slice(i, i + 400));
+      }
+
+      let queuedOffline = typeof navigator !== 'undefined' && !navigator.onLine;
+      for (const chunk of chunks) {
+        const batch = writeBatch(db);
+        chunk.forEach((r) => {
+          batch.update(doc(db, 'reports', r.id), {
+            stayStatus: 'checked_out',
+            actualCheckOutAt: nowIso,
+            checkOutType: 'overdue',
+            stayUpdatedAt: nowIso,
+          });
+        });
+        const commitPromise = batch.commit();
+        if (!queuedOffline) {
+          const res = await Promise.race([
+            commitPromise.then(() => 'synced' as const),
+            new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 2500))
+          ]);
+          if (res === 'timeout') {
+            queuedOffline = true;
+            commitPromise.catch((e) => console.error('Deferred bulk checkout error:', e));
+          }
+        } else {
+          commitPromise.catch((e) => console.error('Offline bulk checkout error:', e));
+        }
+      }
+
+      setConfirmBulkOverdueScope('none');
+      setStayActionFeedback({
+        type: 'success',
+        text: queuedOffline
+          ? `መውጫ ቀናቸው ያለፈባቸው ${overdueList.length} እንግዶች በስልክዎ ላይ እንደወጡ ተመዝግበዋል! / Marked ${overdueList.length} overdue guests left offline.`
+          : `መውጫ ቀናቸው ያለፈባቸው ${overdueList.length} እንግዶች ሁሉ እንደወጡ ተመዝግበዋል! / Marked ${overdueList.length} overdue guests as checked out.`,
+      });
+    } catch (err) {
+      console.error('Bulk overdue checkout failed:', err);
+      setStayActionFeedback({
+        type: 'error',
+        text: 'ጊዜያቸው ያለፈባቸውን በአንድነት መዝጋት አልተቻለም። እባክዎ ደግመው ይሞክሩ።',
+      });
+    } finally {
+      setIsBulkCheckingOutOverdue(false);
     }
   };
 
@@ -1131,35 +1414,33 @@ export const Dashboard: React.FC = () => {
 
     const periodTotalEntries = chartData.reduce((sum, d) => sum + d.entries, 0);
     const dailyAverage = (periodTotalEntries / daysCount).toFixed(1);
-    const todayKey = format(new Date(), 'yyyy-MM-dd');
+    const todayDate = new Date();
+    const todayKey = currentDayKey || format(todayDate, 'yyyy-MM-dd');
     const todayEntries = reportsByDay.get(todayKey)?.total || 0;
     const peakDay = chartData.reduce(
       (max, curr) => (curr.entries > max.entries ? curr : max),
       chartData[0] || { name: '-', entries: 0, fullDate: '-' }
     );
-    const yesterdayDate = new Date();
-    yesterdayDate.setDate(yesterdayDate.getDate() - 1);
-    const yesterdayKey = format(yesterdayDate, 'yyyy-MM-dd');
 
-    // Collect & group all submitted reports day-by-day (newest day first)
+    // Collect & group all submitted reports day-by-day, then enumerate EVERY continuous calendar day
     const dailyGroupsMap = new Map<
       string,
       {
-        dateKey: string;
-        displayDate: string;
-        relativeLabel: string;
         total: number;
         wantedCount: number;
         unreadCount: number;
         hotels: Set<string>;
+        hotelUids: Set<string>;
         latestTime: string;
       }
     >();
 
+    let overviewEarliestMs = Infinity;
     reports.forEach((r) => {
       if (!r.createdAt) return;
       const parsed = new Date(r.createdAt);
       if (Number.isNaN(parsed.getTime())) return;
+      overviewEarliestMs = Math.min(overviewEarliestMs, parsed.getTime());
       const key = format(parsed, 'yyyy-MM-dd');
       const timeStr = format(parsed, 'HH:mm');
       const existing = dailyGroupsMap.get(key);
@@ -1168,36 +1449,107 @@ export const Dashboard: React.FC = () => {
         if (r.isWantedMatch) existing.wantedCount += 1;
         if (!r.isReadByPolice) existing.unreadCount += 1;
         if (r.hotelName) existing.hotels.add(r.hotelName);
+        if (r.receptionistUid) existing.hotelUids.add(r.receptionistUid);
       } else {
-        const relativeLabel =
-          key === todayKey
-            ? 'ዛሬ / Today'
-            : key === yesterdayKey
-              ? 'ትናንት / Yesterday'
-              : format(parsed, 'EEEE');
         dailyGroupsMap.set(key, {
-          dateKey: key,
-          displayDate: format(parsed, 'MMM dd, yyyy'),
-          relativeLabel,
           total: 1,
           wantedCount: r.isWantedMatch ? 1 : 0,
           unreadCount: !r.isReadByPolice ? 1 : 0,
           hotels: new Set(r.hotelName ? [r.hotelName] : []),
+          hotelUids: new Set(r.receptionistUid ? [r.receptionistUid] : []),
           latestTime: timeStr,
         });
       }
     });
 
-    const dailyCollectedList = Array.from(dailyGroupsMap.values())
-      .sort((a, b) => b.dateKey.localeCompare(a.dateKey))
-      .map((item) => ({
-        ...item,
-        hotelsCount: item.hotels.size,
-      }));
+    scopedRegisteredHotels.forEach((h) => {
+      if (!h.createdAt) return;
+      const ms = new Date(h.createdAt).getTime();
+      if (!Number.isNaN(ms)) overviewEarliestMs = Math.min(overviewEarliestMs, ms);
+    });
+    if (profile?.role === 'receptionist' && profile?.createdAt) {
+      const ms = new Date(profile.createdAt).getTime();
+      if (!Number.isNaN(ms)) overviewEarliestMs = Math.min(overviewEarliestMs, ms);
+    }
+
+    const overviewStartDate = Number.isFinite(overviewEarliestMs)
+      ? new Date(overviewEarliestMs)
+      : subDays(todayDate, 6);
+    const allCalendarDays = enumerateCalendarDaysDescending(overviewStartDate, todayDate, 365);
+
+    const dailyCollectedList = allCalendarDays.map((calDay) => {
+      const group = dailyGroupsMap.get(calDay.dateKey);
+      const total = group?.total || 0;
+      const wantedCount = group?.wantedCount || 0;
+      const unreadCount = group?.unreadCount || 0;
+      const hotelsCount = group?.hotels.size || 0;
+      const latestTime = group?.latestTime || '—';
+
+      let missedHotelsCount = 0;
+      let missedHotelNames: string[] = [];
+      let expectedHotelsCount = 1;
+
+      if (profile?.role !== 'receptionist') {
+        const [yy, mm, dd] = calDay.dateKey.split('-').map(Number);
+        const dayEndMs = new Date(yy, mm - 1, dd, 23, 59, 59, 999).getTime();
+        const expectedHotels = scopedRegisteredHotels.filter((h) => {
+          if (!h.createdAt) return true;
+          const ms = new Date(h.createdAt).getTime();
+          return Number.isNaN(ms) || ms <= dayEndMs;
+        });
+        expectedHotelsCount = expectedHotels.length;
+        const missedHotels = expectedHotels.filter(
+          (h) => !group?.hotelUids.has(h.uid || h.id)
+        );
+        missedHotelsCount = missedHotels.length;
+        missedHotelNames = missedHotels.map((h) => h.hotelName || h.fullName || 'Unnamed');
+      } else {
+        missedHotelsCount = total === 0 ? 1 : 0;
+      }
+
+      const dayStatus: 'reported' | 'partial' | 'missed' =
+        total === 0
+          ? 'missed'
+          : profile?.role !== 'receptionist' && missedHotelsCount > 0
+            ? 'partial'
+            : 'reported';
+
+      return {
+        dateKey: calDay.dateKey,
+        displayDate: calDay.displayDate,
+        relativeLabel: calDay.relativeLabel,
+        total,
+        wantedCount,
+        unreadCount,
+        hotelsCount,
+        latestTime,
+        expectedHotelsCount,
+        missedHotelsCount,
+        missedHotelNames,
+        dayStatus,
+      };
+    });
+
+    const reportedCalendarDaysCount = dailyCollectedList.filter((d) => d.total > 0).length;
+    const missedCalendarDaysCount = dailyCollectedList.filter((d) =>
+      profile?.role !== 'receptionist'
+        ? d.total === 0 || d.missedHotelsCount > 0
+        : d.total === 0
+    ).length;
+
+    const filteredDailyCollectedList = dailyCollectedList.filter((d) => {
+      if (dashboardDailyStatusFilter === 'reported') return d.total > 0;
+      if (dashboardDailyStatusFilter === 'missed') {
+        return profile?.role !== 'receptionist'
+          ? d.total === 0 || d.missedHotelsCount > 0
+          : d.total === 0;
+      }
+      return true;
+    });
 
     const visibleDailyList = showAllDashboardDays
-      ? dailyCollectedList
-      : dailyCollectedList.slice(0, 7);
+      ? filteredDailyCollectedList
+      : filteredDailyCollectedList.slice(0, 10);
 
     const activeDayKey =
       selectedDashboardDay === 'today' ? todayKey : selectedDashboardDay;
@@ -1223,12 +1575,26 @@ export const Dashboard: React.FC = () => {
 
     return (
       <div className="space-y-6">
-        <div className="grid grid-cols-2 lg:grid-cols-4 xl:grid-cols-5 gap-3 sm:gap-4">
+        <div className="grid grid-cols-2 lg:grid-cols-4 xl:grid-cols-6 gap-3 sm:gap-4">
           <StatCard 
             label="Total Reports / ጠቅላላ ሪፖርቶች" 
             value={<span className="tabular-nums">{reports.length}</span>} 
             icon={FileText} 
             color="bg-blue-600" 
+          />
+          <StatCard 
+            label="In Hotel Now / ሆቴሉ ውስጥ ያሉ" 
+            value={<span className="tabular-nums text-emerald-700">{guestPresenceSummary.presentCount}</span>} 
+            subtext={`የወጡ / Left: ${guestPresenceSummary.leftCount}`}
+            icon={UserCheck} 
+            color="bg-emerald-600" 
+          />
+          <StatCard 
+            label="Expired Stay / ቀኑ ያለፈባቸው" 
+            value={<span className={cn("tabular-nums", guestPresenceSummary.overdueCount > 0 ? "text-rose-700" : "text-slate-900")}>{guestPresenceSummary.overdueCount}</span>} 
+            subtext={guestPresenceSummary.overdueCount > 0 ? 'እርምጃ ያስፈልጋል' : 'ሁሉም በጊዜው ነው'}
+            icon={Clock} 
+            color={guestPresenceSummary.overdueCount > 0 ? "bg-rose-600" : "bg-slate-700"} 
           />
           {profile?.role !== 'receptionist' && (
             <>
@@ -1236,7 +1602,7 @@ export const Dashboard: React.FC = () => {
                 label="Registered Hotels / የተመዘገቡ ሆቴሎች" 
                 value={<span className="tabular-nums">{scopedRegisteredHotels.length}</span>} 
                 icon={Hotel} 
-                color="bg-emerald-600" 
+                color="bg-teal-600" 
               />
               <StatCard 
                 label="Not Reported Today / ዛሬ ያልላኩ" 
@@ -1266,6 +1632,230 @@ export const Dashboard: React.FC = () => {
               />
             </>
           )}
+        </div>
+
+        {/* Guest Presence Tracker: Present in Hotel vs Overdue vs Checked Out */}
+        <div className="bg-white rounded-3xl border border-slate-200/90 shadow-sm overflow-hidden">
+          <div className="p-4 sm:p-6 border-b border-slate-100 flex flex-col lg:flex-row lg:items-center justify-between gap-3 bg-slate-50/70">
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <UserCheck className="w-5 h-5 text-emerald-600 shrink-0" />
+                <h3 className="text-base sm:text-lg font-black text-slate-900 tracking-tight">
+                  የእንግዶች መገኘት ክትትል / Guest Presence (ያሉ vs የወጡ)
+                </h3>
+                <span className="px-2.5 py-0.5 bg-emerald-100 text-emerald-800 text-xs font-extrabold rounded-full tabular-nums">
+                  ያሉ: {guestPresenceSummary.presentCount}
+                </span>
+                {guestPresenceSummary.overdueCount > 0 && (
+                  <span className="px-2.5 py-0.5 bg-rose-600 text-white text-xs font-extrabold rounded-full tabular-nums">
+                    ቀኑ ያለፈባቸው: {guestPresenceSummary.overdueCount}
+                  </span>
+                )}
+                <span className="px-2.5 py-0.5 bg-slate-200 text-slate-800 text-xs font-extrabold rounded-full tabular-nums">
+                  የወጡ (የሌሉ): {guestPresenceSummary.leftCount}
+                </span>
+              </div>
+              <p className="text-xs text-slate-500 font-medium mt-0.5">
+                ሆቴሉ ውስጥ ያሉትንና የወጡትን በግልጽ ይለዩ፤ የመውጫ ቀናቸው ያለፈባቸውን ወይም የወጡ እንግዶችን በአንድ ንኪ «ወጥቷል» ብለው ይዝጉ
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+              {(
+                [
+                  { id: 'present', label: `ሆቴሉ ውስጥ ያሉ (${guestPresenceSummary.presentCount})` },
+                  { id: 'overdue', label: `ቀኑ ያለፈባቸው (${guestPresenceSummary.overdueCount})` },
+                  { id: 'left', label: `የወጡ / የሌሉ (${guestPresenceSummary.leftCount})` },
+                  { id: 'all', label: `ሁሉም (${reports.length})` },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setOverviewPresenceFilter(tab.id)}
+                  className={cn(
+                    'px-3 py-1.5 rounded-xl text-xs font-bold border transition cursor-pointer tabular-nums',
+                    overviewPresenceFilter === tab.id
+                      ? tab.id === 'overdue'
+                        ? 'bg-rose-600 text-white border-rose-600'
+                        : tab.id === 'present'
+                          ? 'bg-emerald-600 text-white border-emerald-600'
+                          : 'bg-slate-900 text-white border-slate-900'
+                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+                  )}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {guestPresenceSummary.overdueCount > 0 && (
+            <div className="px-4 sm:px-6 py-3 bg-rose-50 border-b border-rose-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <div className="flex items-start gap-2.5 text-xs text-rose-900">
+                <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                <div>
+                  <p className="font-extrabold">
+                    መውጫ ቀናቸው ተሞልቶ ያለፈባቸው {guestPresenceSummary.overdueCount} እንግዶች አሉ!
+                  </p>
+                  <p className="text-[11px] text-rose-700 font-medium">
+                    ከሆቴሉ ወጥተው ከሆነ «ወጥቷል / Mark Left» ይጫኑ፤ አሁንም የሚቆዩ ከሆነ ክሊክ አድርገው ቀን ያራዝሙ።
+                  </p>
+                </div>
+              </div>
+              {confirmBulkOverdueScope === 'overview' ? (
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={isBulkCheckingOutOverdue}
+                    onClick={() => handleCheckOutAllOverdue(reports)}
+                    className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-extrabold transition disabled:opacity-50 cursor-pointer"
+                  >
+                    {isBulkCheckingOutOverdue ? 'በመዝጋት ላይ...' : `አረጋግጥ (${guestPresenceSummary.overdueCount}ቱን እንደወጡ መዝግብ)`}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isBulkCheckingOutOverdue}
+                    onClick={() => setConfirmBulkOverdueScope('none')}
+                    className="px-2.5 py-1.5 rounded-xl bg-white border border-slate-300 text-slate-700 text-xs font-bold cursor-pointer"
+                  >
+                    ተው / Cancel
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmBulkOverdueScope('overview')}
+                  className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-extrabold transition whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  ሁሉንም ጊዜያቸው ያለፈባቸውን እንደወጡ መዝግብ ({guestPresenceSummary.overdueCount})
+                </button>
+              )}
+            </div>
+          )}
+
+          {stayActionFeedback && activeTab === 'overview' && (
+            <div
+              className={cn(
+                'mx-4 sm:mx-6 mt-3 p-3 rounded-xl border text-xs font-semibold flex items-center justify-between gap-2',
+                stayActionFeedback.type === 'success'
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                  : 'bg-rose-50 border-rose-200 text-rose-800'
+              )}
+            >
+              <span>{stayActionFeedback.text}</span>
+              <button type="button" onClick={() => setStayActionFeedback(null)} className="text-slate-400 hover:text-slate-700 cursor-pointer">
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          {(() => {
+            const list =
+              overviewPresenceFilter === 'present'
+                ? guestPresenceSummary.presentReports
+                : overviewPresenceFilter === 'overdue'
+                  ? guestPresenceSummary.overdueReports
+                  : overviewPresenceFilter === 'left'
+                    ? guestPresenceSummary.leftReports
+                    : reports;
+
+            if (list.length === 0) {
+              return (
+                <div className="p-6 text-center text-xs text-slate-400 font-semibold">
+                  በዚህ ምርጫ ውስጥ እንግዳ የለም / No guests in this status filter.
+                </div>
+              );
+            }
+
+            return (
+              <div className="p-4 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3 max-h-[360px] overflow-y-auto custom-scrollbar">
+                {list.slice(0, 24).map((report) => {
+                  const stay = getGuestStayInfo(report);
+                  const isBusy = updatingStayId === report.id;
+                  return (
+                    <div
+                      key={report.id}
+                      onClick={() => {
+                        setStayActionFeedback(null);
+                        setSelectedReport(report);
+                        if (profile?.role !== 'receptionist') markAsRead(report.id);
+                      }}
+                      className={cn(
+                        'p-3.5 rounded-2xl border transition flex flex-col justify-between gap-2.5 cursor-pointer',
+                        stay.isCheckedOut
+                          ? 'bg-slate-50/70 border-slate-200 hover:border-slate-300'
+                          : stay.isOverdue
+                            ? 'bg-rose-50/60 border-rose-300 hover:border-rose-400'
+                            : 'bg-emerald-50/35 border-emerald-200 hover:border-emerald-400'
+                      )}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            <span
+                              className={cn(
+                                'w-2 h-2 rounded-full shrink-0',
+                                stay.isCheckedOut
+                                  ? 'bg-slate-400'
+                                  : stay.isOverdue
+                                    ? 'bg-rose-600 animate-pulse'
+                                    : 'bg-emerald-500'
+                              )}
+                            />
+                            <p className="text-xs font-extrabold text-slate-900 truncate">{report.guestName}</p>
+                          </div>
+                          <p className="text-[11px] text-slate-600 truncate mt-0.5">
+                            {report.hotelName} {report.roomNumber ? `· ክፍል ${report.roomNumber}` : ''}
+                          </p>
+                          <p className="text-[11px] text-slate-500 tabular-nums mt-0.5">
+                            {stay.actualCheckOutDate
+                              ? `የወጡበት: ${format(stay.actualCheckOutDate, 'MMM dd, HH:mm')}`
+                              : stay.expectedCheckOutDate
+                                ? `መውጫ: ${format(stay.expectedCheckOutDate, 'MMM dd, yyyy')}${stay.overdueLabel ? ` (${stay.overdueLabel})` : ''}`
+                                : `ገብቷል: ${format(new Date(report.createdAt), 'MMM dd')}`}
+                          </p>
+                        </div>
+                        <span className={cn('px-2 py-0.5 rounded-md border text-[10px] font-extrabold whitespace-nowrap shrink-0', stay.badgeTone)}>
+                          {stay.presenceLabel}
+                        </span>
+                      </div>
+
+                      {canManageReportStay(report) && (
+                        <div className="flex items-center justify-end gap-1.5 pt-1 border-t border-slate-200/70" onClick={(e) => e.stopPropagation()}>
+                          {!stay.isCheckedOut ? (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => handleCheckOutGuest(report)}
+                              className={cn(
+                                'px-2.5 py-1 rounded-lg text-[11px] font-extrabold text-white transition flex items-center gap-1 cursor-pointer disabled:opacity-50',
+                                stay.isOverdue
+                                  ? 'bg-rose-600 hover:bg-rose-700'
+                                  : 'bg-slate-900 hover:bg-slate-800'
+                              )}
+                            >
+                              <LogOut className="w-3 h-3" />
+                              {isBusy ? 'በመዝጋት ላይ...' : 'ወጥቷል / Mark Left'}
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => handleReactivateGuest(report)}
+                              className="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-white hover:bg-emerald-50 text-emerald-800 border border-emerald-200 transition cursor-pointer disabled:opacity-50"
+                            >
+                              {isBusy ? '...' : 'ሆቴሉ ውስጥ አለ / Re-activate'}
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            );
+          })()}
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
@@ -1571,6 +2161,8 @@ export const Dashboard: React.FC = () => {
                       onClick={() => {
                         setSelectedHotelFolder(entry.hotel);
                         setSelectedFolderDayFilter('all');
+                        setFolderDailyStatusFilter('all');
+                        setShowAllFolderDays(false);
                         setActiveTab('hotels');
                       }}
                       className={cn(
@@ -1598,9 +2190,20 @@ export const Dashboard: React.FC = () => {
                           <p className="text-[11px] text-slate-600 truncate">
                             {formatAddressSummary(entry.hotel.hotelAddress)}
                           </p>
-                          <p className="text-[11px] text-slate-500 tabular-nums mt-0.5">
-                            {entry.hotel.phoneNumber || 'ስልክ የለም'} · ጠቅላላ {entry.totalCount}
+                          <p className="text-[11px] text-slate-600 tabular-nums mt-0.5">
+                            <span className="text-emerald-700 font-bold">የላኩበት: {entry.reportedDaysCount} ቀን</span>
+                            {' · '}
+                            <span className={cn('font-bold', entry.missedDaysCount > 0 ? 'text-rose-700' : 'text-slate-500')}>
+                              ያልላኩበት: {entry.missedDaysCount} ቀን
+                            </span>
+                            {' · '}ጠቅላላ {entry.totalCount}
                           </p>
+                          {entry.missedDaysCount > 0 && (
+                            <p className="text-[10px] text-rose-700 font-semibold truncate mt-0.5 tabular-nums">
+                              ያልላኩባቸው ቀናት: {entry.missedDays.slice(0, 2).map((d) => d.dateKey).join(', ')}
+                              {entry.missedDaysCount > 2 ? ` (+${entry.missedDaysCount - 2})` : ''}
+                            </p>
+                          )}
                         </div>
                       </div>
                       <span
@@ -1623,24 +2226,66 @@ export const Dashboard: React.FC = () => {
           </div>
         )}
 
-        {/* Daily Collected Reports Section on Dashboard */}
+        {/* Daily Collected Reports Section on Dashboard (Every Single Day: Reported & Not Reported) */}
         <div className="bg-white rounded-3xl border border-slate-200/90 shadow-sm overflow-hidden">
-          <div className="p-4 sm:p-6 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-slate-50/60">
+          <div className="p-4 sm:p-6 border-b border-slate-100 flex flex-col lg:flex-row lg:items-center justify-between gap-3 bg-slate-50/60">
             <div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <Calendar className="w-5 h-5 text-amber-600 shrink-0" />
                 <h3 className="text-base sm:text-lg font-black text-slate-900 tracking-tight">
-                  በየቀኑ የተሰበሰቡ ሪፖርቶች / Daily Collected Reports
+                  በየቀኑ የተላኩና ያልተላኩ ሪፖርቶች / Daily Reported & Missed Dates
                 </h3>
               </div>
               <p className="text-xs text-slate-500 font-medium mt-0.5">
-                የእያንዳንዱን ቀን የተሰበሰቡ ሪፖርቶች ለማየት ቀኑን ይንኩ (Click any date row to view that day&apos;s live reports)
+                በየቀኑ (ዛሬንና የሚቀጥሉትን ቀናት ጨምሮ) ሪፖርት የተላከበትና ያልተላከበት ቀን በግልጽ ይታያል — ቀኑን በመንካት ዝርዝሩን ይመልከቱ
               </p>
             </div>
-            <div className="flex items-center gap-2 flex-wrap shrink-0">
-              <span className="px-3 py-1.5 bg-amber-50 border border-amber-200 text-amber-900 rounded-xl text-xs font-extrabold tabular-nums">
-                {dailyCollectedList.length} Days / ቀናት
-              </span>
+            <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setDashboardDailyStatusFilter('all');
+                  setShowAllDashboardDays(false);
+                }}
+                className={cn(
+                  'px-3 py-1.5 rounded-xl text-xs font-extrabold border transition cursor-pointer tabular-nums',
+                  dashboardDailyStatusFilter === 'all'
+                    ? 'bg-slate-900 text-white border-slate-900'
+                    : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+                )}
+              >
+                ሁሉም ቀናት ({dailyCollectedList.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setDashboardDailyStatusFilter('reported');
+                  setShowAllDashboardDays(false);
+                }}
+                className={cn(
+                  'px-3 py-1.5 rounded-xl text-xs font-extrabold border transition cursor-pointer tabular-nums',
+                  dashboardDailyStatusFilter === 'reported'
+                    ? 'bg-emerald-600 text-white border-emerald-600'
+                    : 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+                )}
+              >
+                የላኩበት ቀን ({reportedCalendarDaysCount})
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setDashboardDailyStatusFilter('missed');
+                  setShowAllDashboardDays(false);
+                }}
+                className={cn(
+                  'px-3 py-1.5 rounded-xl text-xs font-extrabold border transition cursor-pointer tabular-nums',
+                  dashboardDailyStatusFilter === 'missed'
+                    ? 'bg-rose-600 text-white border-rose-600'
+                    : 'bg-rose-50 text-rose-800 border-rose-200 hover:bg-rose-100'
+                )}
+              >
+                ያልላኩበት ቀን ({missedCalendarDaysCount})
+              </button>
               {selectedDashboardDay !== 'all' && (
                 <button
                   type="button"
@@ -1648,17 +2293,19 @@ export const Dashboard: React.FC = () => {
                     setSelectedDashboardDay('all');
                     setShowAllLiveRows(false);
                   }}
-                  className="px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold transition whitespace-nowrap shrink-0"
+                  className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-bold transition whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  All Days / ሁሉም ቀናት
+                  All Live / ሁሉንም ሪፖርት
                 </button>
               )}
             </div>
           </div>
 
-          {dailyCollectedList.length === 0 ? (
-            <div className="p-8 text-center text-xs text-slate-400 font-semibold">
-              እስካሁን የተላከ ሪፖርት የለም / No daily reports collected yet.
+          {filteredDailyCollectedList.length === 0 ? (
+            <div className="p-8 text-center text-xs text-slate-500 font-semibold">
+              {dashboardDailyStatusFilter === 'missed'
+                ? 'በተመዘገቡት ቀናት ሁሉ ሪፖርት ተልኳል / No missed reporting dates found!'
+                : 'በዚህ ምርጫ ውስጥ የተገኘ ቀን የለም / No matching dates found.'}
             </div>
           ) : (
             <>
@@ -1666,6 +2313,7 @@ export const Dashboard: React.FC = () => {
               <div className="md:hidden divide-y divide-slate-100">
                 {visibleDailyList.map((day) => {
                   const isSelected = activeDayKey === day.dateKey;
+                  const isZero = day.total === 0;
                   return (
                     <button
                       key={day.dateKey}
@@ -1675,33 +2323,60 @@ export const Dashboard: React.FC = () => {
                         setShowAllLiveRows(false);
                       }}
                       className={cn(
-                        "w-full p-4 text-left flex items-center justify-between gap-3 transition",
-                        isSelected ? "bg-amber-50/90 border-l-4 border-l-amber-600" : "hover:bg-slate-50"
+                        'w-full p-4 text-left flex items-start justify-between gap-3 transition',
+                        isSelected
+                          ? 'bg-amber-50/90 border-l-4 border-l-amber-600'
+                          : isZero
+                            ? 'bg-rose-50/40 hover:bg-rose-50/75 border-l-4 border-l-rose-500'
+                            : 'hover:bg-slate-50'
                       )}
                     >
                       <div className="min-w-0">
-                        <div className="flex items-center gap-2">
-                          <span className="font-extrabold text-sm text-slate-900 tabular-nums">{day.displayDate}</span>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-extrabold text-sm text-slate-900 tabular-nums">
+                            {day.dateKey} · {day.displayDate}
+                          </span>
                           <span className={cn(
-                            "text-[10px] font-bold px-2 py-0.5 rounded-md",
-                            day.dateKey === todayKey ? "bg-emerald-100 text-emerald-800" : "bg-slate-100 text-slate-600"
+                            'text-[10px] font-bold px-2 py-0.5 rounded-md',
+                            day.dateKey === todayKey ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-600'
                           )}>
                             {day.relativeLabel}
                           </span>
                         </div>
-                        <p className="text-xs text-slate-500 font-medium mt-1 tabular-nums">
-                          {day.hotelsCount} ሆቴሎች · Last: {day.latestTime}
+                        <p className="text-xs font-semibold mt-1 tabular-nums">
+                          {isZero ? (
+                            <span className="text-rose-700">✗ ሪፖርት ያልተላከበት ቀን (0 ሪፖርት)</span>
+                          ) : (
+                            <span className="text-slate-600">
+                              ✓ የላኩበት ቀን · {day.hotelsCount} ሆቴሎች · Last: {day.latestTime}
+                            </span>
+                          )}
                         </p>
+                        {profile?.role !== 'receptionist' && day.missedHotelsCount > 0 && (
+                          <p className="text-[11px] text-rose-700 font-semibold mt-0.5 line-clamp-2">
+                            ያልላኩ ({day.missedHotelsCount}): {day.missedHotelNames.slice(0, 3).join('፣ ')}
+                            {day.missedHotelsCount > 3 ? ` እና ${day.missedHotelsCount - 3} ሌሎች` : ''}
+                          </p>
+                        )}
                       </div>
-                      <div className="flex items-center gap-2 shrink-0">
+                      <div className="flex flex-col items-end gap-1.5 shrink-0">
+                        <span
+                          className={cn(
+                            'px-2.5 py-1 text-xs font-black rounded-xl tabular-nums',
+                            isZero
+                              ? 'bg-rose-600 text-white'
+                              : day.dayStatus === 'partial'
+                                ? 'bg-amber-600 text-white'
+                                : 'bg-emerald-600 text-white'
+                          )}
+                        >
+                          {isZero ? 'ያልላኩበት (0)' : `${day.total} ሪፖርት`}
+                        </span>
                         {profile?.role !== 'receptionist' && day.wantedCount > 0 && (
                           <span className="px-2 py-0.5 bg-rose-100 text-rose-700 text-[10px] font-black rounded-md tabular-nums">
                             {day.wantedCount} Wanted
                           </span>
                         )}
-                        <span className="px-2.5 py-1 bg-slate-900 text-white text-xs font-black rounded-xl tabular-nums">
-                          {day.total} ሪፖርቶች
-                        </span>
                       </div>
                     </button>
                   );
@@ -1714,17 +2389,18 @@ export const Dashboard: React.FC = () => {
                   <thead>
                     <tr className="bg-slate-900 text-slate-200 text-xs font-extrabold uppercase tracking-wider">
                       <th className="px-6 py-3.5">Date / ቀን</th>
-                      <th className="px-6 py-3.5">Collected Reports / የተሰበሰቡ ሪፖርቶች</th>
-                      <th className="px-6 py-3.5">Hotels / ሆቴሎች</th>
-                      {profile?.role !== 'receptionist' && (
-                        <th className="px-6 py-3.5">Alerts / ማስጠንቀቂያ</th>
-                      )}
+                      <th className="px-6 py-3.5">Reporting Status / የቀኑ ሁኔታ</th>
+                      <th className="px-6 py-3.5">Collected / የተላከ ብዛት</th>
+                      <th className="px-6 py-3.5">
+                        {profile?.role !== 'receptionist' ? 'Missed Hotels / ያልላኩ አልጋ ቤቶች' : 'Notes / መግለጫ'}
+                      </th>
                       <th className="px-6 py-3.5 text-right">Action / ተግባር</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 text-sm">
                     {visibleDailyList.map((day) => {
                       const isSelected = activeDayKey === day.dateKey;
+                      const isZero = day.total === 0;
                       return (
                         <tr
                           key={day.dateKey}
@@ -1733,59 +2409,95 @@ export const Dashboard: React.FC = () => {
                             setShowAllLiveRows(false);
                           }}
                           className={cn(
-                            "cursor-pointer transition duration-150",
-                            isSelected ? "bg-amber-50 hover:bg-amber-100/70" : "hover:bg-slate-50"
+                            'cursor-pointer transition duration-150',
+                            isSelected
+                              ? 'bg-amber-50 hover:bg-amber-100/70'
+                              : isZero
+                                ? 'bg-rose-50/40 hover:bg-rose-50/80'
+                                : 'hover:bg-slate-50'
                           )}
                         >
                           <td className="px-6 py-3.5">
                             <div className="flex items-center gap-2.5">
                               <span className={cn(
-                                "w-2.5 h-2.5 rounded-full shrink-0",
-                                isSelected ? "bg-amber-600" : day.dateKey === todayKey ? "bg-emerald-500" : "bg-slate-300"
+                                'w-2.5 h-2.5 rounded-full shrink-0',
+                                isSelected
+                                  ? 'bg-amber-600'
+                                  : isZero
+                                    ? 'bg-rose-600'
+                                    : day.dateKey === todayKey
+                                      ? 'bg-emerald-500'
+                                      : 'bg-emerald-400'
                               )} />
-                              <span className="font-extrabold text-slate-900 tabular-nums">{day.displayDate}</span>
-                              <span className={cn(
-                                "text-[11px] font-bold px-2 py-0.5 rounded-md",
-                                day.dateKey === todayKey ? "bg-emerald-100 text-emerald-800" : "bg-slate-100 text-slate-600"
-                              )}>
-                                {day.relativeLabel}
-                              </span>
+                              <div>
+                                <div className="flex items-center gap-2">
+                                  <span className="font-extrabold text-slate-900 tabular-nums">{day.dateKey}</span>
+                                  <span className="text-xs text-slate-500 tabular-nums">({day.displayDate})</span>
+                                  <span className={cn(
+                                    'text-[11px] font-bold px-2 py-0.5 rounded-md',
+                                    day.dateKey === todayKey ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-600'
+                                  )}>
+                                    {day.relativeLabel}
+                                  </span>
+                                </div>
+                              </div>
                             </div>
                           </td>
                           <td className="px-6 py-3.5">
-                            <span className="inline-flex items-center px-3 py-1 bg-slate-900 text-white text-xs font-black rounded-lg tabular-nums">
-                              {day.total} Guest Reports / እንግዶች
+                            {isZero ? (
+                              <span className="inline-flex items-center px-2.5 py-1 bg-rose-600 text-white text-xs font-extrabold rounded-lg">
+                                ✗ ሪፖርት ያልላኩበት ቀን
+                              </span>
+                            ) : day.dayStatus === 'partial' ? (
+                              <span className="inline-flex items-center px-2.5 py-1 bg-amber-100 text-amber-900 border border-amber-300 text-xs font-extrabold rounded-lg">
+                                ✓ የላኩበት · ከፊል ያልተላከ ({day.missedHotelsCount} ቀርተዋል)
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center px-2.5 py-1 bg-emerald-100 text-emerald-800 border border-emerald-200 text-xs font-extrabold rounded-lg">
+                                ✓ ሪፖርት የላኩበት ቀን
+                              </span>
+                            )}
+                          </td>
+                          <td className="px-6 py-3.5">
+                            <span
+                              className={cn(
+                                'inline-flex items-center px-3 py-1 text-xs font-black rounded-lg tabular-nums',
+                                isZero ? 'bg-rose-100 text-rose-800' : 'bg-slate-900 text-white'
+                              )}
+                            >
+                              {isZero ? '0 ሪፖርት' : `${day.total} ሪፖርት · ${day.hotelsCount} ሆቴሎች`}
                             </span>
+                            {profile?.role !== 'receptionist' && day.wantedCount > 0 && (
+                              <span className="ml-2 px-2 py-0.5 bg-rose-100 text-rose-700 text-xs font-extrabold rounded-md tabular-nums">
+                                {day.wantedCount} Wanted
+                              </span>
+                            )}
                           </td>
-                          <td className="px-6 py-3.5 font-bold text-slate-700 tabular-nums">
-                            {day.hotelsCount} ሆቴሎች / Establishments
+                          <td className="px-6 py-3.5 text-xs">
+                            {profile?.role !== 'receptionist' ? (
+                              day.missedHotelsCount > 0 ? (
+                                <div className="text-rose-800 font-semibold max-w-[260px]">
+                                  <span className="font-extrabold">{day.missedHotelsCount} አልጋ ቤቶች አልላኩም: </span>
+                                  <span className="text-rose-700">
+                                    {day.missedHotelNames.slice(0, 3).join('፣ ')}
+                                    {day.missedHotelsCount > 3 ? ` (+${day.missedHotelsCount - 3})` : ''}
+                                  </span>
+                                </div>
+                              ) : (
+                                <span className="text-emerald-700 font-bold">ሁሉም የተመዘገቡ ሆቴሎች ልከዋል</span>
+                              )
+                            ) : (
+                              <span className={cn('font-semibold', isZero ? 'text-rose-700' : 'text-emerald-700')}>
+                                {isZero ? 'በዚህ ቀን ምንም ሪፖርት አልተላከም' : `የመጨረሻ ሪፖርት: ${day.latestTime}`}
+                              </span>
+                            )}
                           </td>
-                          {profile?.role !== 'receptionist' && (
-                            <td className="px-6 py-3.5">
-                              <div className="flex items-center gap-2">
-                                {day.wantedCount > 0 ? (
-                                  <span className="px-2.5 py-0.5 bg-rose-100 text-rose-700 text-xs font-extrabold rounded-md tabular-nums">
-                                    {day.wantedCount} Wanted
-                                  </span>
-                                ) : (
-                                  <span className="px-2.5 py-0.5 bg-emerald-50 text-emerald-700 text-xs font-bold rounded-md">
-                                    Clear / ሰላም
-                                  </span>
-                                )}
-                                {day.unreadCount > 0 && (
-                                  <span className="px-2 py-0.5 bg-amber-100 text-amber-800 text-[11px] font-bold rounded-md tabular-nums">
-                                    {day.unreadCount} New
-                                  </span>
-                                )}
-                              </div>
-                            </td>
-                          )}
                           <td className="px-6 py-3.5 text-right">
                             <span className={cn(
-                              "inline-flex items-center px-3 py-1.5 rounded-xl text-xs font-bold border transition whitespace-nowrap",
+                              'inline-flex items-center px-3 py-1.5 rounded-xl text-xs font-bold border transition whitespace-nowrap',
                               isSelected
-                                ? "bg-amber-600 text-white border-amber-600"
-                                : "bg-white text-slate-700 border-slate-200"
+                                ? 'bg-amber-600 text-white border-amber-600'
+                                : 'bg-white text-slate-700 border-slate-200'
                             )}>
                               <Eye className="w-3.5 h-3.5 mr-1.5" />
                               {isSelected ? 'Selected / ተመርጧል' : 'View Day / እይ'}
@@ -1798,16 +2510,16 @@ export const Dashboard: React.FC = () => {
                 </table>
               </div>
 
-              {dailyCollectedList.length > 7 && (
+              {filteredDailyCollectedList.length > 10 && (
                 <div className="p-3 bg-slate-50 border-t border-slate-100 text-center">
                   <button
                     type="button"
                     onClick={() => setShowAllDashboardDays((prev) => !prev)}
-                    className="px-4 py-1.5 text-xs font-extrabold text-amber-700 hover:text-amber-800 hover:bg-amber-50 rounded-xl transition"
+                    className="px-4 py-1.5 text-xs font-extrabold text-amber-700 hover:text-amber-800 hover:bg-amber-50 rounded-xl transition cursor-pointer"
                   >
                     {showAllDashboardDays
-                      ? 'Show Recent 7 Days / የቅርብ 7 ቀናት ብቻ አሳይ'
-                      : `Show All ${dailyCollectedList.length} Days / ሁሉንም ቀናት አሳይ`}
+                      ? 'Show Recent 10 Days / የቅርብ 10 ቀናት ብቻ አሳይ'
+                      : `Show All ${filteredDailyCollectedList.length} Days / ሁሉንም ${filteredDailyCollectedList.length} ቀናት አሳይ`}
                   </button>
                 </div>
               )}
@@ -1908,19 +2620,23 @@ export const Dashboard: React.FC = () => {
               {/* Mobile Clickable Live Table Rows (< md) */}
               <div className="md:hidden divide-y divide-slate-100">
                 {visibleLiveReports.map((report) => {
+                  const stay = getGuestStayInfo(report);
                   const isUnreadPolice = profile?.role !== 'receptionist' && !report.isReadByPolice;
+                  const isBusy = updatingStayId === report.id;
                   return (
                     <div
                       key={report.id}
                       role="button"
                       tabIndex={0}
                       onClick={() => {
+                        setStayActionFeedback(null);
                         setSelectedReport(report);
                         if (profile?.role !== 'receptionist') markAsRead(report.id);
                       }}
                       onKeyDown={(e) => {
                         if (e.key === 'Enter' || e.key === ' ') {
                           e.preventDefault();
+                          setStayActionFeedback(null);
                           setSelectedReport(report);
                           if (profile?.role !== 'receptionist') markAsRead(report.id);
                         }
@@ -1950,15 +2666,16 @@ export const Dashboard: React.FC = () => {
                             </p>
                           </div>
                         </div>
-                        {(report.isWantedMatch && profile?.role !== 'receptionist') ? (
-                          <span className="inline-flex items-center px-2 py-0.5 bg-rose-50 border border-rose-200 text-rose-700 text-[10px] font-extrabold rounded-md uppercase shrink-0">
-                            Wanted
+                        <div className="flex flex-col items-end gap-1 shrink-0">
+                          <span className={cn('inline-flex items-center px-2 py-0.5 border text-[10px] font-extrabold rounded-md', stay.badgeTone)}>
+                            {stay.presenceLabel}
                           </span>
-                        ) : (
-                          <span className="inline-flex items-center px-2 py-0.5 bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px] font-extrabold rounded-md uppercase shrink-0">
-                            Clear
-                          </span>
-                        )}
+                          {(report.isWantedMatch && profile?.role !== 'receptionist') && (
+                            <span className="inline-flex items-center px-2 py-0.5 bg-rose-50 border border-rose-200 text-rose-700 text-[10px] font-extrabold rounded-md uppercase">
+                              Wanted
+                            </span>
+                          )}
+                        </div>
                       </div>
                       <div className="flex items-center justify-between gap-2 text-xs text-slate-600">
                         <div className="min-w-0">
@@ -1970,9 +2687,24 @@ export const Dashboard: React.FC = () => {
                           <p>{format(new Date(report.createdAt), 'HH:mm')}</p>
                         </div>
                       </div>
-                      <div className="pt-1 flex items-center justify-between text-xs font-bold text-amber-700">
+                      <div className="pt-1 flex items-center justify-between gap-2 text-xs font-bold text-amber-700">
                         <span>{isUnreadPolice ? 'አዲስ ሪፖርት • Click to inspect' : 'ዝርዝር ለማየት ይንኩ / Tap to view'}</span>
-                        <Eye className="w-4 h-4 shrink-0" />
+                        {canManageReportStay(report) && !stay.isCheckedOut ? (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleCheckOutGuest(report);
+                            }}
+                            className="px-2.5 py-1 rounded-lg bg-slate-900 text-white text-[11px] font-bold flex items-center gap-1"
+                          >
+                            <LogOut className="w-3 h-3" />
+                            {isBusy ? '...' : 'ወጥቷል'}
+                          </button>
+                        ) : (
+                          <Eye className="w-4 h-4 shrink-0" />
+                        )}
                       </div>
                     </div>
                   );
@@ -1987,17 +2719,20 @@ export const Dashboard: React.FC = () => {
                       <th className="px-6 py-4">Guest / እንግዳ</th>
                       <th className="px-6 py-4">Hotel & Room / ሆቴል እና ክፍል</th>
                       <th className="px-6 py-4">Date & Time / ቀን እና ሰዓት</th>
-                      <th className="px-6 py-4">Status / ሁኔታ</th>
-                      <th className="px-6 py-4 text-center">Action / እይ</th>
+                      <th className="px-6 py-4">Presence & Status / መገኘት እና ሁኔታ</th>
+                      <th className="px-6 py-4 text-center">Action / ተግባር</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 text-sm">
                     {visibleLiveReports.map((report) => {
+                      const stay = getGuestStayInfo(report);
                       const isUnreadPolice = profile?.role !== 'receptionist' && !report.isReadByPolice;
+                      const isBusy = updatingStayId === report.id;
                       return (
                         <tr
                           key={report.id}
                           onClick={() => {
+                            setStayActionFeedback(null);
                             setSelectedReport(report);
                             if (profile?.role !== 'receptionist') markAsRead(report.id);
                           }}
@@ -2055,6 +2790,9 @@ export const Dashboard: React.FC = () => {
                           </td>
                           <td className="px-6 py-4">
                             <div className="flex flex-wrap items-center gap-1.5">
+                              <span className={cn('inline-flex items-center px-2.5 py-1 border text-[11px] font-extrabold rounded-lg', stay.badgeTone)}>
+                                {stay.badgeText}
+                              </span>
                               {(report.isWantedMatch && profile?.role !== 'receptionist') ? (
                                 <span className="inline-flex items-center px-2.5 py-1 bg-rose-50 border border-rose-200 text-rose-700 text-[11px] font-extrabold rounded-lg uppercase tracking-wider animate-pulse">
                                   <span className="w-1.5 h-1.5 rounded-full bg-rose-600 mr-1.5" />
@@ -2073,20 +2811,37 @@ export const Dashboard: React.FC = () => {
                               )}
                             </div>
                           </td>
-                          <td className="px-6 py-4 text-center">
-                            <button 
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setSelectedReport(report);
-                                if (profile?.role !== 'receptionist') markAsRead(report.id);
-                              }}
-                              className="inline-flex items-center px-3 py-1.5 text-slate-700 hover:text-amber-700 hover:bg-amber-50 rounded-xl transition border border-slate-200 hover:border-amber-300 shadow-2xs text-xs font-bold whitespace-nowrap"
-                              title="View Report Details"
-                            >
-                              <Eye className="w-3.5 h-3.5 mr-1.5" />
-                              View / እይ
-                            </button>
+                          <td className="px-6 py-4 text-center" onClick={(e) => e.stopPropagation()}>
+                            <div className="inline-flex items-center gap-1.5">
+                              {canManageReportStay(report) && !stay.isCheckedOut && (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => handleCheckOutGuest(report)}
+                                  className={cn(
+                                    'inline-flex items-center px-2.5 py-1.5 rounded-xl text-xs font-bold text-white transition whitespace-nowrap cursor-pointer disabled:opacity-50',
+                                    stay.isOverdue ? 'bg-rose-600 hover:bg-rose-700' : 'bg-slate-900 hover:bg-slate-800'
+                                  )}
+                                  title="Mark Guest Checked Out / እንግዳው ወጥቷል"
+                                >
+                                  <LogOut className="w-3.5 h-3.5 mr-1" />
+                                  {isBusy ? '...' : 'ወጥቷል'}
+                                </button>
+                              )}
+                              <button 
+                                type="button"
+                                onClick={() => {
+                                  setStayActionFeedback(null);
+                                  setSelectedReport(report);
+                                  if (profile?.role !== 'receptionist') markAsRead(report.id);
+                                }}
+                                className="inline-flex items-center px-3 py-1.5 text-slate-700 hover:text-amber-700 hover:bg-amber-50 rounded-xl transition border border-slate-200 hover:border-amber-300 shadow-2xs text-xs font-bold whitespace-nowrap cursor-pointer"
+                                title="View Report Details"
+                              >
+                                <Eye className="w-3.5 h-3.5 mr-1.5" />
+                                View / እይ
+                              </button>
+                            </div>
                           </td>
                         </tr>
                       );
@@ -2740,7 +3495,11 @@ export const Dashboard: React.FC = () => {
       const dailyLog = complianceEntry?.dailyLog || [];
       const todayCount = complianceEntry?.todayCount || 0;
       const hasReportedToday = todayCount > 0;
-      const visibleFolderReports =
+      const activeStayCount = hotelReports.filter((r) => !getGuestStayInfo(r).isCheckedOut).length;
+      const overdueStayCount = hotelReports.filter((r) => getGuestStayInfo(r).isOverdue).length;
+      const checkedOutCount = hotelReports.filter((r) => getGuestStayInfo(r).isCheckedOut).length;
+
+      const dayFilteredReports =
         selectedFolderDayFilter === 'all'
           ? hotelReports
           : hotelReports.filter((r) => {
@@ -2749,8 +3508,13 @@ export const Dashboard: React.FC = () => {
               return format(parsed, 'yyyy-MM-dd') === selectedFolderDayFilter;
             });
 
-      const activeStayCount = hotelReports.filter((r) => r.stayStatus !== 'checked_out').length;
-      const checkedOutCount = hotelReports.filter((r) => r.stayStatus === 'checked_out').length;
+      const visibleFolderReports = dayFilteredReports.filter((r) => {
+        const stay = getGuestStayInfo(r);
+        if (folderPresenceFilter === 'present') return !stay.isCheckedOut;
+        if (folderPresenceFilter === 'overdue') return stay.isOverdue;
+        if (folderPresenceFilter === 'left') return stay.isCheckedOut;
+        return true;
+      });
 
       return (
         <div className="space-y-4">
@@ -2760,6 +3524,9 @@ export const Dashboard: React.FC = () => {
                 onClick={() => {
                   setSelectedHotelFolder(null);
                   setSelectedFolderDayFilter('all');
+                  setFolderDailyStatusFilter('all');
+                  setShowAllFolderDays(false);
+                  setFolderPresenceFilter('all');
                 }}
                 className="hover:text-amber-600 font-semibold transition cursor-pointer shrink-0"
               >
@@ -2784,6 +3551,9 @@ export const Dashboard: React.FC = () => {
                 onClick={() => {
                   setSelectedHotelFolder(null);
                   setSelectedFolderDayFilter('all');
+                  setFolderDailyStatusFilter('all');
+                  setShowAllFolderDays(false);
+                  setFolderPresenceFilter('all');
                 }}
                 className="px-3 py-1 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-lg text-xs font-semibold transition cursor-pointer"
               >
@@ -2815,7 +3585,7 @@ export const Dashboard: React.FC = () => {
                     </span>
                   </div>
                   <p className="text-[11px] text-slate-300 font-normal mt-0.5">
-                    ኃላፊ: {selectedHotelFolder.fullName || '—'} · ስልክ: {selectedHotelFolder.phoneNumber || '—'} · ጠቅላላ: {hotelReports.length} · በቆይታ ላይ: {activeStayCount} · የወጡ: {checkedOutCount}
+                    ኃላፊ: {selectedHotelFolder.fullName || '—'} · ስልክ: {selectedHotelFolder.phoneNumber || '—'} · ጠቅላላ: {hotelReports.length} · ሆቴሉ ውስጥ ያሉ: {activeStayCount} · ቀኑ ያለፈባቸው: {overdueStayCount} · የወጡ: {checkedOutCount}
                   </p>
                 </div>
               </div>
@@ -2824,71 +3594,238 @@ export const Dashboard: React.FC = () => {
               </span>
             </div>
 
-            {/* Daily Reporting File Log inside this Hotel's own Folder */}
-            <div className="p-3.5 bg-slate-50 border-b border-slate-200 space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
-                  <Calendar className="w-4 h-4 text-amber-600" />
-                  በየቀኑ የተላኩ ሪፖርቶች መዝገብ / Daily Reporting Log
+            {overdueStayCount > 0 && (
+              <div className="px-4 py-2.5 bg-rose-50 border-b border-rose-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-bold text-rose-900 flex items-center gap-1.5">
+                  <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+                  በዚህ ሆቴል መውጫ ቀናቸው ያለፈባቸው {overdueStayCount} እንግዶች አሉ — ከወጡ ወጥቷል ብለው ይዝጉ
                 </span>
-                {selectedFolderDayFilter !== 'all' && (
+                {confirmBulkOverdueScope === 'folder' ? (
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={isBulkCheckingOutOverdue}
+                      onClick={() => handleCheckOutAllOverdue(hotelReports)}
+                      className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-extrabold cursor-pointer disabled:opacity-50"
+                    >
+                      {isBulkCheckingOutOverdue ? '...' : `አረጋግጥ (${overdueStayCount}ቱን ዝጋ)`}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isBulkCheckingOutOverdue}
+                      onClick={() => setConfirmBulkOverdueScope('none')}
+                      className="px-2 py-1 rounded-lg bg-white border border-slate-300 text-slate-700 text-[11px] font-semibold cursor-pointer"
+                    >
+                      ተው
+                    </button>
+                  </div>
+                ) : (
                   <button
                     type="button"
-                    onClick={() => setSelectedFolderDayFilter('all')}
-                    className="px-2.5 py-1 rounded-lg bg-slate-900 text-white text-[11px] font-semibold cursor-pointer"
+                    onClick={() => setConfirmBulkOverdueScope('folder')}
+                    className="px-3 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold transition cursor-pointer"
                   >
-                    ሁሉንም ቀናት አሳይ / All Days ({hotelReports.length})
+                    ጊዜያቸው ያለፈባቸውን እንደወጡ መዝግብ ({overdueStayCount})
                   </button>
                 )}
               </div>
+            )}
 
-              <div className="flex flex-wrap gap-2">
-                {dailyLog.map((d) => {
-                  const isToday = d.dateKey === hotelCompliance.todayKey;
-                  const isSelected = selectedFolderDayFilter === d.dateKey;
-                  const isNotReported = d.count === 0;
-                  return (
-                    <button
-                      key={d.dateKey}
-                      type="button"
-                      onClick={() =>
-                        setSelectedFolderDayFilter(isSelected ? 'all' : d.dateKey)
-                      }
-                      className={cn(
-                        'px-3 py-1.5 rounded-xl border text-left transition cursor-pointer flex items-center gap-2',
-                        isSelected
-                          ? 'bg-amber-600 text-white border-amber-600 shadow-xs'
-                          : isNotReported
-                            ? 'bg-rose-50 text-rose-900 border-rose-300 hover:bg-rose-100'
-                            : 'bg-white text-slate-800 border-slate-200 hover:border-amber-300'
-                      )}
-                    >
-                      <span className="text-[11px] font-bold tabular-nums">
-                        {isToday ? `ዛሬ (${d.displayDate})` : d.displayDate}
+            {/* Presence Filter Bar inside Hotel Folder */}
+            <div className="px-3.5 py-2.5 bg-white border-b border-slate-100 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(
+                  [
+                    { id: 'all', label: `ሁሉም (${dayFilteredReports.length})` },
+                    { id: 'present', label: `ሆቴሉ ውስጥ ያሉ (${activeStayCount})` },
+                    { id: 'overdue', label: `ቀኑ ያለፈባቸው (${overdueStayCount})` },
+                    { id: 'left', label: `የወጡ / የሌሉ (${checkedOutCount})` },
+                  ] as const
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setFolderPresenceFilter(item.id)}
+                    className={cn(
+                      'px-2.5 py-1 rounded-lg text-[11px] font-bold border transition cursor-pointer tabular-nums',
+                      folderPresenceFilter === item.id
+                        ? item.id === 'overdue'
+                          ? 'bg-rose-600 text-white border-rose-600'
+                          : item.id === 'present'
+                            ? 'bg-emerald-600 text-white border-emerald-600'
+                            : 'bg-slate-900 text-white border-slate-900'
+                        : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                    )}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+              {stayActionFeedback && activeTab === 'hotels' && (
+                <span className={cn('text-[11px] font-bold', stayActionFeedback.type === 'success' ? 'text-emerald-700' : 'text-rose-700')}>
+                  {stayActionFeedback.text}
+                </span>
+              )}
+            </div>
+
+            {/* Daily Reporting Calendar inside this Hotel's own Folder (Every Reported & Missed Day) */}
+            {(() => {
+              const reportedDaysCount = complianceEntry?.reportedDaysCount ?? dailyLog.filter((d) => d.count > 0).length;
+              const missedDaysCount = complianceEntry?.missedDaysCount ?? dailyLog.filter((d) => d.count === 0).length;
+              const filteredFolderDays = dailyLog.filter((d) => {
+                if (folderDailyStatusFilter === 'reported') return d.count > 0;
+                if (folderDailyStatusFilter === 'missed') return d.count === 0;
+                return true;
+              });
+              const visibleFolderDays = showAllFolderDays ? filteredFolderDays : filteredFolderDays.slice(0, 14);
+
+              return (
+                <div className="p-3.5 bg-slate-50 border-b border-slate-200 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <span className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
+                        <Calendar className="w-4 h-4 text-amber-600" />
+                        በየቀኑ የተላኩና ያልተላኩ ቀናት መዝገብ / Daily Reported & Missed Dates
                       </span>
-                      <span
+                      <p className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
+                        ጠቅላላ ቀናት ({dailyLog.length}) ·{' '}
+                        <span className="text-emerald-700 font-bold">የላኩበት ቀናት ({reportedDaysCount})</span> ·{' '}
+                        <span className="text-rose-700 font-bold">ያልላኩበት ቀናት ({missedDaysCount})</span>
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setFolderDailyStatusFilter('all')}
                         className={cn(
-                          'px-1.5 py-0.5 rounded text-[10px] font-extrabold tabular-nums',
-                          isSelected
-                            ? 'bg-white/20 text-white'
-                            : isNotReported
-                              ? 'bg-rose-600 text-white'
-                              : 'bg-emerald-100 text-emerald-800'
+                          'px-2.5 py-1 rounded-lg text-[11px] font-bold border transition cursor-pointer tabular-nums',
+                          folderDailyStatusFilter === 'all'
+                            ? 'bg-slate-900 text-white border-slate-900'
+                            : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
                         )}
                       >
-                        {isNotReported ? 'ሪፖርት ያልላከ (0)' : `${d.count} ሪፖርቶች`}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
+                        ሁሉም ቀናት ({dailyLog.length})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setFolderDailyStatusFilter('missed')}
+                        className={cn(
+                          'px-2.5 py-1 rounded-lg text-[11px] font-bold border transition cursor-pointer tabular-nums',
+                          folderDailyStatusFilter === 'missed'
+                            ? 'bg-rose-600 text-white border-rose-600'
+                            : 'bg-rose-50 text-rose-800 border-rose-200 hover:bg-rose-100'
+                        )}
+                      >
+                        ያልላኩበት ቀን ({missedDaysCount})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setFolderDailyStatusFilter('reported')}
+                        className={cn(
+                          'px-2.5 py-1 rounded-lg text-[11px] font-bold border transition cursor-pointer tabular-nums',
+                          folderDailyStatusFilter === 'reported'
+                            ? 'bg-emerald-600 text-white border-emerald-600'
+                            : 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+                        )}
+                      >
+                        የላኩበት ቀን ({reportedDaysCount})
+                      </button>
+                      {selectedFolderDayFilter !== 'all' && (
+                        <button
+                          type="button"
+                          onClick={() => setSelectedFolderDayFilter('all')}
+                          className="px-2.5 py-1 rounded-lg bg-amber-600 text-white text-[11px] font-semibold cursor-pointer"
+                        >
+                          ሁሉንም ሪፖርት አሳይ ({hotelReports.length})
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {filteredFolderDays.length === 0 ? (
+                    <div className="p-3 bg-white rounded-xl border border-slate-200 text-[11px] font-semibold text-slate-500 text-center">
+                      {folderDailyStatusFilter === 'missed'
+                        ? 'ይህ ሆቴል በሁሉም ቀናት ሪፖርት ልኳል / No missed days recorded!'
+                        : 'በዚህ ምርጫ ውስጥ የተገኘ ቀን የለም / No days match this filter.'}
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-2">
+                      {visibleFolderDays.map((d) => {
+                        const isToday = d.dateKey === hotelCompliance.todayKey;
+                        const isSelected = selectedFolderDayFilter === d.dateKey;
+                        const isNotReported = d.count === 0;
+                        return (
+                          <button
+                            key={d.dateKey}
+                            type="button"
+                            onClick={() =>
+                              setSelectedFolderDayFilter(isSelected ? 'all' : d.dateKey)
+                            }
+                            className={cn(
+                              'px-3 py-2 rounded-xl border text-left transition cursor-pointer flex items-center justify-between gap-2',
+                              isSelected
+                                ? 'bg-amber-600 text-white border-amber-600 shadow-xs'
+                                : isNotReported
+                                  ? 'bg-rose-50 text-rose-950 border-rose-300 hover:bg-rose-100'
+                                  : 'bg-white text-slate-800 border-emerald-200 hover:border-amber-400'
+                            )}
+                          >
+                            <div className="min-w-0">
+                              <span className="text-[11px] font-extrabold tabular-nums block truncate">
+                                {d.dateKey} · {isToday ? 'ዛሬ' : d.displayDate}
+                              </span>
+                              <span
+                                className={cn(
+                                  'text-[10px] font-medium block truncate',
+                                  isSelected ? 'text-amber-100' : 'text-slate-500'
+                                )}
+                              >
+                                {d.relativeLabel}
+                                {d.lastSubmittedTime ? ` · ${d.lastSubmittedTime}` : ''}
+                              </span>
+                            </div>
+                            <span
+                              className={cn(
+                                'px-2 py-0.5 rounded-md text-[10px] font-extrabold tabular-nums shrink-0 whitespace-nowrap',
+                                isSelected
+                                  ? 'bg-white/20 text-white'
+                                  : isNotReported
+                                    ? 'bg-rose-600 text-white'
+                                    : 'bg-emerald-100 text-emerald-800'
+                              )}
+                            >
+                              {isNotReported ? '✗ ያልላከበት (0)' : `✓ የላከበት (${d.count})`}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {filteredFolderDays.length > 14 && (
+                    <div className="pt-1 text-center">
+                      <button
+                        type="button"
+                        onClick={() => setShowAllFolderDays((prev) => !prev)}
+                        className="px-3 py-1 rounded-lg text-[11px] font-extrabold text-amber-800 hover:bg-amber-100/70 transition cursor-pointer"
+                      >
+                        {showAllFolderDays
+                          ? 'የቅርብ 14 ቀናት ብቻ አሳይ / Show Recent 14 Days'
+                          : `ሁሉንም ${filteredFolderDays.length} ቀናት አሳይ / Show All ${filteredFolderDays.length} Days`}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
 
             {visibleFolderReports.length === 0 ? (
               <div className="p-8 text-center text-slate-400 text-xs font-normal">
                 {selectedFolderDayFilter !== 'all'
-                  ? `በ${selectedFolderDayFilter} ምንም የተላከ ሪፖርት የለም / No reports submitted on this date`
-                  : 'ለዚህ አልጋ ቤት ምንም ሪፖርት አልተገኘም / No reports found in this hotel folder'}
+                  ? `በ${selectedFolderDayFilter} ምንም ሪፖርት አልተላከም / No reports submitted on ${selectedFolderDayFilter}`
+                  : folderPresenceFilter !== 'all'
+                    ? 'በዚህ መስፈርት ውስጥ ሪፖርት አልተገኘም / No matching guest reports for this filter'
+                    : 'ለዚህ አልጋ ቤት ምንም ሪፖርት አልተገኘም / No reports found in this hotel folder'}
               </div>
             ) : (
               <div className="overflow-x-auto">
@@ -2900,14 +3837,17 @@ export const Dashboard: React.FC = () => {
                       <th className="px-3 py-2.5">እንግዳ / Guest</th>
                       <th className="px-3 py-2.5 whitespace-nowrap">መታወቂያ / ID</th>
                       <th className="px-3 py-2.5 whitespace-nowrap">ክፍል / Room</th>
-                      <th className="px-3 py-2.5 whitespace-nowrap">ቆይታ / Stay</th>
+                      <th className="px-3 py-2.5 whitespace-nowrap">መገኘትና ቆይታ / Presence & Stay</th>
                       <th className="px-3 py-2.5 whitespace-nowrap">ሁኔታ / Status</th>
+                      <th className="px-3 py-2.5 text-right whitespace-nowrap">እርምጃ / Action</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 font-normal text-slate-700">
                     {visibleFolderReports.map((report, index) => {
                       const stay = getGuestStayInfo(report);
+                      const departureDisplayDate = stay.actualCheckOutDate || stay.expectedCheckOutDate;
                       const isUnreadPolice = profile?.role !== 'receptionist' && !report.isReadByPolice;
+                      const isBusy = updatingStayId === report.id;
                       return (
                         <tr
                           key={report.id}
@@ -2918,7 +3858,11 @@ export const Dashboard: React.FC = () => {
                           }}
                           className={cn(
                             'cursor-pointer transition-colors',
-                            isUnreadPolice ? 'bg-amber-50/40 hover:bg-amber-50' : 'hover:bg-slate-50'
+                            stay.isOverdue
+                              ? 'bg-rose-50/40 hover:bg-rose-50/75'
+                              : isUnreadPolice
+                                ? 'bg-amber-50/40 hover:bg-amber-50'
+                                : 'hover:bg-slate-50'
                           )}
                         >
                           <td className="px-3 py-2 text-slate-400 tabular-nums">{index + 1}</td>
@@ -2946,9 +3890,15 @@ export const Dashboard: React.FC = () => {
                             {report.roomNumber || '—'}
                           </td>
                           <td className="px-3 py-2 whitespace-nowrap">
-                            <span className={cn('inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-medium', stay.badgeTone)}>
+                            <span className={cn('inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-semibold', stay.badgeTone)}>
                               {stay.badgeText}
                             </span>
+                            {departureDisplayDate && (
+                              <span className="text-[11px] text-slate-500 block mt-0.5 tabular-nums">
+                                {stay.actualCheckOutDate ? 'የወጡበት: ' : 'መውጫ: '}
+                                {format(departureDisplayDate, 'MMM dd, yyyy')}
+                              </span>
+                            )}
                           </td>
                           <td className="px-3 py-2 whitespace-nowrap">
                             {(report.isWantedMatch && profile?.role !== 'receptionist') ? (
@@ -2959,6 +3909,33 @@ export const Dashboard: React.FC = () => {
                               <span className="inline-flex items-center px-2 py-0.5 bg-emerald-50 border border-emerald-200 text-emerald-700 text-[11px] font-medium rounded-md">
                                 Clear / ሰላም
                               </span>
+                            )}
+                          </td>
+                          <td className="px-3 py-2 text-right whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
+                            {canManageReportStay(report) && (
+                              !stay.isCheckedOut ? (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => handleCheckOutGuest(report)}
+                                  className={cn(
+                                    'px-2.5 py-1 rounded-lg text-[11px] font-bold text-white transition cursor-pointer disabled:opacity-50 inline-flex items-center gap-1',
+                                    stay.isOverdue ? 'bg-rose-600 hover:bg-rose-700' : 'bg-slate-900 hover:bg-slate-800'
+                                  )}
+                                >
+                                  <LogOut className="w-3 h-3" />
+                                  {isBusy ? '...' : 'ወጥቷል / Left'}
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => handleReactivateGuest(report)}
+                                  className="px-2 py-1 rounded-lg text-[11px] font-semibold bg-white hover:bg-emerald-50 text-emerald-800 border border-emerald-200 transition cursor-pointer disabled:opacity-50"
+                                >
+                                  {isBusy ? '...' : 'መልስ / Active'}
+                                </button>
+                              )
                             )}
                           </td>
                         </tr>
@@ -3195,6 +4172,8 @@ export const Dashboard: React.FC = () => {
                           onClick={() => {
                             setSelectedHotelFolder(hotel);
                             setSelectedFolderDayFilter('all');
+                            setFolderDailyStatusFilter('all');
+                            setShowAllFolderDays(false);
                           }}
                           className={cn(
                             'transition-colors cursor-pointer',
@@ -3216,8 +4195,12 @@ export const Dashboard: React.FC = () => {
                                 <span className="font-semibold text-slate-900 block">
                                   {hotel.hotelName || hotel.fullName || 'Unnamed Hotel'}
                                 </span>
-                                <span className="text-[11px] text-slate-400 tabular-nums">
-                                  ጠቅላላ: {folderCount} ሪፖርቶች
+                                <span className="text-[11px] text-slate-500 tabular-nums block">
+                                  ጠቅላላ: {folderCount} · ያሉ: {guestPresenceSummary.byHotelUid.get(hotelId)?.present || 0}
+                                  {(guestPresenceSummary.byHotelUid.get(hotelId)?.overdue || 0) > 0 && (
+                                    <span className="text-rose-700 font-bold"> · ያለፈ: {guestPresenceSummary.byHotelUid.get(hotelId)?.overdue}</span>
+                                  )}
+                                  {' '}· የወጡ: {guestPresenceSummary.byHotelUid.get(hotelId)?.left || 0}
                                 </span>
                               </div>
                             </div>
@@ -3230,15 +4213,24 @@ export const Dashboard: React.FC = () => {
                             <span className="line-clamp-2">{formatAddressSummary(hotel.hotelAddress)}</span>
                           </td>
                           <td className="px-3 py-2.5 whitespace-nowrap">
-                            {hasReportedToday ? (
-                              <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-800 text-[11px] font-bold tabular-nums">
-                                ዛሬ {todayCount} ልኳል
-                              </span>
-                            ) : (
-                              <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-rose-100 border border-rose-300 text-rose-800 text-[11px] font-extrabold">
-                                ሪፖርት ያልላከ
-                              </span>
-                            )}
+                            <div className="space-y-0.5">
+                              {hasReportedToday ? (
+                                <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-800 text-[11px] font-bold tabular-nums">
+                                  ዛሬ {todayCount} ልኳል
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-rose-100 border border-rose-300 text-rose-800 text-[11px] font-extrabold">
+                                  ዛሬ ያልላከ
+                                </span>
+                              )}
+                              <div className="text-[10px] text-slate-600 tabular-nums">
+                                <span className="text-emerald-700 font-bold">የላኩበት: {comp?.reportedDaysCount ?? 0} ቀን</span>
+                                {' · '}
+                                <span className={cn('font-bold', (comp?.missedDaysCount ?? 0) > 0 ? 'text-rose-700' : 'text-slate-500')}>
+                                  ያልላኩበት: {comp?.missedDaysCount ?? 0} ቀን
+                                </span>
+                              </div>
+                            </div>
                           </td>
                           {isRegionalAdmin && (
                             <>
@@ -3294,6 +4286,8 @@ export const Dashboard: React.FC = () => {
                                 onClick={() => {
                                   setSelectedHotelFolder(hotel);
                                   setSelectedFolderDayFilter('all');
+                                  setFolderDailyStatusFilter('all');
+                                  setShowAllFolderDays(false);
                                 }}
                                 className="inline-flex items-center px-2.5 py-1 rounded-lg bg-slate-900 text-white hover:bg-slate-800 text-[11px] font-semibold transition cursor-pointer"
                                 title="የሆቴሉን ፎልደር ክፈት / Open Hotel Folder"
@@ -3351,6 +4345,8 @@ export const Dashboard: React.FC = () => {
                               onClick={() => {
                                 setSelectedHotelFolder(hotel);
                                 setSelectedFolderDayFilter('all');
+                                setFolderDailyStatusFilter('all');
+                                setShowAllFolderDays(false);
                               }}
                               className={cn(
                                 'flex items-center justify-between p-2.5 rounded-xl transition-all shadow-2xs border cursor-pointer',
@@ -3381,10 +4377,21 @@ export const Dashboard: React.FC = () => {
                                     >
                                       {hasReportedToday ? `ዛሬ ${todayCount} ሪፖርት` : 'ዛሬ ሪፖርት ያልላከ'}
                                     </span>
-                                    <span className="text-[11px] text-slate-500 font-normal tabular-nums">
-                                      ጠቅላላ: {folderCount}
+                                    <span className="text-[11px] text-slate-600 font-normal tabular-nums">
+                                      የላኩበት: <strong className="text-emerald-700">{comp?.reportedDaysCount ?? 0}ቀን</strong> · ያልላኩበት: <strong className={cn((comp?.missedDaysCount ?? 0) > 0 ? 'text-rose-700' : 'text-slate-600')}>{comp?.missedDaysCount ?? 0}ቀን</strong>
                                     </span>
+                                    {(guestPresenceSummary.byHotelUid.get(hotelId)?.overdue || 0) > 0 && (
+                                      <span className="px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 text-[10px] font-extrabold tabular-nums">
+                                        ቀኑ ያለፈ: {guestPresenceSummary.byHotelUid.get(hotelId)?.overdue}
+                                      </span>
+                                    )}
                                   </div>
+                                  {(comp?.missedDaysCount ?? 0) > 0 && (
+                                    <p className="text-[10px] text-rose-700 font-medium truncate mt-0.5 tabular-nums">
+                                      ያልላኩበት: {comp?.missedDays.slice(0, 2).map((d) => d.dateKey).join(', ')}
+                                      {(comp?.missedDaysCount ?? 0) > 2 ? ` (+${(comp?.missedDaysCount ?? 0) - 2})` : ''}
+                                    </p>
+                                  )}
                                 </div>
                               </div>
                               <div className="flex items-center space-x-1.5 shrink-0" onClick={(e) => e.stopPropagation()}>
@@ -3634,8 +4641,12 @@ export const Dashboard: React.FC = () => {
         if (reportStatusFilter === 'clear' && report.isWantedMatch) return false;
         if (reportStatusFilter === 'unread' && report.isReadByPolice) return false;
 
-        // 3. Filter by Arrival & Departure Date Ranges
+        // 3. Filter by Presence (In Hotel / Overdue / Left) & Arrival/Departure Date Ranges
         const stayInfo = getGuestStayInfo(report);
+        if (reportPresenceFilter === 'present' && stayInfo.isCheckedOut) return false;
+        if (reportPresenceFilter === 'overdue' && !stayInfo.isOverdue) return false;
+        if (reportPresenceFilter === 'left' && !stayInfo.isCheckedOut) return false;
+
         const arrivalDateStr = stayInfo.checkInDate
           ? format(stayInfo.checkInDate, 'yyyy-MM-dd')
           : '';
@@ -3670,13 +4681,15 @@ export const Dashboard: React.FC = () => {
       Boolean(arrivalDateRange.to) ||
       Boolean(departureDateRange.from) ||
       Boolean(departureDateRange.to) ||
-      reportStatusFilter !== 'all';
+      reportStatusFilter !== 'all' ||
+      reportPresenceFilter !== 'all';
 
     const clearReportFilters = () => {
       setReportSearchQuery('');
       setArrivalDateRange({ from: '', to: '' });
       setDepartureDateRange({ from: '', to: '' });
       setReportStatusFilter('all');
+      setReportPresenceFilter('all');
     };
 
     return (
@@ -3720,6 +4733,74 @@ export const Dashboard: React.FC = () => {
               className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold transition cursor-pointer"
             >
               ዝርዝሩን እይ / View Non-Reporting
+            </button>
+          </div>
+        )}
+
+        {guestPresenceSummary.overdueCount > 0 && (
+          <div className="p-3 rounded-xl bg-amber-50 border border-amber-300 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+              <span className="font-bold text-slate-900">
+                መውጫ ቀናቸው ያለፈባቸው {guestPresenceSummary.overdueCount} እንግዶች አሉ — ከሆቴሉ የወጡትን «ወጥቷል» በማለት ይዝጉ
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() =>
+                  setReportPresenceFilter((prev) => (prev === 'overdue' ? 'all' : 'overdue'))
+                }
+                className="px-2.5 py-1 rounded-lg bg-white hover:bg-amber-100 text-slate-800 border border-amber-300 text-[11px] font-bold transition cursor-pointer"
+              >
+                {reportPresenceFilter === 'overdue'
+                  ? 'ሁሉንም አሳይ'
+                  : `ያለፈባቸውን ብቻ እይ (${guestPresenceSummary.overdueCount})`}
+              </button>
+              {confirmBulkOverdueScope === 'reports' ? (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={isBulkCheckingOutOverdue}
+                    onClick={() => handleCheckOutAllOverdue(reports)}
+                    className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-extrabold cursor-pointer disabled:opacity-50"
+                  >
+                    {isBulkCheckingOutOverdue ? '...' : `አረጋግጥ (${guestPresenceSummary.overdueCount}ቱን ዝጋ)`}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isBulkCheckingOutOverdue}
+                    onClick={() => setConfirmBulkOverdueScope('none')}
+                    className="px-2 py-1 rounded-lg bg-white border border-slate-300 text-slate-700 text-[11px] font-semibold cursor-pointer"
+                  >
+                    ተው
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmBulkOverdueScope('reports')}
+                  className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold transition cursor-pointer"
+                >
+                  ሁሉንም ጊዜያቸው ያለፈባቸውን እንደወጡ መዝግብ ({guestPresenceSummary.overdueCount})
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {stayActionFeedback && activeTab === 'reports' && (
+          <div
+            className={cn(
+              'p-2.5 px-3.5 rounded-xl border text-xs font-semibold flex items-center justify-between gap-2',
+              stayActionFeedback.type === 'success'
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                : 'bg-rose-50 border-rose-200 text-rose-800'
+            )}
+          >
+            <span>{stayActionFeedback.text}</span>
+            <button type="button" onClick={() => setStayActionFeedback(null)} className="text-slate-400 hover:text-slate-700 cursor-pointer">
+              <X className="w-3.5 h-3.5" />
             </button>
           </div>
         )}
@@ -3803,6 +4884,36 @@ export const Dashboard: React.FC = () => {
               )}
             </div>
           </div>
+
+          <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-100">
+            <span className="text-[11px] font-bold text-slate-500 mr-1">መገኘት / Presence:</span>
+            {(
+              [
+                { id: 'all', label: `ሁሉም (${reports.length})` },
+                { id: 'present', label: `ሆቴሉ ውስጥ ያሉ (${guestPresenceSummary.presentCount})` },
+                { id: 'overdue', label: `ቀኑ ያለፈባቸው (${guestPresenceSummary.overdueCount})` },
+                { id: 'left', label: `የወጡ / የሌሉ (${guestPresenceSummary.leftCount})` },
+              ] as const
+            ).map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setReportPresenceFilter(item.id)}
+                className={cn(
+                  'px-2.5 py-1 rounded-lg text-[11px] font-bold border transition cursor-pointer tabular-nums',
+                  reportPresenceFilter === item.id
+                    ? item.id === 'overdue'
+                      ? 'bg-rose-600 text-white border-rose-600'
+                      : item.id === 'present'
+                        ? 'bg-emerald-600 text-white border-emerald-600'
+                        : 'bg-slate-900 text-white border-slate-900'
+                    : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                )}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
         </div>
 
         {/* Clean Compact Chronological Table (Small/Normal Font, Clickable Rows) */}
@@ -3822,8 +4933,9 @@ export const Dashboard: React.FC = () => {
                   <th className="px-3 py-2.5">እንግዳ / Guest</th>
                   <th className="px-3 py-2.5 whitespace-nowrap">መታወቂያ / ID No.</th>
                   <th className="px-3 py-2.5">ሆቴል እና ክፍል / Hotel & Room</th>
-                  <th className="px-3 py-2.5 whitespace-nowrap">ቆይታና መውጫ / Stay & Departure</th>
+                  <th className="px-3 py-2.5 whitespace-nowrap">መገኘትና መውጫ / Presence & Stay</th>
                   <th className="px-3 py-2.5 whitespace-nowrap">ሁኔታ / Status</th>
+                  <th className="px-3 py-2.5 text-right whitespace-nowrap">እርምጃ / Action</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 font-normal text-slate-700">
@@ -3831,6 +4943,7 @@ export const Dashboard: React.FC = () => {
                   const stay = getGuestStayInfo(report);
                   const departureDisplayDate = stay.actualCheckOutDate || stay.expectedCheckOutDate;
                   const isUnreadPolice = profile?.role !== 'receptionist' && !report.isReadByPolice;
+                  const isBusy = updatingStayId === report.id;
                   return (
                     <tr
                       key={report.id}
@@ -3841,7 +4954,11 @@ export const Dashboard: React.FC = () => {
                       }}
                       className={cn(
                         'cursor-pointer transition-colors',
-                        isUnreadPolice ? 'bg-amber-50/40 hover:bg-amber-50' : 'hover:bg-slate-50'
+                        stay.isOverdue
+                          ? 'bg-rose-50/40 hover:bg-rose-50/75'
+                          : isUnreadPolice
+                            ? 'bg-amber-50/40 hover:bg-amber-50'
+                            : 'hover:bg-slate-50'
                       )}
                     >
                       <td className="px-3 py-2 text-slate-400 tabular-nums">{index + 1}</td>
@@ -3877,13 +4994,14 @@ export const Dashboard: React.FC = () => {
                         </span>
                       </td>
                       <td className="px-3 py-2 whitespace-nowrap">
-                        <span className={cn('inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-medium', stay.badgeTone)}>
+                        <span className={cn('inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-semibold', stay.badgeTone)}>
                           {stay.badgeText}
                         </span>
                         {departureDisplayDate && (
                           <span className="text-[11px] text-slate-500 block mt-0.5 tabular-nums">
                             {stay.actualCheckOutDate ? 'የወጡበት: ' : 'መውጫ: '}
                             {format(departureDisplayDate, 'MMM dd, yyyy')}
+                            {stay.isOverdue && stay.overdueLabel ? ` (${stay.overdueLabel})` : ''}
                           </span>
                         )}
                       </td>
@@ -3898,12 +5016,39 @@ export const Dashboard: React.FC = () => {
                           </span>
                         )}
                       </td>
+                      <td className="px-3 py-2 text-right whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
+                        {canManageReportStay(report) && (
+                          !stay.isCheckedOut ? (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => handleCheckOutGuest(report)}
+                              className={cn(
+                                'px-2.5 py-1 rounded-lg text-[11px] font-bold text-white transition cursor-pointer disabled:opacity-50 inline-flex items-center gap-1',
+                                stay.isOverdue ? 'bg-rose-600 hover:bg-rose-700' : 'bg-slate-900 hover:bg-slate-800'
+                              )}
+                            >
+                              <LogOut className="w-3 h-3" />
+                              {isBusy ? '...' : 'ወጥቷል / Left'}
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => handleReactivateGuest(report)}
+                              className="px-2 py-1 rounded-lg text-[11px] font-semibold bg-white hover:bg-emerald-50 text-emerald-800 border border-emerald-200 transition cursor-pointer disabled:opacity-50"
+                            >
+                              {isBusy ? '...' : 'መልስ / Active'}
+                            </button>
+                          )
+                        )}
+                      </td>
                     </tr>
                   );
                 })}
                 {filteredReports.length === 0 && (
                   <tr>
-                    <td colSpan={7} className="px-4 py-10 text-center text-slate-400 text-xs">
+                    <td colSpan={8} className="px-4 py-10 text-center text-slate-400 text-xs">
                       {hasActiveReportFilters
                         ? 'በዚህ መስፈርት የተመዘገበ እንግዳ አልተገኘም / No matching guest records found'
                         : 'ምንም ሪፖርት አልተገኘም / No reports found'}
@@ -6144,8 +7289,7 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
               </div>
               {(() => {
                 const stay = getGuestStayInfo(selectedReport);
-                const canManageStay =
-                  profile?.role === 'receptionist' && selectedReport.receptionistUid === user?.uid;
+                const canManageStay = canManageReportStay(selectedReport);
                 const previewBaseMs = Math.max(
                   stay.expectedCheckOutDate?.getTime() || Date.now(),
                   Date.now()
@@ -6158,8 +7302,54 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                   Date.now() < stay.expectedCheckOutDate.getTime();
 
                 return (
-                  <div className="p-4 md:p-8 grid grid-cols-1 md:grid-cols-2 gap-8 overflow-y-auto flex-1 touch-pan-y">
-                    <div className="space-y-6">
+                  <div className="p-4 md:p-8 space-y-5 overflow-y-auto flex-1 touch-pan-y">
+                    <div
+                      className={cn(
+                        'p-3.5 rounded-2xl border flex flex-wrap items-center justify-between gap-3',
+                        stay.isCheckedOut
+                          ? 'bg-slate-100 border-slate-300 text-slate-800'
+                          : stay.isOverdue
+                            ? 'bg-rose-50 border-rose-300 text-rose-950'
+                            : 'bg-emerald-50 border-emerald-200 text-emerald-950'
+                      )}
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span
+                          className={cn(
+                            'w-2.5 h-2.5 rounded-full shrink-0',
+                            stay.isCheckedOut
+                              ? 'bg-slate-500'
+                              : stay.isOverdue
+                                ? 'bg-rose-600 animate-pulse'
+                                : 'bg-emerald-600'
+                          )}
+                        />
+                        <div className="min-w-0">
+                          <p className="text-xs sm:text-sm font-extrabold">
+                            {stay.isCheckedOut
+                              ? 'እንግዳው ከሆቴሉ ወጥቷል (አሁን ሆቴሉ ውስጥ የለም) / Guest Has Left Hotel'
+                              : stay.isOverdue
+                                ? `መውጫ ቀኑ አልፏል (${stay.overdueLabel}) — ሆቴሉ ውስጥ ይኖራል ወይስ ወጥቷል?`
+                                : 'እንግዳው አሁን ሆቴሉ ውስጥ ይገኛል (Active / Present in Hotel)'}
+                          </p>
+                          {stay.actualCheckOutDate ? (
+                            <p className="text-[11px] opacity-80 tabular-nums">
+                              የወጡበት ቀንና ሰዓት: {format(stay.actualCheckOutDate, 'MMM dd, yyyy HH:mm')}
+                            </p>
+                          ) : stay.expectedCheckOutDate ? (
+                            <p className="text-[11px] opacity-80 tabular-nums">
+                              የታቀደ መውጫ ቀን: {format(stay.expectedCheckOutDate, 'MMM dd, yyyy HH:mm')}
+                            </p>
+                          ) : null}
+                        </div>
+                      </div>
+                      <span className={cn('px-2.5 py-1 rounded-lg border text-xs font-extrabold', stay.badgeTone)}>
+                        {stay.badgeText}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
+                      <div className="space-y-6">
                       <section>
                         <h4 className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-3">Identity / ማንነት</h4>
                         <div className="space-y-3">
@@ -6332,6 +7522,26 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                         </div>
                       )}
 
+                      {canManageStay && stay.isCheckedOut && (
+                        <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-2.5 no-print">
+                          <h4 className="text-xs font-bold text-slate-800">
+                            እንግዳው አሁንም ሆቴሉ ውስጥ አለ? / Re-activate Stay
+                          </h4>
+                          <p className="text-[11px] text-slate-600">
+                            እንግዳው በስህተት ወጥቷል ተብሎ ከተመዘገበ ወይም ተመልሶ ከገባ «ሆቴሉ ውስጥ አለ» ብለው ይመልሱ።
+                          </p>
+                          <button
+                            type="button"
+                            disabled={isUpdatingStay}
+                            onClick={() => handleReactivateGuest(selectedReport)}
+                            className="w-full py-2 px-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition disabled:opacity-50 cursor-pointer"
+                          >
+                            <UserCheck className="w-3.5 h-3.5" />
+                            እንግዳው ሆቴሉ ውስጥ አለ (Active መልስ) / Mark Present Again
+                          </button>
+                        </div>
+                      )}
+
                       {selectedReport.isWantedMatch && profile?.role !== 'receptionist' && (
                         <div className="p-4 bg-red-50 border border-red-100 rounded-2xl flex items-start">
                           <ShieldAlert className="w-6 h-6 text-red-600 mr-3 shrink-0" />
@@ -6341,6 +7551,7 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                           </div>
                         </div>
                       )}
+                    </div>
                     </div>
                   </div>
                 );
