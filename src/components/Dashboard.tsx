@@ -14,6 +14,8 @@ import {
   ShieldAlert,
   Shield,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   Menu,
   X,
   MapPin,
@@ -283,8 +285,15 @@ export const Dashboard: React.FC = () => {
   const { user, profile } = useAuth();
   const { config, saveLogo } = useSystemConfig();
   const [activeTab, setActiveTab] = useState('overview');
+  const REPORTS_PAGE_SIZE = 50;
   const [reports, setReports] = useState<any[]>([]);
   const [reportFetchLimit, setReportFetchLimit] = useState(400);
+  const [reportPage, setReportPage] = useState(1);
+  const [folderReportPage, setFolderReportPage] = useState(1);
+  const [liveOverviewPage, setLiveOverviewPage] = useState(1);
+  const reportsTableTopRef = React.useRef<HTMLDivElement | null>(null);
+  const folderReportsTopRef = React.useRef<HTMLDivElement | null>(null);
+  const liveReportsTopRef = React.useRef<HTMLDivElement | null>(null);
   const [wantedPersons, setWantedPersons] = useState<any[]>([]);
   const [notifications, setNotifications] = useState<any[]>([]);
   const [isSidebarOpen, setIsSidebarOpen] = useState(() =>
@@ -315,6 +324,7 @@ export const Dashboard: React.FC = () => {
   const [showPoliceContactPopover, setShowPoliceContactPopover] = useState(false);
   const [policeContactSearch, setPoliceContactSearch] = useState('');
   const policeContactPopoverRef = React.useRef<HTMLDivElement | null>(null);
+  const policeContactPanelRef = React.useRef<HTMLDivElement | null>(null);
   const syncedPoliceContactKeysRef = React.useRef<Record<string, string>>({});
   const [allUsers, setAllUsers] = useState<any[]>([]);
   const [preRegisteredList, setPreRegisteredList] = useState<any[]>([]);
@@ -669,11 +679,11 @@ export const Dashboard: React.FC = () => {
 
   useEffect(() => {
     if (!showPoliceContactPopover) return;
-    const handleOutside = (event: MouseEvent) => {
-      if (
-        policeContactPopoverRef.current &&
-        !policeContactPopoverRef.current.contains(event.target as Node)
-      ) {
+    const handleOutside = (event: Event) => {
+      const target = event.target as Node;
+      const inTrigger = policeContactPopoverRef.current?.contains(target);
+      const inPanel = policeContactPanelRef.current?.contains(target);
+      if (!inTrigger && !inPanel) {
         setShowPoliceContactPopover(false);
       }
     };
@@ -682,10 +692,10 @@ export const Dashboard: React.FC = () => {
         setShowPoliceContactPopover(false);
       }
     };
-    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('pointerdown', handleOutside);
     window.addEventListener('keydown', handleEsc);
     return () => {
-      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('pointerdown', handleOutside);
       window.removeEventListener('keydown', handleEsc);
     };
   }, [showPoliceContactPopover]);
@@ -704,6 +714,166 @@ export const Dashboard: React.FC = () => {
       document.removeEventListener('visibilitychange', syncDayKey);
     };
   }, []);
+
+  useEffect(() => {
+    setReportPage(1);
+  }, [
+    reportSearchQuery,
+    arrivalDateRange.from,
+    arrivalDateRange.to,
+    departureDateRange.from,
+    departureDateRange.to,
+    reportStatusFilter,
+    reportPresenceFilter,
+    reportSortOrder,
+  ]);
+
+  useEffect(() => {
+    setFolderReportPage(1);
+  }, [
+    selectedHotelFolder?.uid,
+    selectedHotelFolder?.id,
+    selectedFolderDayFilter,
+    folderPresenceFilter,
+  ]);
+
+  useEffect(() => {
+    setLiveOverviewPage(1);
+  }, [selectedDashboardDay, showAllLiveRows]);
+
+  const getPaginationSequence = (
+    currentPage: number,
+    totalPages: number
+  ): (number | 'left-ellipsis' | 'right-ellipsis')[] => {
+    if (totalPages <= 7) {
+      return Array.from({ length: totalPages }, (_, i) => i + 1);
+    }
+    const pages: (number | 'left-ellipsis' | 'right-ellipsis')[] = [1];
+    const effectiveStart =
+      currentPage <= 3
+        ? 2
+        : currentPage >= totalPages - 2
+          ? Math.max(2, totalPages - 3)
+          : currentPage - 1;
+    const effectiveEnd =
+      currentPage <= 3
+        ? Math.min(totalPages - 1, 4)
+        : currentPage >= totalPages - 2
+          ? totalPages - 1
+          : currentPage + 1;
+
+    if (effectiveStart > 2) {
+      pages.push('left-ellipsis');
+    }
+
+    for (let p = effectiveStart; p <= effectiveEnd; p++) {
+      pages.push(p);
+    }
+
+    if (effectiveEnd < totalPages - 1) {
+      pages.push('right-ellipsis');
+    }
+
+    pages.push(totalPages);
+    return pages;
+  };
+
+  const renderPaginationBar = ({
+    currentPage,
+    totalItems,
+    pageSize = REPORTS_PAGE_SIZE,
+    onPageChange,
+    scrollTargetRef,
+    extraAction,
+  }: {
+    currentPage: number;
+    totalItems: number;
+    pageSize?: number;
+    onPageChange: (nextPage: number) => void;
+    scrollTargetRef?: React.RefObject<HTMLDivElement | null>;
+    extraAction?: React.ReactNode;
+  }) => {
+    if (totalItems === 0) return null;
+    const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
+    const safePage = Math.min(Math.max(1, currentPage), totalPages);
+    const startItem = (safePage - 1) * pageSize + 1;
+    const endItem = Math.min(totalItems, safePage * pageSize);
+    const sequence = getPaginationSequence(safePage, totalPages);
+
+    const handleSelectPage = (nextPage: number) => {
+      const clamped = Math.min(Math.max(1, nextPage), totalPages);
+      if (clamped === safePage) return;
+      onPageChange(clamped);
+      if (scrollTargetRef?.current) {
+        requestAnimationFrame(() => {
+          scrollTargetRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        });
+      }
+    };
+
+    return (
+      <div className="px-3 sm:px-4 py-3 border-t border-slate-200/80 bg-slate-50/80 flex flex-col sm:flex-row items-center justify-between gap-2.5 text-xs">
+        <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 text-slate-600 tabular-nums">
+          <span className="font-bold text-slate-800">
+            ከ {startItem} - {endItem}
+          </span>
+          <span className="text-slate-400">/</span>
+          <span>ጠቅላላ {totalItems} ሪፖርቶች</span>
+          <span className="px-2 py-0.5 rounded-md bg-white border border-slate-200 text-[11px] font-semibold text-slate-700">
+            ገጽ {safePage} ከ {totalPages} (50 በገጽ)
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-center gap-1.5">
+          <button
+            type="button"
+            disabled={safePage <= 1}
+            onClick={() => handleSelectPage(safePage - 1)}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white border border-slate-200 text-slate-700 font-semibold hover:bg-amber-50 hover:border-amber-300 disabled:opacity-40 disabled:pointer-events-none transition cursor-pointer"
+          >
+            <ChevronLeft className="w-3.5 h-3.5" />
+            <span>ቀዳሚ</span>
+          </button>
+
+          {sequence.map((entry, idx) =>
+            typeof entry === 'number' ? (
+              <button
+                key={entry}
+                type="button"
+                onClick={() => handleSelectPage(entry)}
+                aria-current={entry === safePage ? 'page' : undefined}
+                title={`ገጽ ${entry} (${(entry - 1) * pageSize + 1} - ${Math.min(totalItems, entry * pageSize)})`}
+                className={cn(
+                  'min-w-8 h-8 px-2 rounded-lg text-xs font-bold tabular-nums border transition cursor-pointer',
+                  entry === safePage
+                    ? 'bg-slate-900 text-amber-300 border-slate-900 shadow-xs'
+                    : 'bg-white text-slate-700 border-slate-200 hover:bg-amber-50 hover:border-amber-300'
+                )}
+              >
+                {entry}
+              </button>
+            ) : (
+              <span key={`${entry}-${idx}`} className="px-1 text-slate-400 font-bold select-none">
+                …
+              </span>
+            )
+          )}
+
+          <button
+            type="button"
+            disabled={safePage >= totalPages}
+            onClick={() => handleSelectPage(safePage + 1)}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white border border-slate-200 text-slate-700 font-semibold hover:bg-amber-50 hover:border-amber-300 disabled:opacity-40 disabled:pointer-events-none transition cursor-pointer"
+          >
+            <span>ቀጣይ</span>
+            <ChevronRight className="w-3.5 h-3.5" />
+          </button>
+
+          {extraAction}
+        </div>
+      </div>
+    );
+  };
 
   // --- Unified Browser/Mobile History & In-App Back Navigation ---
   type DashboardNavSnapshot = {
@@ -2058,8 +2228,11 @@ export const Dashboard: React.FC = () => {
             return format(parsed, 'yyyy-MM-dd') === activeDayKey;
           });
 
+    const liveTotalPages = Math.max(1, Math.ceil(liveTableReports.length / REPORTS_PAGE_SIZE));
+    const safeLivePage = Math.min(Math.max(1, liveOverviewPage), liveTotalPages);
+    const liveStartIdx = (safeLivePage - 1) * REPORTS_PAGE_SIZE;
     const visibleLiveReports = showAllLiveRows
-      ? liveTableReports
+      ? liveTableReports.slice(liveStartIdx, liveStartIdx + REPORTS_PAGE_SIZE)
       : liveTableReports.slice(0, 15);
 
     const statusData = [
@@ -3157,6 +3330,7 @@ export const Dashboard: React.FC = () => {
             </div>
           ) : (
             <>
+              <div ref={liveReportsTopRef} />
               {/* Mobile Clickable Live Table Rows (< md) */}
               <div className="md:hidden divide-y divide-slate-100">
                 {visibleLiveReports.map((report) => {
@@ -3390,16 +3564,24 @@ export const Dashboard: React.FC = () => {
                 </table>
               </div>
 
+              {showAllLiveRows && liveTableReports.length > REPORTS_PAGE_SIZE &&
+                renderPaginationBar({
+                  currentPage: safeLivePage,
+                  totalItems: liveTableReports.length,
+                  onPageChange: setLiveOverviewPage,
+                  scrollTargetRef: liveReportsTopRef,
+                })}
+
               {liveTableReports.length > 15 && (
                 <div className="p-3.5 bg-slate-50 border-t border-slate-100 text-center">
                   <button
                     type="button"
                     onClick={() => setShowAllLiveRows((prev) => !prev)}
-                    className="px-4 py-1.5 text-xs font-extrabold text-amber-700 hover:text-amber-800 hover:bg-amber-50 rounded-xl transition"
+                    className="px-4 py-1.5 text-xs font-extrabold text-amber-700 hover:text-amber-800 hover:bg-amber-50 rounded-xl transition cursor-pointer"
                   >
                     {showAllLiveRows
                       ? 'Show Top 15 / 15 ብቻ አሳይ'
-                      : `Show All ${liveTableReports.length} Reports / ሁሉንም (${liveTableReports.length}) አሳይ`}
+                      : `Show All ${liveTableReports.length} Reports (50/ገጽ) / ሁሉንም (${liveTableReports.length}) አሳይ`}
                   </button>
                 </div>
               )}
@@ -4055,6 +4237,13 @@ export const Dashboard: React.FC = () => {
         if (folderPresenceFilter === 'left') return stay.isCheckedOut;
         return true;
       });
+      const folderTotalPages = Math.max(1, Math.ceil(visibleFolderReports.length / REPORTS_PAGE_SIZE));
+      const safeFolderPage = Math.min(Math.max(1, folderReportPage), folderTotalPages);
+      const folderStartIndex = (safeFolderPage - 1) * REPORTS_PAGE_SIZE;
+      const paginatedFolderReports = visibleFolderReports.slice(
+        folderStartIndex,
+        folderStartIndex + REPORTS_PAGE_SIZE
+      );
 
       return (
         <div className="space-y-4">
@@ -4398,26 +4587,28 @@ export const Dashboard: React.FC = () => {
                     : 'ለዚህ አልጋ ቤት ምንም ሪፖርት አልተገኘም / No reports found in this hotel folder'}
               </div>
             ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-left border-collapse text-xs">
-                  <thead>
-                    <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
-                      <th className="px-3 py-2.5 w-10">#</th>
-                      <th className="px-3 py-2.5 whitespace-nowrap">ቀን / Date</th>
-                      <th className="px-3 py-2.5">እንግዳ / Guest</th>
-                      <th className="px-3 py-2.5 whitespace-nowrap">መታወቂያ / ID</th>
-                      <th className="px-3 py-2.5 whitespace-nowrap">ክፍል / Room</th>
-                      <th className="px-3 py-2.5 whitespace-nowrap">መገኘትና ቆይታ / Presence & Stay</th>
-                      <th className="px-3 py-2.5 whitespace-nowrap">ሁኔታ / Status</th>
-                      <th className="px-3 py-2.5 text-right whitespace-nowrap">እርምጃ / Action</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 font-normal text-slate-700">
-                    {visibleFolderReports.map((report, index) => {
-                      const stay = getGuestStayInfo(report);
-                      const departureDisplayDate = stay.actualCheckOutDate || stay.expectedCheckOutDate;
-                      const isUnreadPolice = profile?.role !== 'receptionist' && !report.isReadByPolice;
-                      const isBusy = updatingStayId === report.id;
+              <div ref={folderReportsTopRef}>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
+                        <th className="px-3 py-2.5 w-12">#</th>
+                        <th className="px-3 py-2.5 whitespace-nowrap">ቀን / Date</th>
+                        <th className="px-3 py-2.5">እንግዳ / Guest</th>
+                        <th className="px-3 py-2.5 whitespace-nowrap">መታወቂያ / ID</th>
+                        <th className="px-3 py-2.5 whitespace-nowrap">ክፍል / Room</th>
+                        <th className="px-3 py-2.5 whitespace-nowrap">መገኘትና ቆይታ / Presence & Stay</th>
+                        <th className="px-3 py-2.5 whitespace-nowrap">ሁኔታ / Status</th>
+                        <th className="px-3 py-2.5 text-right whitespace-nowrap">እርምጃ / Action</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 font-normal text-slate-700">
+                      {paginatedFolderReports.map((report, index) => {
+                        const rowNumber = folderStartIndex + index + 1;
+                        const stay = getGuestStayInfo(report);
+                        const departureDisplayDate = stay.actualCheckOutDate || stay.expectedCheckOutDate;
+                        const isUnreadPolice = profile?.role !== 'receptionist' && !report.isReadByPolice;
+                        const isBusy = updatingStayId === report.id;
                       return (
                         <tr
                           key={report.id}
@@ -4435,7 +4626,7 @@ export const Dashboard: React.FC = () => {
                                 : 'hover:bg-slate-50'
                           )}
                         >
-                          <td className="px-3 py-2 text-slate-400 tabular-nums">{index + 1}</td>
+                          <td className="px-3 py-2 text-slate-400 tabular-nums">{rowNumber}</td>
                           <td className="px-3 py-2 whitespace-nowrap tabular-nums text-slate-600">
                             {format(new Date(report.createdAt), 'MMM dd, yyyy HH:mm')}
                           </td>
@@ -4514,6 +4705,13 @@ export const Dashboard: React.FC = () => {
                   </tbody>
                 </table>
               </div>
+              {renderPaginationBar({
+                currentPage: safeFolderPage,
+                totalItems: visibleFolderReports.length,
+                onPageChange: setFolderReportPage,
+                scrollTargetRef: folderReportsTopRef,
+              })}
+            </div>
             )}
           </div>
         </div>
@@ -5317,6 +5515,14 @@ export const Dashboard: React.FC = () => {
       setReportPresenceFilter('all');
     };
 
+    const totalReportPages = Math.max(1, Math.ceil(filteredReports.length / REPORTS_PAGE_SIZE));
+    const safeReportPage = Math.min(Math.max(1, reportPage), totalReportPages);
+    const reportStartIndex = (safeReportPage - 1) * REPORTS_PAGE_SIZE;
+    const paginatedReports = filteredReports.slice(
+      reportStartIndex,
+      reportStartIndex + REPORTS_PAGE_SIZE
+    );
+
     return (
       <div className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -5541,13 +5747,42 @@ export const Dashboard: React.FC = () => {
           </div>
         </div>
 
-        {/* Clean Compact Chronological Table (Small/Normal Font, Clickable Rows) */}
-        <div className="bg-white rounded-2xl border border-slate-200/90 shadow-xs overflow-hidden">
+        {/* Clean Compact Chronological Table (50 per page, Clickable Rows) */}
+        <div
+          ref={reportsTableTopRef}
+          className="bg-white rounded-2xl border border-slate-200/90 shadow-xs overflow-hidden"
+        >
+          {filteredReports.length > REPORTS_PAGE_SIZE && (
+            <div className="px-3.5 py-2 bg-slate-50 border-b border-slate-200/80 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <span className="font-bold text-slate-700 tabular-nums">
+                ገጽ {safeReportPage} ከ {totalReportPages} · ከ {reportStartIndex + 1} እስከ{' '}
+                {Math.min(filteredReports.length, reportStartIndex + REPORTS_PAGE_SIZE)} (ጠቅላላ {filteredReports.length})
+              </span>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  disabled={safeReportPage <= 1}
+                  onClick={() => setReportPage(safeReportPage - 1)}
+                  className="px-2 py-0.5 rounded-md bg-white border border-slate-200 text-slate-700 font-semibold hover:bg-amber-50 disabled:opacity-40 cursor-pointer"
+                >
+                  ‹ ቀዳሚ
+                </button>
+                <button
+                  type="button"
+                  disabled={safeReportPage >= totalReportPages}
+                  onClick={() => setReportPage(safeReportPage + 1)}
+                  className="px-2 py-0.5 rounded-md bg-white border border-slate-200 text-slate-700 font-semibold hover:bg-amber-50 disabled:opacity-40 cursor-pointer"
+                >
+                  ቀጣይ ›
+                </button>
+              </div>
+            </div>
+          )}
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse text-xs">
               <thead>
                 <tr className="bg-slate-900 text-slate-200 text-[11px] font-semibold">
-                  <th className="px-3 py-2.5 w-10">#</th>
+                  <th className="px-3 py-2.5 w-12">#</th>
                   <th
                     onClick={() => setReportSortOrder((prev) => (prev === 'desc' ? 'asc' : 'desc'))}
                     className="px-3 py-2.5 whitespace-nowrap cursor-pointer hover:text-amber-300 select-none"
@@ -5564,7 +5799,8 @@ export const Dashboard: React.FC = () => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 font-normal text-slate-700">
-                {filteredReports.map((report, index) => {
+                {paginatedReports.map((report, index) => {
+                  const rowNumber = reportStartIndex + index + 1;
                   const stay = getGuestStayInfo(report);
                   const departureDisplayDate = stay.actualCheckOutDate || stay.expectedCheckOutDate;
                   const isUnreadPolice = profile?.role !== 'receptionist' && !report.isReadByPolice;
@@ -5586,7 +5822,7 @@ export const Dashboard: React.FC = () => {
                             : 'hover:bg-slate-50'
                       )}
                     >
-                      <td className="px-3 py-2 text-slate-400 tabular-nums">{index + 1}</td>
+                      <td className="px-3 py-2 text-slate-400 tabular-nums">{rowNumber}</td>
                       <td className="px-3 py-2 whitespace-nowrap tabular-nums text-slate-600">
                         {stay.checkInDate
                           ? format(stay.checkInDate, 'MMM dd, yyyy HH:mm')
@@ -5683,17 +5919,22 @@ export const Dashboard: React.FC = () => {
               </tbody>
             </table>
           </div>
-          {profile?.role === 'regional_police' && reports.length >= reportFetchLimit && (
-            <div className="p-3 border-t border-slate-100 bg-slate-50/60 flex justify-center">
-              <button
-                type="button"
-                onClick={() => setReportFetchLimit((prev) => prev + 150)}
-                className="px-4 py-1.5 rounded-xl bg-white hover:bg-amber-50 border border-slate-200 hover:border-amber-300 text-xs font-semibold text-slate-700 transition cursor-pointer"
-              >
-                Load Older Reports / ተጨማሪ ሪፖርቶች ጫን
-              </button>
-            </div>
-          )}
+          {renderPaginationBar({
+            currentPage: safeReportPage,
+            totalItems: filteredReports.length,
+            onPageChange: setReportPage,
+            scrollTargetRef: reportsTableTopRef,
+            extraAction:
+              profile?.role === 'regional_police' && reports.length >= reportFetchLimit ? (
+                <button
+                  type="button"
+                  onClick={() => setReportFetchLimit((prev) => prev + 250)}
+                  className="ml-1 px-3 py-1.5 rounded-lg bg-amber-50 hover:bg-amber-100 border border-amber-300 text-xs font-bold text-amber-900 transition cursor-pointer"
+                >
+                  ተጨማሪ ሪፖርቶች ጫን / Load Older
+                </button>
+              ) : null,
+          })}
         </div>
       </div>
     );
@@ -6669,14 +6910,16 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
             return (
               <div
                 key={copyKey}
-                className="flex items-center justify-between gap-2 bg-slate-50/80 border border-slate-200/80 rounded-lg px-2.5 py-1.5"
+                className="flex flex-wrap items-center justify-between gap-2 bg-slate-50/80 border border-slate-200/80 rounded-lg px-2.5 py-2"
               >
-                <div className="min-w-0">
-                  <p className="text-xs font-extrabold text-slate-900 truncate">{officer.fullName}</p>
+                <div className="min-w-0 flex-1 basis-[150px]">
+                  <p className="text-xs font-extrabold text-slate-900 break-words whitespace-normal leading-snug">
+                    {officer.fullName}
+                  </p>
                   {officer.phoneNumber ? (
                     <a
                       href={`tel:${sanitizePhoneHref(officer.phoneNumber)}`}
-                      className="text-xs font-extrabold text-amber-700 hover:underline tabular-nums inline-flex items-center gap-1"
+                      className="text-xs font-extrabold text-amber-700 hover:underline tabular-nums inline-flex items-center gap-1 mt-0.5 break-all"
                     >
                       <Phone className="w-3 h-3 shrink-0" />
                       {officer.phoneNumber}
@@ -6686,12 +6929,12 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                   )}
                 </div>
                 {officer.phoneNumber && (
-                  <div className="flex items-center gap-1 shrink-0">
+                  <div className="flex items-center gap-1.5 shrink-0">
                     <button
                       type="button"
                       onClick={() => handleCopyPhoneNumber(officer.phoneNumber, copyKey)}
                       className={cn(
-                        'px-2 py-1 rounded-md text-[10px] font-extrabold border transition inline-flex items-center gap-1 cursor-pointer',
+                        'px-2.5 py-1 rounded-md text-[10px] font-extrabold border transition inline-flex items-center gap-1 cursor-pointer',
                         isCopied
                           ? 'bg-emerald-600 border-emerald-600 text-white'
                           : 'bg-white hover:bg-amber-50 border-slate-200 text-slate-700'
@@ -6703,7 +6946,7 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                     </button>
                     <a
                       href={`tel:${sanitizePhoneHref(officer.phoneNumber)}`}
-                      className="px-2 py-1 rounded-md text-[10px] font-extrabold bg-emerald-600 hover:bg-emerald-700 text-white transition inline-flex items-center gap-1"
+                      className="px-2.5 py-1 rounded-md text-[10px] font-extrabold bg-emerald-600 hover:bg-emerald-700 text-white transition inline-flex items-center gap-1"
                       title="አሁን ይደውሉ / Call Now"
                     >
                       <Phone className="w-3 h-3" />
@@ -6875,7 +7118,7 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
       {/* Main Content */}
       <main className="flex-1 flex flex-col h-[100dvh] overflow-hidden bg-slate-100/60 min-w-0">
         {/* Header */}
-        <header className="h-16 sm:h-20 bg-white/95 backdrop-blur-md border-b border-slate-200/90 px-3 sm:px-6 md:px-8 flex items-center justify-between gap-2 shrink-0 shadow-xs z-20">
+        <header className="relative h-16 sm:h-20 bg-white/95 backdrop-blur-md border-b border-slate-200/90 px-3 sm:px-6 md:px-8 flex items-center justify-between gap-2 shrink-0 shadow-xs z-30">
           <div className="flex items-center space-x-2 sm:space-x-3 min-w-0">
             <button 
               onClick={() => {
@@ -6933,14 +7176,14 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
               />
             </div>
 
-            {/* Top-Right Police Contact Indicator Box (All Pages for Receptionist; Police Directory Popover for Police) */}
+            {/* Top-Right Police Contact Trigger Button (All Pages for Receptionist; Police Directory for Police) */}
             {profile?.role === 'receptionist' ? (
               <div ref={policeContactPopoverRef} className="relative no-print">
                 <button
                   type="button"
                   onClick={() => setShowPoliceContactPopover((prev) => !prev)}
                   className={cn(
-                    'flex items-center gap-2 px-2 sm:px-2.5 py-1.5 rounded-xl border transition shadow-2xs cursor-pointer text-left',
+                    'flex items-center gap-1.5 sm:gap-2 px-2 sm:px-2.5 py-1.5 rounded-xl border transition shadow-2xs cursor-pointer text-left',
                     showPoliceContactPopover
                       ? 'bg-amber-100 border-amber-400 text-slate-950'
                       : 'bg-amber-50/90 hover:bg-amber-100/80 border-amber-300/80 text-slate-900'
@@ -6970,7 +7213,7 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                     </p>
                   </div>
                   <span className="sm:hidden text-[10px] font-black text-amber-950 whitespace-nowrap">
-                    ፖሊስ
+                    የፖሊስ ስልክ
                   </span>
                   <ChevronDown
                     className={cn(
@@ -6979,49 +7222,6 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                     )}
                   />
                 </button>
-
-                {showPoliceContactPopover && (
-                  <div className="absolute right-0 top-full mt-2 w-[min(92vw,370px)] bg-white rounded-2xl border border-amber-200 shadow-2xl z-50 overflow-hidden">
-                    <div className="px-3.5 py-2.5 bg-slate-950 text-white flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <p className="text-[11px] font-extrabold text-amber-300 leading-snug">
-                          ለሚያጋጥምዎት ችግር በዚህ ስልክ ቁጥር ለፖሊሱ ይደውሉ
-                        </p>
-                        <p className="text-[10px] text-slate-300 truncate mt-0.5">
-                          አድራሻ: {formatAddressSummary(profile?.hotelAddress)}
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => setShowPoliceContactPopover(false)}
-                        className="p-1 text-slate-400 hover:text-white rounded-lg cursor-pointer shrink-0"
-                      >
-                        <X className="w-4 h-4" />
-                      </button>
-                    </div>
-                    <div className="p-3 bg-amber-50/40 space-y-2.5 max-h-[65vh] overflow-y-auto custom-scrollbar">
-                      {renderReceptionistPoliceGroup(
-                        matchedReceptionistPolice.kebele,
-                        'የቀበሌ ፖሊስ / Kebele Police',
-                        'የዚህ ቀበሌ ፖሊስ ስልክ ገና አልተመዘገበም',
-                        'hdr-kebele'
-                      )}
-                      {renderReceptionistPoliceGroup(
-                        matchedReceptionistPolice.wereda,
-                        'የወረዳ ፖሊስ / Wereda Police',
-                        'የዚህ ወረዳ ፖሊስ ስልክ ገና አልተመዘገበም',
-                        'hdr-wereda'
-                      )}
-                      {matchedReceptionistPolice.cityOrZone.length > 0 &&
-                        renderReceptionistPoliceGroup(
-                          matchedReceptionistPolice.cityOrZone,
-                          'የከተማ / ዞን ፖሊስ',
-                          '',
-                          'hdr-cityzone'
-                        )}
-                    </div>
-                  </div>
-                )}
               </div>
             ) : (
               <div ref={policeContactPopoverRef} className="relative no-print">
@@ -7029,7 +7229,7 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                   type="button"
                   onClick={() => setShowPoliceContactPopover((prev) => !prev)}
                   className={cn(
-                    'flex items-center gap-1.5 px-2.5 py-2 rounded-xl border text-xs font-bold transition shadow-2xs cursor-pointer',
+                    'flex items-center gap-1.5 px-2 sm:px-2.5 py-2 rounded-xl border text-xs font-bold transition shadow-2xs cursor-pointer',
                     showPoliceContactPopover
                       ? 'bg-amber-50 border-amber-400 text-amber-900'
                       : 'bg-white hover:bg-slate-50 border-slate-200 text-slate-700'
@@ -7039,121 +7239,6 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                   <Phone className="w-4 h-4 text-amber-600 shrink-0" />
                   <span className="hidden xl:inline whitespace-nowrap">የፖሊስ ስልኮች</span>
                 </button>
-
-                {showPoliceContactPopover && (
-                  <div className="absolute right-0 top-full mt-2 w-[min(92vw,370px)] bg-white rounded-2xl border border-slate-200 shadow-2xl z-50 overflow-hidden">
-                    <div className="px-3.5 py-2.5 bg-slate-950 text-white flex items-center justify-between gap-2">
-                      <div className="min-w-0">
-                        <p className="text-xs font-extrabold text-amber-300 flex items-center gap-1.5">
-                          <Phone className="w-3.5 h-3.5" />
-                          የፖሊስ አባላት ስልክ ማውጫ
-                        </p>
-                        <p className="text-[10px] text-slate-300">
-                          ፖሊሶችን በስልክ ደውለው ለማግኘት (ያለ የይለፍ ቃል)
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => setShowPoliceContactPopover(false)}
-                        className="p-1 text-slate-400 hover:text-white rounded-lg cursor-pointer shrink-0"
-                      >
-                        <X className="w-4 h-4" />
-                      </button>
-                    </div>
-                    <div className="p-2.5 border-b border-slate-100 bg-slate-50">
-                      <div className="relative">
-                        <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
-                        <input
-                          type="text"
-                          value={policeContactSearch}
-                          onChange={(e) => setPoliceContactSearch(e.target.value)}
-                          placeholder="ስም፣ ስልክ ወይም አድራሻ ፈልግ..."
-                          className="w-full pl-8 pr-3 py-1.5 rounded-lg border border-slate-200 bg-white text-xs outline-none focus:ring-2 focus:ring-amber-500"
-                        />
-                      </div>
-                    </div>
-                    <div className="p-2.5 space-y-2 max-h-[55vh] overflow-y-auto custom-scrollbar">
-                      {(() => {
-                        const q = policeContactSearch.trim().toLowerCase();
-                        const filtered = policeContacts
-                          .filter((c) => {
-                            if (!q) return true;
-                            const hay = [
-                              c.fullName,
-                              c.phoneNumber,
-                              c.role,
-                              formatAddressSummary(c.policeJurisdiction),
-                            ]
-                              .filter(Boolean)
-                              .join(' ')
-                              .toLowerCase();
-                            return hay.includes(q);
-                          })
-                          .sort((a, b) => (a.fullName || '').localeCompare(b.fullName || ''));
-                        if (filtered.length === 0) {
-                          return (
-                            <p className="text-center text-xs text-slate-400 py-5">
-                              ምንም የተመዘገበ የፖሊስ ስልክ አልተገኘም
-                            </p>
-                          );
-                        }
-                        return filtered.map((c) => {
-                          const cid = c.uid || c.id;
-                          const copyKey = `pdir-${cid}`;
-                          const isCopied = copiedField === `phone-${copyKey}`;
-                          return (
-                            <div
-                              key={cid}
-                              className="p-2.5 rounded-xl border border-slate-200 bg-slate-50/70 flex items-center justify-between gap-2"
-                            >
-                              <div className="min-w-0">
-                                <p className="text-xs font-bold text-slate-900 truncate">{c.fullName}</p>
-                                <p className="text-[10px] font-semibold text-slate-500 truncate">
-                                  {c.role?.replace('_', ' ')} · {formatAddressSummary(c.policeJurisdiction)}
-                                </p>
-                                {c.phoneNumber ? (
-                                  <a
-                                    href={`tel:${sanitizePhoneHref(c.phoneNumber)}`}
-                                    className="text-xs font-extrabold text-amber-700 hover:underline tabular-nums inline-flex items-center gap-1 mt-0.5"
-                                  >
-                                    <Phone className="w-3 h-3" />
-                                    {c.phoneNumber}
-                                  </a>
-                                ) : (
-                                  <span className="text-[10px] text-slate-400">ስልክ የለም</span>
-                                )}
-                              </div>
-                              {c.phoneNumber && (
-                                <div className="flex items-center gap-1 shrink-0">
-                                  <button
-                                    type="button"
-                                    onClick={() => handleCopyPhoneNumber(c.phoneNumber, copyKey)}
-                                    className={cn(
-                                      'px-2 py-1 rounded-md text-[10px] font-bold border transition cursor-pointer inline-flex items-center gap-1',
-                                      isCopied
-                                        ? 'bg-emerald-600 border-emerald-600 text-white'
-                                        : 'bg-white hover:bg-amber-50 border-slate-200 text-slate-700'
-                                    )}
-                                  >
-                                    {isCopied ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-                                    {isCopied ? 'ተገልብጧል' : 'ኮፒ'}
-                                  </button>
-                                  <a
-                                    href={`tel:${sanitizePhoneHref(c.phoneNumber)}`}
-                                    className="px-2 py-1 rounded-md text-[10px] font-bold bg-emerald-600 hover:bg-emerald-700 text-white transition inline-flex items-center gap-1"
-                                  >
-                                    <Phone className="w-3 h-3" />
-                                    ደውል
-                                  </a>
-                                </div>
-                              )}
-                            </div>
-                          );
-                        });
-                      })()}
-                    </div>
-                  </div>
-                )}
               </div>
             )}
 
@@ -7177,6 +7262,175 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
               )}
             </button>
           </div>
+
+          {/* Responsive Header-Anchored Police Contact Box (Never clipped on mobile or desktop) */}
+          {showPoliceContactPopover && (
+            <div
+              ref={policeContactPanelRef}
+              className={cn(
+                'absolute inset-x-2 sm:left-auto sm:right-4 md:right-6 top-full mt-1.5 sm:w-[390px] max-w-[calc(100vw-1rem)] max-h-[calc(100dvh-5.25rem)] bg-white rounded-2xl shadow-2xl z-50 flex flex-col overflow-hidden no-print border',
+                profile?.role === 'receptionist' ? 'border-amber-200' : 'border-slate-200'
+              )}
+            >
+              {profile?.role === 'receptionist' ? (
+                <>
+                  <div className="px-3.5 py-2.5 bg-slate-950 text-white flex items-start justify-between gap-2 shrink-0">
+                    <div className="min-w-0">
+                      <p className="text-xs font-extrabold text-amber-300 leading-snug">
+                        ለሚያጋጥምዎት ችግር በዚህ ስልክ ቁጥር ለፖሊሱ ይደውሉ
+                      </p>
+                      <p className="text-[11px] text-slate-300 break-words whitespace-normal mt-0.5">
+                        አድራሻ: {formatAddressSummary(profile?.hotelAddress)}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setShowPoliceContactPopover(false)}
+                      className="p-1 text-slate-400 hover:text-white rounded-lg cursor-pointer shrink-0"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                  <div className="p-3 bg-amber-50/40 space-y-2.5 flex-1 min-h-0 overflow-y-auto custom-scrollbar">
+                    {renderReceptionistPoliceGroup(
+                      matchedReceptionistPolice.kebele,
+                      'የቀበሌ ፖሊስ / Kebele Police',
+                      'የዚህ ቀበሌ ፖሊስ ስልክ ገና አልተመዘገበም',
+                      'hdr-kebele'
+                    )}
+                    {renderReceptionistPoliceGroup(
+                      matchedReceptionistPolice.wereda,
+                      'የወረዳ ፖሊስ / Wereda Police',
+                      'የዚህ ወረዳ ፖሊስ ስልክ ገና አልተመዘገበም',
+                      'hdr-wereda'
+                    )}
+                    {matchedReceptionistPolice.cityOrZone.length > 0 &&
+                      renderReceptionistPoliceGroup(
+                        matchedReceptionistPolice.cityOrZone,
+                        'የከተማ / ዞን ፖሊስ',
+                        '',
+                        'hdr-cityzone'
+                      )}
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="px-3.5 py-2.5 bg-slate-950 text-white flex items-start justify-between gap-2 shrink-0">
+                    <div className="min-w-0">
+                      <p className="text-xs font-extrabold text-amber-300 flex items-center gap-1.5">
+                        <Phone className="w-3.5 h-3.5 shrink-0" />
+                        የፖሊስ አባላት ስልክ ማውጫ
+                      </p>
+                      <p className="text-[11px] text-slate-300 break-words whitespace-normal mt-0.5">
+                        ፖሊሶችን በስልክ ደውለው ለማግኘት (ያለ የይለፍ ቃል)
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setShowPoliceContactPopover(false)}
+                      className="p-1 text-slate-400 hover:text-white rounded-lg cursor-pointer shrink-0"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                  <div className="p-2.5 border-b border-slate-100 bg-slate-50 shrink-0">
+                    <div className="relative">
+                      <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="text"
+                        value={policeContactSearch}
+                        onChange={(e) => setPoliceContactSearch(e.target.value)}
+                        placeholder="ስም፣ ስልክ ወይም አድራሻ ፈልግ..."
+                        className="w-full pl-8 pr-3 py-1.5 rounded-lg border border-slate-200 bg-white text-xs outline-none focus:ring-2 focus:ring-amber-500"
+                      />
+                    </div>
+                  </div>
+                  <div className="p-2.5 space-y-2 flex-1 min-h-0 overflow-y-auto custom-scrollbar">
+                    {(() => {
+                      const q = policeContactSearch.trim().toLowerCase();
+                      const filtered = policeContacts
+                        .filter((c) => {
+                          if (!q) return true;
+                          const hay = [
+                            c.fullName,
+                            c.phoneNumber,
+                            c.role,
+                            formatAddressSummary(c.policeJurisdiction),
+                          ]
+                            .filter(Boolean)
+                            .join(' ')
+                            .toLowerCase();
+                          return hay.includes(q);
+                        })
+                        .sort((a, b) => (a.fullName || '').localeCompare(b.fullName || ''));
+                      if (filtered.length === 0) {
+                        return (
+                          <p className="text-center text-xs text-slate-400 py-5">
+                            ምንም የተመዘገበ የፖሊስ ስልክ አልተገኘም
+                          </p>
+                        );
+                      }
+                      return filtered.map((c) => {
+                        const cid = c.uid || c.id;
+                        const copyKey = `pdir-${cid}`;
+                        const isCopied = copiedField === `phone-${copyKey}`;
+                        return (
+                          <div
+                            key={cid}
+                            className="p-2.5 rounded-xl border border-slate-200 bg-slate-50/70 flex flex-wrap items-center justify-between gap-2"
+                          >
+                            <div className="min-w-0 flex-1 basis-[170px]">
+                              <p className="text-xs font-bold text-slate-900 break-words whitespace-normal leading-snug">
+                                {c.fullName}
+                              </p>
+                              <p className="text-[11px] font-semibold text-slate-500 break-words whitespace-normal leading-snug mt-0.5">
+                                {c.role?.replace('_', ' ')} · {formatAddressSummary(c.policeJurisdiction)}
+                              </p>
+                              {c.phoneNumber ? (
+                                <a
+                                  href={`tel:${sanitizePhoneHref(c.phoneNumber)}`}
+                                  className="text-xs font-extrabold text-amber-700 hover:underline tabular-nums inline-flex items-center gap-1 mt-1 break-all"
+                                >
+                                  <Phone className="w-3 h-3 shrink-0" />
+                                  {c.phoneNumber}
+                                </a>
+                              ) : (
+                                <span className="text-[10px] text-slate-400 block mt-0.5">ስልክ የለም</span>
+                              )}
+                            </div>
+                            {c.phoneNumber && (
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => handleCopyPhoneNumber(c.phoneNumber, copyKey)}
+                                  className={cn(
+                                    'px-2.5 py-1 rounded-md text-[10px] font-bold border transition cursor-pointer inline-flex items-center gap-1',
+                                    isCopied
+                                      ? 'bg-emerald-600 border-emerald-600 text-white'
+                                      : 'bg-white hover:bg-amber-50 border-slate-200 text-slate-700'
+                                  )}
+                                >
+                                  {isCopied ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                                  {isCopied ? 'ተገልብጧል' : 'ኮፒ'}
+                                </button>
+                                <a
+                                  href={`tel:${sanitizePhoneHref(c.phoneNumber)}`}
+                                  className="px-2.5 py-1 rounded-md text-[10px] font-bold bg-emerald-600 hover:bg-emerald-700 text-white transition inline-flex items-center gap-1"
+                                >
+                                  <Phone className="w-3 h-3" />
+                                  ደውል
+                                </a>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      });
+                    })()}
+                  </div>
+                </>
+              )}
+            </div>
+          )}
         </header>
 
         {/* Content Area */}
@@ -7566,7 +7820,7 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                         <Phone className="w-3.5 h-3.5 text-amber-700 shrink-0" />
                         ለሚያጋጥምዎት ችግር በዚህ ስልክ ቁጥር ለፖሊሱ ይደውሉ
                       </p>
-                      <span className="text-[10px] font-semibold text-amber-800 truncate">
+                      <span className="text-[10px] font-semibold text-amber-800 break-words whitespace-normal">
                         {formatAddressSummary(profile?.hotelAddress)}
                       </span>
                     </div>
