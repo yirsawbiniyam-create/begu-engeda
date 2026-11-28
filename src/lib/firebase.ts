@@ -3,8 +3,10 @@ import { getAuth } from 'firebase/auth';
 import { 
   initializeFirestore, 
   getFirestore,
+  enableIndexedDbPersistence,
   persistentLocalCache, 
-  persistentMultipleTabManager 
+  persistentMultipleTabManager,
+  persistentSingleTabManager
 } from 'firebase/firestore';
 import { getStorage } from 'firebase/storage';
 
@@ -21,6 +23,8 @@ export const firebaseConfig = {
 const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 
 let firestoreDb;
+let offlinePersistenceEnabled = false;
+
 try {
   firestoreDb = initializeFirestore(app, {
     experimentalAutoDetectLongPolling: true,
@@ -28,11 +32,28 @@ try {
       tabManager: persistentMultipleTabManager()
     })
   });
+  offlinePersistenceEnabled = true;
 } catch {
-  firestoreDb = getFirestore(app);
+  try {
+    firestoreDb = initializeFirestore(app, {
+      experimentalAutoDetectLongPolling: true,
+      localCache: persistentLocalCache({
+        tabManager: persistentSingleTabManager({ forceOwnership: true })
+      })
+    });
+    offlinePersistenceEnabled = true;
+  } catch {
+    firestoreDb = getFirestore(app);
+    enableIndexedDbPersistence(firestoreDb).then(() => {
+      offlinePersistenceEnabled = true;
+    }).catch(() => {
+      // Persistence unavailable (e.g., private browsing or already initialized)
+    });
+  }
 }
 
 export const db = firestoreDb;
+export const isOfflinePersistenceEnabled = () => offlinePersistenceEnabled;
 export const auth = getAuth(app);
 export const storage = getStorage(app);
 

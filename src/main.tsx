@@ -8,3 +8,11 @@ createRoot(document.getElementById('root')!).render(
     <App />
   </StrictMode>,
 );
+
+if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
+  window.addEventListener('load', () => {
+    if ((import.meta as unknown as { env?: { PROD?: boolean } }).env?.PROD) {
+      navigator.serviceWorker.register('/sw.js').catch(() => {});
+    }
+  });
+}

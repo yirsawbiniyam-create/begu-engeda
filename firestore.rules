@@ -24,7 +24,7 @@ service cloud.firestore {
 
     function isRegionalPolice() {
       return isAuthenticated() && (
-        request.auth.token.email == 'policeregion551@gmail.com' ||
+        ('email' in request.auth.token && request.auth.token.email.lower() == 'policeregion551@gmail.com') ||
         (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
          getUserData().get('role', '') == 'regional_police')
       );
@@ -42,7 +42,7 @@ service cloud.firestore {
     function matchesPoliceScope(hotelAddr) {
       let jur = getUserData().get('policeJurisdiction', {});
       let role = getUserData().get('role', '');
-      return (
+      return hotelAddr is map && (
         (role == 'zone_police' && jur.get('zone', '') != '' && hotelAddr.get('zone', '') == jur.get('zone', '')) ||
         (role == 'city_police' && jur.get('city', '') != '' && hotelAddr.get('city', '') == jur.get('city', '')) ||
         (role == 'kebele_police' && jur.get('kebele', '') != '' && hotelAddr.get('kebele', '') == jur.get('kebele', '')) ||
@@ -159,15 +159,19 @@ service cloud.firestore {
 
     match /users/{userId} {
       // Regional Admin can read all user accounts; owners can read their own profile;
-      // local police officers can only read receptionist/hotel directory entries (never other officers' credentials).
+      // local police officers can ONLY read receptionist/hotel entries within their own jurisdiction.
       allow get: if isValidId(userId) && isAuthenticated() && (
         isOwner(userId) ||
         isRegionalPolice() ||
-        (isPolice() && resource.data.role == 'receptionist')
+        (isPolice() &&
+         resource.data.role == 'receptionist' &&
+         matchesPoliceScope(resource.data.get('hotelAddress', {})))
       );
       allow list: if isAuthenticated() && (
         isRegionalPolice() ||
-        (isPolice() && resource.data.role == 'receptionist')
+        (isPolice() &&
+         resource.data.role == 'receptionist' &&
+         matchesPoliceScope(resource.data.get('hotelAddress', {})))
       );
 
       // Self-registration is strictly limited to the 'receptionist' role;
@@ -178,16 +182,12 @@ service cloud.firestore {
                       (isRegionalPolice() && request.resource.data.role != 'regional_police')
                     );
 
+      // Only the account owner (excluding role/jurisdiction changes) or Regional Police Admin can update profiles/credentials.
       allow update: if isValidId(userId) && isAuthenticated() && (
         (isOwner(userId) &&
          isValidUser(request.resource.data, userId) &&
          request.resource.data.role == resource.data.role &&
          request.resource.data.get('policeJurisdiction', null) == resource.data.get('policeJurisdiction', null)) ||
-        (isPolice() &&
-         resource.data.role == 'receptionist' &&
-         request.resource.data.role == 'receptionist' &&
-         request.resource.data.get('uid', userId) == resource.data.get('uid', userId) &&
-         isValidUser(request.resource.data, userId)) ||
         (isRegionalPolice() && isValidUser(request.resource.data, userId))
       );
 
@@ -195,30 +195,14 @@ service cloud.firestore {
     }
 
     match /usernames/{username} {
-      // Allow single-document lookup during login while preventing public user enumeration via list queries.
+      // Allow single-document lookup during login; only Regional Police Admin can list or modify credentials.
       allow get: if isValidId(username);
-      allow list: if isPolice();
-      allow create: if isValidId(username) && isAuthenticated() &&
-                    isValidUsernameMapping(request.resource.data) && (
-                      isRegionalPolice() ||
-                      (isPolice() &&
-                       exists(/databases/$(database)/documents/users/$(request.resource.data.uid)) &&
-                       get(/databases/$(database)/documents/users/$(request.resource.data.uid)).data.role == 'receptionist')
-                    );
-      allow update: if isValidId(username) && isAuthenticated() &&
-                    isValidUsernameMapping(request.resource.data) && (
-                      isRegionalPolice() ||
-                      (isPolice() &&
-                       request.resource.data.uid == resource.data.uid &&
-                       exists(/databases/$(database)/documents/users/$(resource.data.uid)) &&
-                       get(/databases/$(database)/documents/users/$(resource.data.uid)).data.role == 'receptionist')
-                    );
-      allow delete: if isValidId(username) && isAuthenticated() && (
-                      isRegionalPolice() ||
-                      (isPolice() &&
-                       exists(/databases/$(database)/documents/users/$(resource.data.uid)) &&
-                       get(/databases/$(database)/documents/users/$(resource.data.uid)).data.role == 'receptionist')
-                    );
+      allow list: if isRegionalPolice();
+      allow create: if isValidId(username) && isRegionalPolice() &&
+                    isValidUsernameMapping(request.resource.data);
+      allow update: if isValidId(username) && isRegionalPolice() &&
+                    isValidUsernameMapping(request.resource.data);
+      allow delete: if isValidId(username) && isRegionalPolice();
     }
 
     match /reports/{reportId} {
@@ -235,11 +219,14 @@ service cloud.firestore {
       );
 
       allow create: if isValidId(reportId) && isAuthenticated() &&
-                    exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-                    getUserData().get('role', '') == 'receptionist' &&
-                    request.resource.data.receptionistUid == request.auth.uid &&
                     request.resource.data.isReadByPolice == false &&
-                    isValidReport(request.resource.data);
+                    isValidReport(request.resource.data) && (
+                      (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+                       getUserData().get('role', '') == 'receptionist' &&
+                       request.resource.data.receptionistUid == request.auth.uid) ||
+                      isRegionalPolice() ||
+                      (isPolice() && matchesPoliceScope(request.resource.data.hotelAddress))
+                    );
 
       allow update: if isValidId(reportId) && isAuthenticated() && (
         isRegionalPolice() ||

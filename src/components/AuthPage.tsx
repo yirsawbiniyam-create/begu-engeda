@@ -128,7 +128,7 @@ export const AuthPage: React.FC = () => {
         // Resolve username to email if user entered a username instead of an email
         let loginEmail = cleanEmail;
         if (!loginEmail.includes('@')) {
-          const usernameKey = loginEmail.replace(/[^a-z0-9._-]/g, '');
+          const usernameKey = loginEmail.replace(/\s+/g, '_').replace(/[^a-z0-9._-]/g, '');
           const usernameSnap = await getDoc(doc(db, 'usernames', usernameKey));
           if (usernameSnap.exists() && usernameSnap.data()?.email) {
             loginEmail = String(usernameSnap.data().email).toLowerCase().trim();

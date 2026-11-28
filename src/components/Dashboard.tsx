@@ -51,7 +51,8 @@ import {
   Youtube,
   TrendingUp,
   Presentation,
-  List
+  List,
+  AlertTriangle
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { 
@@ -80,9 +81,13 @@ import {
   updateDoc, 
   deleteDoc, 
   doc, 
-  getDocs 
+  getDoc,
+  getDocs,
+  writeBatch,
+  type Query,
+  type DocumentData
 } from 'firebase/firestore';
-import { createUserWithEmailAndPassword, signOut as firebaseSignOut } from 'firebase/auth';
+import { createUserWithEmailAndPassword, signInWithEmailAndPassword, signOut as firebaseSignOut } from 'firebase/auth';
 import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
 import imageCompression from 'browser-image-compression';
 import { auth, db, storage, getSecondaryAuth } from '../lib/firebase';
@@ -215,7 +220,7 @@ export const Dashboard: React.FC = () => {
   const { config, saveLogo } = useSystemConfig();
   const [activeTab, setActiveTab] = useState('overview');
   const [reports, setReports] = useState<any[]>([]);
-  const [reportFetchLimit, setReportFetchLimit] = useState(150);
+  const [reportFetchLimit, setReportFetchLimit] = useState(400);
   const [wantedPersons, setWantedPersons] = useState<any[]>([]);
   const [notifications, setNotifications] = useState<any[]>([]);
   const [isSidebarOpen, setIsSidebarOpen] = useState(() =>
@@ -230,12 +235,16 @@ export const Dashboard: React.FC = () => {
   const [showReportModal, setShowReportModal] = useState(false);
   const [selectedReport, setSelectedReport] = useState<any>(null);
   const [isUploading, setIsUploading] = useState(false);
+  const [isSubmittingReport, setIsSubmittingReport] = useState(false);
+  const [reportFormError, setReportFormError] = useState<string | null>(null);
+  const [offlineQueuedNotice, setOfflineQueuedNotice] = useState(false);
   const [isEditingProfile, setIsEditingProfile] = useState(false);
   const [enlargedImage, setEnlargedImage] = useState<string | null>(null);
   const [policeUsers, setPoliceUsers] = useState<any[]>([]);
   const [allUsers, setAllUsers] = useState<any[]>([]);
   const [preRegisteredList, setPreRegisteredList] = useState<any[]>([]);
   const [selectedHotelFolder, setSelectedHotelFolder] = useState<any>(null);
+  const [selectedFolderDayFilter, setSelectedFolderDayFilter] = useState<string>('all');
   const [selectedHotelCredentials, setSelectedHotelCredentials] = useState<any | null>(null);
   const [copiedPassword, setCopiedPassword] = useState(false);
   const [copiedMessage, setCopiedMessage] = useState(false);
@@ -250,9 +259,10 @@ export const Dashboard: React.FC = () => {
   const [newPasswordInput, setNewPasswordInput] = useState('');
   const [isUpdatingPassword, setIsUpdatingPassword] = useState(false);
   const [showClearPasswordMap, setShowClearPasswordMap] = useState<Record<string, boolean>>({});
-  const [hotelViewMode, setHotelViewMode] = useState<'list' | 'folders'>('list');
+  const [hotelViewMode, setHotelViewMode] = useState<'list' | 'folders'>('folders');
   const [hotelSearchQuery, setHotelSearchQuery] = useState('');
-  const [hotelScopeFilter, setHotelScopeFilter] = useState<'all' | 'jurisdiction'>('all');
+  const [hotelDailyFilter, setHotelDailyFilter] = useState<'all' | 'not_reported' | 'reported'>('all');
+  const [overviewComplianceTab, setOverviewComplianceTab] = useState<'not_reported' | 'reported'>('not_reported');
   const [isEditingHotelDetails, setIsEditingHotelDetails] = useState(false);
   const [isSavingHotelDetails, setIsSavingHotelDetails] = useState(false);
   const [hotelEditFeedback, setHotelEditFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
@@ -291,6 +301,8 @@ export const Dashboard: React.FC = () => {
   const [realtimeToast, setRealtimeToast] = useState<{ report: any; count: number } | null>(null);
   const [liveAlertReports, setLiveAlertReports] = useState<any[]>([]);
   const [showUserModal, setShowUserModal] = useState(false);
+  const [userRegisterError, setUserRegisterError] = useState<string | null>(null);
+  const [recentlyCreatedOfficer, setRecentlyCreatedOfficer] = useState<any | null>(null);
   const [chartRange, setChartRange] = useState<'7d' | '14d' | '30d'>('14d');
   const [chartType, setChartType] = useState<'area' | 'bar'>('area');
   const [selectedDashboardDay, setSelectedDashboardDay] = useState<string>('all');
@@ -484,15 +496,106 @@ export const Dashboard: React.FC = () => {
     nationality: '',
     roomNumber: '',
     stayDays: 1,
-    idCardUrl: ''
+    idCardUrl: '',
+    targetHotelUid: '',
+    manualHotelName: ''
   });
 
   const [showSuccessToast, setShowSuccessToast] = useState(false);
 
+  const scopedRegisteredHotels = React.useMemo(() => {
+    const registered = allUsers
+      .filter((u) => u.role === 'receptionist')
+      .sort((a, b) =>
+        (a.hotelName || a.fullName || '').localeCompare(b.hotelName || b.fullName || '', undefined, {
+          sensitivity: 'base',
+        })
+      );
+    if (profile?.role === 'regional_police') return registered;
+    return registered.filter((h) =>
+      doesAddressMatchJurisdiction(h.hotelAddress, profile?.role, profile?.policeJurisdiction)
+    );
+  }, [allUsers, profile]);
+
+  const hotelCompliance = React.useMemo(() => {
+    const todayKey = format(new Date(), 'yyyy-MM-dd');
+    const reportsByUid = new Map<string, any[]>();
+    reports.forEach((r) => {
+      if (!r.receptionistUid) return;
+      const list = reportsByUid.get(r.receptionistUid) || [];
+      list.push(r);
+      reportsByUid.set(r.receptionistUid, list);
+    });
+
+    const entries = scopedRegisteredHotels.map((hotel) => {
+      const uid = hotel.uid || hotel.id;
+      const hotelReports = (reportsByUid.get(uid) || [])
+        .slice()
+        .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+
+      let todayCount = 0;
+      const dayMap = new Map<
+        string,
+        { dateKey: string; displayDate: string; count: number; wantedCount: number; reports: any[] }
+      >();
+
+      hotelReports.forEach((r) => {
+        const parsed = r.createdAt ? new Date(r.createdAt) : null;
+        if (!parsed || Number.isNaN(parsed.getTime())) return;
+        const dKey = format(parsed, 'yyyy-MM-dd');
+        if (dKey === todayKey) todayCount += 1;
+        const existing = dayMap.get(dKey);
+        if (existing) {
+          existing.count += 1;
+          if (r.isWantedMatch) existing.wantedCount += 1;
+          existing.reports.push(r);
+        } else {
+          dayMap.set(dKey, {
+            dateKey: dKey,
+            displayDate: format(parsed, 'MMM dd, yyyy'),
+            count: 1,
+            wantedCount: r.isWantedMatch ? 1 : 0,
+            reports: [r],
+          });
+        }
+      });
+
+      if (!dayMap.has(todayKey)) {
+        dayMap.set(todayKey, {
+          dateKey: todayKey,
+          displayDate: format(new Date(), 'MMM dd, yyyy'),
+          count: 0,
+          wantedCount: 0,
+          reports: [],
+        });
+      }
+
+      const dailyLog = Array.from(dayMap.values()).sort((a, b) =>
+        b.dateKey.localeCompare(a.dateKey)
+      );
+
+      return {
+        hotel,
+        uid,
+        hotelReports,
+        totalCount: hotelReports.length,
+        todayCount,
+        hasReportedToday: todayCount > 0,
+        lastReportAt: hotelReports[0]?.createdAt || null,
+        dailyLog,
+      };
+    });
+
+    const byUid = new Map(entries.map((e) => [e.uid, e]));
+    const reportingToday = entries.filter((e) => e.hasReportedToday);
+    const notReportedToday = entries.filter((e) => !e.hasReportedToday);
+    return { entries, byUid, reportingToday, notReportedToday, todayKey };
+  }, [scopedRegisteredHotels, reports]);
+
   useEffect(() => {
     if (!profile) return;
 
-    let reportsQuery;
+    let reportsQuery: Query<DocumentData>;
     if (profile.role === 'receptionist') {
       reportsQuery = query(
         collection(db, 'reports'),
@@ -552,8 +655,12 @@ export const Dashboard: React.FC = () => {
       setLiveAlertReports([]);
     }
 
-    const unsubReports = onSnapshot(reportsQuery, (snapshot) => {
-      const rawData = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+    const unsubReports = onSnapshot(reportsQuery, { includeMetadataChanges: true }, (snapshot) => {
+      const rawData = snapshot.docs.map(doc => ({
+        id: doc.id,
+        _hasPendingWrites: doc.metadata.hasPendingWrites,
+        ...doc.data()
+      }));
       
       // Enforce exact hierarchical address match for police users
       const scopedData = profile.role === 'receptionist' || profile.role === 'regional_police'
@@ -624,17 +731,53 @@ export const Dashboard: React.FC = () => {
         handleFirestoreError(error, OperationType.LIST, 'users');
       });
     } else if (['zone_police', 'city_police', 'wereda_police', 'kebele_police'].includes(profile.role)) {
-      // Non-regional police only need receptionist/hotel directory entries in their scope, saving mobile bandwidth & protecting credentials
-      unsubUsers = onSnapshot(
-        query(collection(db, 'users'), where('role', '==', 'receptionist')),
-        (snapshot) => {
-          const usersData = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-          setAllUsers(usersData);
-        },
-        (error) => {
-          handleFirestoreError(error, OperationType.LIST, 'users');
+      // Strict jurisdiction query: local police ONLY read registered hotels inside their own jurisdiction
+      const jur = profile.policeJurisdiction || {};
+      let jurKey = '';
+      let jurVal = '';
+
+      if (profile.role === 'zone_police') {
+        jurKey = 'hotelAddress.zone';
+        jurVal = jur.zone;
+      } else if (profile.role === 'city_police') {
+        jurKey = 'hotelAddress.city';
+        jurVal = jur.city;
+      } else if (profile.role === 'kebele_police') {
+        jurKey = 'hotelAddress.kebele';
+        jurVal = jur.kebele;
+      } else if (profile.role === 'wereda_police') {
+        if (jur.city) {
+          jurKey = 'hotelAddress.city';
+          jurVal = jur.city;
+        } else if (jur.zone) {
+          jurKey = 'hotelAddress.zone';
+          jurVal = jur.zone;
+        } else if (jur.wereda) {
+          jurKey = 'hotelAddress.wereda';
+          jurVal = jur.wereda;
         }
-      );
+      }
+
+      if (!jurKey || !jurVal) {
+        setAllUsers([]);
+      } else {
+        unsubUsers = onSnapshot(
+          query(collection(db, 'users'), where(jurKey, '==', jurVal)),
+          (snapshot) => {
+            const usersData = snapshot.docs
+              .map(doc => ({ id: doc.id, ...doc.data() }))
+              .filter(
+                (u: any) =>
+                  u.role === 'receptionist' &&
+                  doesAddressMatchJurisdiction(u.hotelAddress, profile.role, profile.policeJurisdiction)
+              );
+            setAllUsers(usersData);
+          },
+          (error) => {
+            handleFirestoreError(error, OperationType.LIST, 'users');
+          }
+        );
+      }
     }
 
     let unsubPreUsers = () => {};
@@ -662,11 +805,12 @@ export const Dashboard: React.FC = () => {
     const file = e.target.files?.[0];
     if (!file || !user) return;
     if (!file.type.startsWith('image/') || file.type.toLowerCase().includes('svg')) {
-      alert('እባክዎ ትክክለኛ የመታወቂያ ፎቶ (PNG/JPG/WebP) ይምረጡ! / Please choose a valid PNG/JPG/WebP photo.');
+      setReportFormError('እባክዎ ትክክለኛ የመታወቂያ ፎቶ (PNG/JPG/WebP) ይምረጡ! / Please choose a valid PNG/JPG/WebP photo.');
       return;
     }
 
     try {
+      setReportFormError(null);
       setIsUploading(true);
       
       // Lightweight mobile-friendly compression (< 160KB) to save bandwidth & speed up sync
@@ -688,18 +832,50 @@ export const Dashboard: React.FC = () => {
       };
     } catch (err) {
       console.error("Upload error:", err);
-      alert("Failed to process image. Please try again.");
+      setReportFormError("ፎቶውን ማዘጋጀት አልተቻለም። እባክዎ ደግመው ይሞክሩ። / Failed to process image.");
       setIsUploading(false);
     }
   };
 
   const handleAddReport = async (e: React.FormEvent) => {
     e.preventDefault();
+    setReportFormError(null);
     if (!formData.idCardUrl) {
-      alert('እባክዎ የእንግዳውን መታወቂያ ፎቶ ያንሱ ወይም ይጫኑ! / Please upload the guest ID card photo.');
+      setReportFormError('እባክዎ የእንግዳውን መታወቂያ ፎቶ ያንሱ ወይም ይጫኑ! / Please upload the guest ID card photo.');
       return;
     }
+
+    const isPoliceRecorder = profile?.role !== 'receptionist';
+    const selectedHotelObj = isPoliceRecorder
+      ? scopedRegisteredHotels.find((h) => (h.uid || h.id) === formData.targetHotelUid)
+      : null;
+
+    const resolvedHotelName = isPoliceRecorder
+      ? (selectedHotelObj?.hotelName || formData.manualHotelName.trim() || '').slice(0, 100)
+      : (profile?.hotelName || '').slice(0, 100);
+
+    if (!resolvedHotelName) {
+      setReportFormError('እባክዎ አልጋ ቤቱን / ሆቴሉን ይምረጡ ወይም ስሙን ያስገቡ! / Please select or enter the hotel name.');
+      return;
+    }
+
+    const resolvedHotelAddress = isPoliceRecorder
+      ? (selectedHotelObj?.hotelAddress || profile?.policeJurisdiction || {
+          region: REGION_NAME,
+          locationType: 'city_admin',
+          zone: '',
+          city: 'አሶሳ ከተማ',
+          wereda: '',
+          kebele: ''
+        })
+      : profile.hotelAddress;
+
+    const resolvedReceptionistUid = isPoliceRecorder
+      ? (selectedHotelObj ? (selectedHotelObj.uid || selectedHotelObj.id) : (user?.uid || ''))
+      : (user?.uid || '');
+
     try {
+      setIsSubmittingReport(true);
       // Check for wanted match
       const isWanted = wantedPersons.some(p => 
         p.fullName.toLowerCase().includes(formData.guestName.toLowerCase())
@@ -710,7 +886,7 @@ export const Dashboard: React.FC = () => {
       const plannedDays = Math.max(1, Math.min(365, Math.floor(Number(formData.stayDays) || 1)));
       const expectedCheckOutIso = new Date(now.getTime() + plannedDays * 86400000).toISOString();
 
-      await addDoc(collection(db, 'reports'), {
+      const reportPayload = {
         guestName: formData.guestName.trim(),
         idNumber: formData.idNumber.trim(),
         phoneNumber: formData.phoneNumber.trim(),
@@ -719,9 +895,9 @@ export const Dashboard: React.FC = () => {
         nationality: formData.nationality.trim(),
         roomNumber: formData.roomNumber.trim(),
         idCardUrl: formData.idCardUrl,
-        receptionistUid: user?.uid,
-        hotelName: profile.hotelName,
-        hotelAddress: profile.hotelAddress,
+        receptionistUid: resolvedReceptionistUid,
+        hotelName: resolvedHotelName,
+        hotelAddress: resolvedHotelAddress,
         isWantedMatch: isWanted,
         isReadByPolice: false,
         stayDays: plannedDays,
@@ -730,11 +906,37 @@ export const Dashboard: React.FC = () => {
         stayStatus: 'active',
         extendedDays: 0,
         createdAt: checkInIso
-      });
+      };
 
+      const newReportRef = doc(collection(db, 'reports'));
+      const writePromise = setDoc(newReportRef, reportPayload);
+      const isCurrentlyOffline = typeof navigator !== 'undefined' && !navigator.onLine;
+
+      let queuedLocally = isCurrentlyOffline;
+      if (!isCurrentlyOffline) {
+        const outcome = await Promise.race([
+          writePromise.then(() => 'synced' as const),
+          new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 2200))
+        ]);
+        if (outcome === 'timeout') {
+          queuedLocally = true;
+          writePromise.catch((asyncErr) => {
+            console.error('Deferred sync error for guest entry:', asyncErr);
+          });
+        }
+      } else {
+        writePromise.catch((asyncErr) => {
+          console.error('Offline queue sync error:', asyncErr);
+        });
+      }
+
+      setOfflineQueuedNotice(queuedLocally);
       setShowReportModal(false);
       setShowSuccessToast(true);
-      setTimeout(() => setShowSuccessToast(false), 5000);
+      setTimeout(() => {
+        setShowSuccessToast(false);
+        setOfflineQueuedNotice(false);
+      }, 5500);
       setFormData({
         guestName: '',
         idNumber: '',
@@ -744,11 +946,15 @@ export const Dashboard: React.FC = () => {
         nationality: '',
         roomNumber: '',
         stayDays: 1,
-        idCardUrl: ''
+        idCardUrl: '',
+        targetHotelUid: '',
+        manualHotelName: ''
       });
-    } catch (err) {
+    } catch (err: any) {
       console.error(err);
-      alert('ሪፖርቱን መላክ አልተቻለም። እባክዎ ኢንተርኔትዎን ያረጋግጡና በድጋሚ ይሞክሩ። / Could not submit report. Please check your connection and try again.');
+      setReportFormError('ሪፖርቱን መመዝገብ አልተቻለም: ' + (err?.message || 'Permission or validation error.'));
+    } finally {
+      setIsSubmittingReport(false);
     }
   };
 
@@ -780,12 +986,28 @@ export const Dashboard: React.FC = () => {
         extendedDays: newExtendedDays,
         stayUpdatedAt,
       };
-      await updateDoc(doc(db, 'reports', report.id), updateFields);
+      const updatePromise = updateDoc(doc(db, 'reports', report.id), updateFields);
+      let queuedOffline = typeof navigator !== 'undefined' && !navigator.onLine;
+      if (!queuedOffline) {
+        const res = await Promise.race([
+          updatePromise.then(() => 'synced' as const),
+          new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 2000))
+        ]);
+        if (res === 'timeout') {
+          queuedOffline = true;
+          updatePromise.catch((e) => console.error('Deferred stay extend sync error:', e));
+        }
+      } else {
+        updatePromise.catch((e) => console.error('Offline stay extend sync error:', e));
+      }
+
       setSelectedReport((prev: any) => (prev?.id === report.id ? { ...prev, ...updateFields } : prev));
       setExtendDaysInput(1);
       setStayActionFeedback({
         type: 'success',
-        text: `የቆይታ ቀን በ+${extraDays} ቀን ተራዝሟል! / Stay extended by +${extraDays} day(s).`,
+        text: queuedOffline
+          ? `የቆይታ ቀን (+${extraDays} ቀን) በስልክዎ ተመዝግቧል — ኢንተርኔት ሲገኝ ይላካል። / Saved offline (+${extraDays}d), will sync when online.`
+          : `የቆይታ ቀን በ+${extraDays} ቀን ተራዝሟል! / Stay extended by +${extraDays} day(s).`,
       });
     } catch (err) {
       console.error('Extend stay failed:', err);
@@ -828,12 +1050,27 @@ export const Dashboard: React.FC = () => {
         checkOutType,
         stayUpdatedAt: nowIso,
       };
-      await updateDoc(doc(db, 'reports', report.id), updateFields);
+      const updatePromise = updateDoc(doc(db, 'reports', report.id), updateFields);
+      let queuedOffline = typeof navigator !== 'undefined' && !navigator.onLine;
+      if (!queuedOffline) {
+        const res = await Promise.race([
+          updatePromise.then(() => 'synced' as const),
+          new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 2000))
+        ]);
+        if (res === 'timeout') {
+          queuedOffline = true;
+          updatePromise.catch((e) => console.error('Deferred checkout sync error:', e));
+        }
+      } else {
+        updatePromise.catch((e) => console.error('Offline checkout sync error:', e));
+      }
+
       setSelectedReport((prev: any) => (prev?.id === report.id ? { ...prev, ...updateFields } : prev));
       setStayActionFeedback({
         type: 'success',
-        text:
-          checkOutType === 'early'
+        text: queuedOffline
+          ? 'መውጣቱ በስልክዎ ላይ ተመዝግቧል — ኢንተርኔት ሲገኝ በራሱ ይላካል። / Checked out offline, will sync on reconnect.'
+          : checkOutType === 'early'
             ? 'እንግዳው ከተባለው ቀን ቀድሞ እንደወጣ ተመዝግቧል! / Guest marked as checked out early.'
             : 'እንግዳው እንደወጣ ተመዝግቧል! / Guest marked as checked out.',
       });
@@ -993,35 +1230,33 @@ export const Dashboard: React.FC = () => {
             icon={FileText} 
             color="bg-blue-600" 
           />
-          {profile?.role === 'regional_police' && (
+          {profile?.role !== 'receptionist' && (
             <>
               <StatCard 
-                label="Total Hotels / ጠቅላላ ሆቴሎች" 
-                value={<span className="tabular-nums">{allUsers.filter(u => u.role === 'receptionist').length}</span>} 
+                label="Registered Hotels / የተመዘገቡ ሆቴሎች" 
+                value={<span className="tabular-nums">{scopedRegisteredHotels.length}</span>} 
                 icon={Hotel} 
                 color="bg-emerald-600" 
               />
               <StatCard 
-                label="Police Users / የፖሊስ ተጠቃሚዎች" 
-                value={<span className="tabular-nums">{allUsers.filter(u => ['zone_police', 'city_police', 'wereda_police', 'kebele_police'].includes(u.role)).length}</span>} 
-                icon={Shield} 
-                color="bg-amber-600" 
+                label="Not Reported Today / ዛሬ ያልላኩ" 
+                value={<span className="tabular-nums text-rose-700">{hotelCompliance.notReportedToday.length}</span>} 
+                icon={ShieldAlert} 
+                color="bg-rose-600" 
               />
-            </>
-          )}
-          {profile?.role !== 'receptionist' && (
-            <>
+              {profile?.role === 'regional_police' && (
+                <StatCard 
+                  label="Police Users / የፖሊስ ተጠቃሚዎች" 
+                  value={<span className="tabular-nums">{allUsers.filter(u => ['zone_police', 'city_police', 'wereda_police', 'kebele_police'].includes(u.role)).length}</span>} 
+                  icon={Shield} 
+                  color="bg-amber-600" 
+                />
+              )}
               <StatCard 
                 label="Wanted Matches / የተገኙ ተፈላጊዎች" 
                 value={<span className="tabular-nums">{reports.filter(r => r.isWantedMatch).length}</span>} 
                 icon={ShieldAlert} 
                 color="bg-red-600" 
-              />
-              <StatCard 
-                label="Active Wanted / ንቁ ተፈላጊዎች" 
-                value={<span className="tabular-nums">{wantedPersons.length}</span>} 
-                icon={Users} 
-                color="bg-amber-600" 
               />
               <StatCard 
                 label="Unread Alerts / ያልተነበቡ ማስጠንቀቂያዎች" 
@@ -1243,6 +1478,150 @@ export const Dashboard: React.FC = () => {
             </div>
           )}
         </div>
+
+        {/* Daily Hotel Reporting Compliance Panel (All Police Roles) */}
+        {profile?.role !== 'receptionist' && (
+          <div className="bg-white rounded-3xl border border-slate-200/90 shadow-sm overflow-hidden">
+            <div className="p-4 sm:p-6 border-b border-slate-100 flex flex-col lg:flex-row lg:items-center justify-between gap-3 bg-slate-50/70">
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Building2 className="w-5 h-5 text-amber-600 shrink-0" />
+                  <h3 className="text-base sm:text-lg font-black text-slate-900 tracking-tight">
+                    የዕለቱ የአልጋ ቤቶች ሪፖርት ክትትል / Daily Hotel Reporting Status
+                  </h3>
+                  <span className="px-2.5 py-0.5 bg-slate-900 text-white text-xs font-bold rounded-full tabular-nums">
+                    {scopedRegisteredHotels.length} ሆቴሎች
+                  </span>
+                </div>
+                <p className="text-xs text-slate-500 font-medium mt-0.5">
+                  ዛሬ ({hotelCompliance.todayKey}) ሪፖርት የላኩና ያልላኩ በክልልዎ የተመዘገቡ አልጋ ቤቶች — ፎልደራቸውን ለመክፈት ይንኩ
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setOverviewComplianceTab('not_reported')}
+                  className={cn(
+                    'px-3 py-1.5 rounded-xl text-xs font-extrabold border transition cursor-pointer tabular-nums',
+                    overviewComplianceTab === 'not_reported'
+                      ? 'bg-rose-600 text-white border-rose-600 shadow-xs'
+                      : 'bg-rose-50 text-rose-800 border-rose-200 hover:bg-rose-100'
+                  )}
+                >
+                  ዛሬ ሪፖርት ያልላኩ ({hotelCompliance.notReportedToday.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setOverviewComplianceTab('reported')}
+                  className={cn(
+                    'px-3 py-1.5 rounded-xl text-xs font-extrabold border transition cursor-pointer tabular-nums',
+                    overviewComplianceTab === 'reported'
+                      ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
+                      : 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+                  )}
+                >
+                  ዛሬ ሪፖርት የላኩ ({hotelCompliance.reportingToday.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setHotelDailyFilter(overviewComplianceTab === 'not_reported' ? 'not_reported' : 'reported');
+                    setHotelViewMode('folders');
+                    setSelectedHotelFolder(null);
+                    setActiveTab('hotels');
+                  }}
+                  className="px-3 py-1.5 rounded-xl text-xs font-bold bg-white hover:bg-slate-100 text-slate-800 border border-slate-200 transition cursor-pointer"
+                >
+                  ፎልደሮችን ክፈት / Folders →
+                </button>
+              </div>
+            </div>
+
+            {(() => {
+              const activeList =
+                overviewComplianceTab === 'not_reported'
+                  ? hotelCompliance.notReportedToday
+                  : hotelCompliance.reportingToday;
+
+              if (scopedRegisteredHotels.length === 0) {
+                return (
+                  <div className="p-8 text-center text-xs text-slate-400 font-medium">
+                    በዚህ አድራሻ ውስጥ የተመዘገበ አልጋ ቤት የለም / No registered hotels in your jurisdiction yet.
+                  </div>
+                );
+              }
+
+              if (activeList.length === 0) {
+                return (
+                  <div className="p-6 text-center text-xs font-semibold text-emerald-700 bg-emerald-50/40">
+                    {overviewComplianceTab === 'not_reported'
+                      ? 'ሁሉም የተመዘገቡ አልጋ ቤቶች ዛሬ ሪፖርት ልከዋል! / All registered hotels have reported today.'
+                      : 'ዛሬ እስካሁን ሪፖርት የላከ አልጋ ቤት የለም / No hotel has submitted a report today yet.'}
+                  </div>
+                );
+              }
+
+              return (
+                <div className="p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 max-h-[340px] overflow-y-auto custom-scrollbar">
+                  {activeList.map((entry) => (
+                    <button
+                      key={entry.uid}
+                      type="button"
+                      onClick={() => {
+                        setSelectedHotelFolder(entry.hotel);
+                        setSelectedFolderDayFilter('all');
+                        setActiveTab('hotels');
+                      }}
+                      className={cn(
+                        'text-left p-3.5 rounded-2xl border transition flex items-start justify-between gap-2.5 cursor-pointer group',
+                        entry.hasReportedToday
+                          ? 'bg-emerald-50/40 border-emerald-200 hover:border-emerald-400 hover:bg-emerald-50/80'
+                          : 'bg-rose-50/60 border-rose-200 hover:border-rose-400 hover:bg-rose-50'
+                      )}
+                    >
+                      <div className="min-w-0 flex items-start gap-2.5">
+                        <div
+                          className={cn(
+                            'w-9 h-9 rounded-xl flex items-center justify-center shrink-0',
+                            entry.hasReportedToday
+                              ? 'bg-emerald-100 text-emerald-700'
+                              : 'bg-rose-100 text-rose-700'
+                          )}
+                        >
+                          <FolderClosed className="w-4 h-4" />
+                        </div>
+                        <div className="min-w-0">
+                          <p className="text-xs font-extrabold text-slate-900 truncate group-hover:text-amber-800">
+                            {entry.hotel.hotelName || entry.hotel.fullName}
+                          </p>
+                          <p className="text-[11px] text-slate-600 truncate">
+                            {formatAddressSummary(entry.hotel.hotelAddress)}
+                          </p>
+                          <p className="text-[11px] text-slate-500 tabular-nums mt-0.5">
+                            {entry.hotel.phoneNumber || 'ስልክ የለም'} · ጠቅላላ {entry.totalCount}
+                          </p>
+                        </div>
+                      </div>
+                      <span
+                        className={cn(
+                          'px-2 py-1 rounded-lg text-[10px] font-extrabold whitespace-nowrap shrink-0 tabular-nums',
+                          entry.hasReportedToday
+                            ? 'bg-emerald-600 text-white'
+                            : 'bg-rose-600 text-white'
+                        )}
+                      >
+                        {entry.hasReportedToday
+                          ? `ዛሬ ${entry.todayCount} ሪፖርት`
+                          : 'ሪፖርት ያልላከ'}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              );
+            })()}
+          </div>
+        )}
 
         {/* Daily Collected Reports Section on Dashboard */}
         <div className="bg-white rounded-3xl border border-slate-200/90 shadow-sm overflow-hidden">
@@ -1855,13 +2234,51 @@ export const Dashboard: React.FC = () => {
             </p>
           </div>
           <button 
-            onClick={() => setShowUserModal(true)}
-            className="flex items-center justify-center px-5 py-3 bg-amber-600 hover:bg-amber-700 text-white rounded-xl transition font-bold shadow-lg shadow-amber-100 shrink-0"
+            onClick={() => {
+              setUserRegisterError(null);
+              setShowUserModal(true);
+            }}
+            className="flex items-center justify-center px-5 py-3 bg-amber-600 hover:bg-amber-700 text-white rounded-xl transition font-bold shadow-lg shadow-amber-100 shrink-0 cursor-pointer"
           >
             <Plus className="w-5 h-5 mr-2" />
             Register Police / ፖሊስ መዝግብ
           </button>
         </div>
+
+        {recentlyCreatedOfficer && (
+          <div className="bg-emerald-50 border-2 border-emerald-300 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
+            <div className="space-y-1 text-xs text-emerald-950">
+              <p className="font-bold text-sm flex items-center text-emerald-900">
+                <CheckCheck className="w-4 h-4 mr-1.5 text-emerald-600" />
+                የፖሊስ አባሉ በተሳካ ሁኔታ በፋየርስቶር ተመዝግቧል! / Police Officer Saved Successfully
+              </p>
+              <p>
+                ስም: <b>{recentlyCreatedOfficer.fullName}</b> · ዩዘርኔም: <code className="px-1.5 py-0.5 bg-white border border-emerald-200 rounded font-bold">{recentlyCreatedOfficer.username}</code> · የይለፍ ቃል: <code className="px-1.5 py-0.5 bg-white border border-emerald-200 rounded font-bold">{recentlyCreatedOfficer.password}</code>
+              </p>
+              <p className="text-[11px] text-emerald-800">
+                አድራሻ: {formatAddressSummary(recentlyCreatedOfficer.policeJurisdiction)} · በዚህ ዩዘርኔም እና የይለፍ ቃል ሞልተው ወዲያውኑ መግባት እና የአድራሻቸውን ሪፖርት ማየት ይችላሉ።
+              </p>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => handleCopyFormattedMessage(recentlyCreatedOfficer, recentlyCreatedOfficer.uid)}
+                className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-xs cursor-pointer"
+              >
+                {copiedField === `msg-${recentlyCreatedOfficer.uid}` ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                {copiedField === `msg-${recentlyCreatedOfficer.uid}` ? 'ተገልብጧል!' : 'መረጃውን ኮፒ አድርግ'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setRecentlyCreatedOfficer(null)}
+                className="p-2 text-emerald-700 hover:bg-emerald-100 rounded-lg cursor-pointer"
+                title="Close"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Search & Filter Bar */}
         <div className="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-sm flex flex-col md:flex-row items-stretch md:items-center justify-between gap-4">
@@ -2283,6 +2700,7 @@ export const Dashboard: React.FC = () => {
   };
 
   const openHotelCredentialsModal = (hotel: any, startInEdit = false) => {
+    if (profile?.role !== 'regional_police') return;
     const ha = hotel?.hotelAddress || {};
     setSelectedHotelCredentials(hotel);
     setEditingPasswordMode(false);
@@ -2308,36 +2726,65 @@ export const Dashboard: React.FC = () => {
   };
 
   const renderHotelDirectory = () => {
+    const isRegionalAdmin = profile?.role === 'regional_police';
+
     if (selectedHotelFolder) {
-      const hotelReports = reports
-        .filter((r) => r.receptionistUid === selectedHotelFolder.uid)
-        .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+      const folderUid = selectedHotelFolder.uid || selectedHotelFolder.id;
+      const complianceEntry = hotelCompliance.byUid.get(folderUid);
+      const hotelReports = complianceEntry
+        ? complianceEntry.hotelReports
+        : reports
+            .filter((r) => r.receptionistUid === folderUid)
+            .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+
+      const dailyLog = complianceEntry?.dailyLog || [];
+      const todayCount = complianceEntry?.todayCount || 0;
+      const hasReportedToday = todayCount > 0;
+      const visibleFolderReports =
+        selectedFolderDayFilter === 'all'
+          ? hotelReports
+          : hotelReports.filter((r) => {
+              const parsed = r.createdAt ? new Date(r.createdAt) : null;
+              if (!parsed || Number.isNaN(parsed.getTime())) return false;
+              return format(parsed, 'yyyy-MM-dd') === selectedFolderDayFilter;
+            });
 
       const activeStayCount = hotelReports.filter((r) => r.stayStatus !== 'checked_out').length;
       const checkedOutCount = hotelReports.filter((r) => r.stayStatus === 'checked_out').length;
 
       return (
         <div className="space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-medium text-slate-600 bg-white px-3.5 py-2 rounded-xl border border-slate-200">
-            <div className="flex items-center space-x-2">
-              <button onClick={() => setSelectedHotelFolder(null)} className="hover:text-amber-600 font-semibold transition cursor-pointer">
-                የሆቴሎች ዝርዝር / Hotels Directory
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-medium text-slate-600 bg-white px-3.5 py-2.5 rounded-xl border border-slate-200">
+            <div className="flex items-center space-x-2 min-w-0">
+              <button
+                onClick={() => {
+                  setSelectedHotelFolder(null);
+                  setSelectedFolderDayFilter('all');
+                }}
+                className="hover:text-amber-600 font-semibold transition cursor-pointer shrink-0"
+              >
+                የሆቴሎች ፎልደር / Hotels Directory
               </button>
               <span className="text-slate-300">/</span>
-              <span>{selectedHotelFolder.hotelAddress?.city || selectedHotelFolder.hotelAddress?.wereda || selectedHotelFolder.hotelAddress?.zone || 'Benishangul-Gumuz'}</span>
+              <span className="truncate">{formatAddressSummary(selectedHotelFolder.hotelAddress)}</span>
               <span className="text-slate-300">/</span>
-              <span className="text-amber-700 font-semibold">{selectedHotelFolder.hotelName || selectedHotelFolder.fullName}</span>
+              <span className="text-amber-700 font-semibold truncate">{selectedHotelFolder.hotelName || selectedHotelFolder.fullName}</span>
             </div>
             <div className="flex items-center gap-2">
+              {isRegionalAdmin && (
+                <button
+                  onClick={() => openHotelCredentialsModal(selectedHotelFolder, false)}
+                  className="px-3 py-1 bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 rounded-lg text-xs font-semibold transition cursor-pointer flex items-center gap-1"
+                >
+                  <Key className="w-3.5 h-3.5" />
+                  መረጃና ቅየራ / Info & Edit
+                </button>
+              )}
               <button
-                onClick={() => openHotelCredentialsModal(selectedHotelFolder, false)}
-                className="px-3 py-1 bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 rounded-lg text-xs font-semibold transition cursor-pointer flex items-center gap-1"
-              >
-                <Key className="w-3.5 h-3.5" />
-                መረጃና ቅየራ / Info & Edit
-              </button>
-              <button
-                onClick={() => setSelectedHotelFolder(null)}
+                onClick={() => {
+                  setSelectedHotelFolder(null);
+                  setSelectedFolderDayFilter('all');
+                }}
                 className="px-3 py-1 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-lg text-xs font-semibold transition cursor-pointer"
               >
                 ተመለስ / Back
@@ -2346,24 +2793,102 @@ export const Dashboard: React.FC = () => {
           </div>
 
           <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
-            <div className="px-4 py-3 bg-slate-900 text-white flex flex-wrap items-center justify-between gap-3">
+            <div className="px-4 py-3.5 bg-slate-900 text-white flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2.5 min-w-0">
                 <FolderClosed className="w-5 h-5 text-amber-400 shrink-0" />
                 <div className="min-w-0">
-                  <h4 className="text-sm font-bold text-white truncate">{selectedHotelFolder.hotelName || selectedHotelFolder.fullName}</h4>
-                  <p className="text-[11px] text-slate-300 font-normal">
-                    ጠቅላላ: {hotelReports.length} · በቆይታ ላይ: {activeStayCount} · የወጡ: {checkedOutCount}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h4 className="text-sm font-bold text-white truncate">
+                      {selectedHotelFolder.hotelName || selectedHotelFolder.fullName}
+                    </h4>
+                    <span
+                      className={cn(
+                        'px-2 py-0.5 rounded-md text-[11px] font-extrabold tabular-nums',
+                        hasReportedToday
+                          ? 'bg-emerald-500 text-white'
+                          : 'bg-rose-600 text-white'
+                      )}
+                    >
+                      {hasReportedToday
+                        ? `ዛሬ ${todayCount} ሪፖርት ልኳል`
+                        : 'ዛሬ ሪፖርት ያልላከ (0)'}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-300 font-normal mt-0.5">
+                    ኃላፊ: {selectedHotelFolder.fullName || '—'} · ስልክ: {selectedHotelFolder.phoneNumber || '—'} · ጠቅላላ: {hotelReports.length} · በቆይታ ላይ: {activeStayCount} · የወጡ: {checkedOutCount}
                   </p>
                 </div>
               </div>
               <span className="text-[11px] text-amber-300 font-medium">
-                ዝርዝር ለማየት ሪፖርቱን ይንኩ (Click row to view)
+                ቀኑን ወይም ሪፖርቱን ክሊክ ያድርጉ (Click day or guest row)
               </span>
             </div>
 
-            {hotelReports.length === 0 ? (
+            {/* Daily Reporting File Log inside this Hotel's own Folder */}
+            <div className="p-3.5 bg-slate-50 border-b border-slate-200 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
+                  <Calendar className="w-4 h-4 text-amber-600" />
+                  በየቀኑ የተላኩ ሪፖርቶች መዝገብ / Daily Reporting Log
+                </span>
+                {selectedFolderDayFilter !== 'all' && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedFolderDayFilter('all')}
+                    className="px-2.5 py-1 rounded-lg bg-slate-900 text-white text-[11px] font-semibold cursor-pointer"
+                  >
+                    ሁሉንም ቀናት አሳይ / All Days ({hotelReports.length})
+                  </button>
+                )}
+              </div>
+
+              <div className="flex flex-wrap gap-2">
+                {dailyLog.map((d) => {
+                  const isToday = d.dateKey === hotelCompliance.todayKey;
+                  const isSelected = selectedFolderDayFilter === d.dateKey;
+                  const isNotReported = d.count === 0;
+                  return (
+                    <button
+                      key={d.dateKey}
+                      type="button"
+                      onClick={() =>
+                        setSelectedFolderDayFilter(isSelected ? 'all' : d.dateKey)
+                      }
+                      className={cn(
+                        'px-3 py-1.5 rounded-xl border text-left transition cursor-pointer flex items-center gap-2',
+                        isSelected
+                          ? 'bg-amber-600 text-white border-amber-600 shadow-xs'
+                          : isNotReported
+                            ? 'bg-rose-50 text-rose-900 border-rose-300 hover:bg-rose-100'
+                            : 'bg-white text-slate-800 border-slate-200 hover:border-amber-300'
+                      )}
+                    >
+                      <span className="text-[11px] font-bold tabular-nums">
+                        {isToday ? `ዛሬ (${d.displayDate})` : d.displayDate}
+                      </span>
+                      <span
+                        className={cn(
+                          'px-1.5 py-0.5 rounded text-[10px] font-extrabold tabular-nums',
+                          isSelected
+                            ? 'bg-white/20 text-white'
+                            : isNotReported
+                              ? 'bg-rose-600 text-white'
+                              : 'bg-emerald-100 text-emerald-800'
+                        )}
+                      >
+                        {isNotReported ? 'ሪፖርት ያልላከ (0)' : `${d.count} ሪፖርቶች`}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {visibleFolderReports.length === 0 ? (
               <div className="p-8 text-center text-slate-400 text-xs font-normal">
-                ለዚህ አልጋ ቤት ምንም ሪፖርት አልተገኘም / No reports found in this hotel folder
+                {selectedFolderDayFilter !== 'all'
+                  ? `በ${selectedFolderDayFilter} ምንም የተላከ ሪፖርት የለም / No reports submitted on this date`
+                  : 'ለዚህ አልጋ ቤት ምንም ሪፖርት አልተገኘም / No reports found in this hotel folder'}
               </div>
             ) : (
               <div className="overflow-x-auto">
@@ -2380,7 +2905,7 @@ export const Dashboard: React.FC = () => {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 font-normal text-slate-700">
-                    {hotelReports.map((report, index) => {
+                    {visibleFolderReports.map((report, index) => {
                       const stay = getGuestStayInfo(report);
                       const isUnreadPolice = profile?.role !== 'receptionist' && !report.isReadByPolice;
                       return (
@@ -2404,6 +2929,11 @@ export const Dashboard: React.FC = () => {
                             <div className="flex items-center gap-1.5">
                               {isUnreadPolice && <span className="w-1.5 h-1.5 rounded-full bg-amber-500 shrink-0" />}
                               <span className="font-medium text-slate-900">{report.guestName}</span>
+                              {report._hasPendingWrites && (
+                                <span className="px-1.5 py-0.5 bg-amber-100 text-amber-800 rounded text-[10px] font-bold">
+                                  በመላክ ላይ
+                                </span>
+                              )}
                             </div>
                             {report.phoneNumber && (
                               <span className="text-[11px] text-slate-400 tabular-nums block">{report.phoneNumber}</span>
@@ -2443,49 +2973,24 @@ export const Dashboard: React.FC = () => {
       );
     }
 
-    const allRegisteredHotels = allUsers
-      .filter((u) => u.role === 'receptionist')
-      .sort((a, b) =>
-        (a.hotelName || a.fullName || '').localeCompare(b.hotelName || b.fullName || '', undefined, {
-          sensitivity: 'base',
-        })
-      );
-
-    const jurisdictionHotels =
-      profile?.role === 'regional_police'
-        ? allRegisteredHotels
-        : allRegisteredHotels.filter((h) =>
-            doesAddressMatchJurisdiction(h.hotelAddress, profile?.role, profile?.policeJurisdiction)
-          );
-
-    const scopedHotels =
-      profile?.role !== 'regional_police' && hotelScopeFilter === 'jurisdiction'
-        ? jurisdictionHotels
-        : allRegisteredHotels;
-
     const searchLower = hotelSearchQuery.trim().toLowerCase();
-    const filteredHotels = !searchLower
-      ? scopedHotels
-      : scopedHotels.filter((h) => {
-          const haystack = [
-            h.hotelName,
-            h.fullName,
-            h.phoneNumber,
-            h.username,
-            h.email,
-            formatAddressSummary(h.hotelAddress),
-          ]
-            .filter(Boolean)
-            .join(' ')
-            .toLowerCase();
-          return haystack.includes(searchLower);
-        });
-
-    const reportCountByHotelUid = new Map<string, number>();
-    reports.forEach((r) => {
-      if (r.receptionistUid) {
-        reportCountByHotelUid.set(r.receptionistUid, (reportCountByHotelUid.get(r.receptionistUid) || 0) + 1);
-      }
+    const filteredHotels = scopedRegisteredHotels.filter((h) => {
+      const comp = hotelCompliance.byUid.get(h.uid || h.id);
+      if (hotelDailyFilter === 'not_reported' && comp?.hasReportedToday) return false;
+      if (hotelDailyFilter === 'reported' && !comp?.hasReportedToday) return false;
+      if (!searchLower) return true;
+      const haystack = [
+        h.hotelName,
+        h.fullName,
+        h.phoneNumber,
+        isRegionalAdmin ? h.username : '',
+        isRegionalAdmin ? h.email : '',
+        formatAddressSummary(h.hotelAddress),
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      return haystack.includes(searchLower);
     });
 
     // Group filtered hotels by Zone/City -> Sub-area for Folder View
@@ -2504,26 +3009,16 @@ export const Dashboard: React.FC = () => {
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
           <div>
             <h3 className="text-lg sm:text-xl font-bold text-slate-900 tracking-tight">
-              የሆቴሎች ዝርዝር / Registered Hotels Directory
+              የሆቴሎች ፎልደርና ዝርዝር / Hotels Directory & Daily Status
             </h3>
             <p className="text-xs text-slate-500 font-normal mt-0.5">
-              በሲስተሙ ውስጥ የተመዘገቡ ሁሉም ሆቴሎች በስማቸው ተደርድረው ይታያሉ — መረጃቸውን፣ ዩዘርኔማቸውንና የይለፍ ቃላቸውን ማየትና መቀየር ይችላሉ
+              {isRegionalAdmin
+                ? 'ሁሉም የተመዘገቡ ሆቴሎች፣ የዕለቱ ሪፖርት ሁኔታና የይለፍ መረጃዎቻቸው ይታያሉ'
+                : 'በስራ ክልልዎ ውስጥ የተመዘገቡ አልጋ ቤቶች፣ ዕለታዊ ሪፖርቶቻቸውና ዛሬ ሪፖርት ያልላኩ ሆቴሎች ይታያሉ'}
             </p>
           </div>
 
           <div className="inline-flex items-center p-1 bg-slate-200/70 rounded-xl self-start md:self-auto">
-            <button
-              onClick={() => setHotelViewMode('list')}
-              className={cn(
-                'px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer',
-                hotelViewMode === 'list'
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              )}
-            >
-              <List className="w-3.5 h-3.5 text-amber-600" />
-              በስም ሊስት (A–Z)
-            </button>
             <button
               onClick={() => setHotelViewMode('folders')}
               className={cn(
@@ -2536,16 +3031,68 @@ export const Dashboard: React.FC = () => {
               <FolderClosed className="w-3.5 h-3.5 text-amber-600" />
               በፎልደር / Folders
             </button>
+            <button
+              onClick={() => setHotelViewMode('list')}
+              className={cn(
+                'px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer',
+                hotelViewMode === 'list'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              )}
+            >
+              <List className="w-3.5 h-3.5 text-amber-600" />
+              በስም ሊስት (A–Z)
+            </button>
           </div>
         </div>
 
-        {/* Search & Jurisdiction Scope Filter */}
-        <div className="bg-white p-3.5 rounded-2xl border border-slate-200/90 shadow-xs flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3">
+        {/* High-Visibility Alert for Non-Reporting Hotels Today */}
+        {hotelCompliance.notReportedToday.length > 0 && (
+          <div className="p-3.5 rounded-2xl bg-rose-50 border border-rose-300 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 shadow-2xs">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="w-9 h-9 rounded-xl bg-rose-600 text-white flex items-center justify-center shrink-0">
+                <ShieldAlert className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-xs font-extrabold text-rose-900">
+                  ዛሬ ({hotelCompliance.todayKey}) ሪፖርት ያልላኩ {hotelCompliance.notReportedToday.length} አልጋ ቤቶች አሉ!
+                </p>
+                <p className="text-[11px] text-rose-700 truncate">
+                  {hotelCompliance.notReportedToday
+                    .slice(0, 4)
+                    .map((e) => e.hotel.hotelName || e.hotel.fullName)
+                    .join('፣ ')}
+                  {hotelCompliance.notReportedToday.length > 4
+                    ? ` እና ${hotelCompliance.notReportedToday.length - 4} ሌሎች`
+                    : ''}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() =>
+                setHotelDailyFilter((prev) => (prev === 'not_reported' ? 'all' : 'not_reported'))
+              }
+              className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold transition whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {hotelDailyFilter === 'not_reported'
+                ? 'ሁሉንም አሳይ / Show All'
+                : `ያልላኩትን ብቻ አሳይ (${hotelCompliance.notReportedToday.length})`}
+            </button>
+          </div>
+        )}
+
+        {/* Search & Daily Reporting Filter */}
+        <div className="bg-white p-3.5 rounded-2xl border border-slate-200/90 shadow-xs flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3">
           <div className="relative flex-1">
             <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
             <input
               type="text"
-              placeholder="የሆቴል ስም፣ ኃላፊ፣ ስልክ፣ ዩዘርኔም፣ ኢሜል ወይም አድራሻ ፈልግ (Search hotels)..."
+              placeholder={
+                isRegionalAdmin
+                  ? 'የሆቴል ስም፣ ኃላፊ፣ ስልክ፣ ዩዘርኔም ወይም አድራሻ ፈልግ...'
+                  : 'የሆቴል ስም፣ ኃላፊ፣ ስልክ ወይም አድራሻ ፈልግ...'
+              }
               value={hotelSearchQuery}
               onChange={(e) => setHotelSearchQuery(e.target.value)}
               className="w-full pl-9 pr-8 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs outline-none focus:ring-2 focus:ring-amber-500 focus:bg-white transition"
@@ -2560,35 +3107,47 @@ export const Dashboard: React.FC = () => {
             )}
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 justify-between md:justify-end">
-            {profile?.role !== 'regional_police' && (
-              <div className="inline-flex items-center p-1 bg-slate-100 rounded-xl">
-                <button
-                  onClick={() => setHotelScopeFilter('all')}
-                  className={cn(
-                    'px-2.5 py-1 rounded-lg text-[11px] font-semibold transition cursor-pointer',
-                    hotelScopeFilter === 'all'
-                      ? 'bg-white text-slate-900 shadow-2xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  )}
-                >
-                  ሁሉም ሆቴሎች ({allRegisteredHotels.length})
-                </button>
-                <button
-                  onClick={() => setHotelScopeFilter('jurisdiction')}
-                  className={cn(
-                    'px-2.5 py-1 rounded-lg text-[11px] font-semibold transition cursor-pointer',
-                    hotelScopeFilter === 'jurisdiction'
-                      ? 'bg-white text-amber-800 shadow-2xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  )}
-                >
-                  የክልሌ ብቻ ({jurisdictionHotels.length})
-                </button>
-              </div>
-            )}
+          <div className="flex flex-wrap items-center gap-2 justify-between lg:justify-end">
+            <div className="inline-flex items-center p-1 bg-slate-100 rounded-xl">
+              <button
+                type="button"
+                onClick={() => setHotelDailyFilter('all')}
+                className={cn(
+                  'px-2.5 py-1 rounded-lg text-[11px] font-semibold transition cursor-pointer tabular-nums',
+                  hotelDailyFilter === 'all'
+                    ? 'bg-white text-slate-900 shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                )}
+              >
+                ሁሉም ({scopedRegisteredHotels.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setHotelDailyFilter('not_reported')}
+                className={cn(
+                  'px-2.5 py-1 rounded-lg text-[11px] font-bold transition cursor-pointer tabular-nums',
+                  hotelDailyFilter === 'not_reported'
+                    ? 'bg-rose-600 text-white shadow-2xs'
+                    : 'text-rose-700 hover:bg-rose-50'
+                )}
+              >
+                ያልላኩ ({hotelCompliance.notReportedToday.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setHotelDailyFilter('reported')}
+                className={cn(
+                  'px-2.5 py-1 rounded-lg text-[11px] font-bold transition cursor-pointer tabular-nums',
+                  hotelDailyFilter === 'reported'
+                    ? 'bg-emerald-600 text-white shadow-2xs'
+                    : 'text-emerald-700 hover:bg-emerald-50'
+                )}
+              >
+                ዛሬ የላኩ ({hotelCompliance.reportingToday.length})
+              </button>
+            </div>
             <span className="px-2.5 py-1 bg-amber-50 border border-amber-200 text-amber-900 rounded-lg text-[11px] font-semibold tabular-nums">
-              ጠቅላላ: {filteredHotels.length} ሆቴሎች
+              {filteredHotels.length} ሆቴሎች
             </span>
           </div>
         </div>
@@ -2599,7 +3158,7 @@ export const Dashboard: React.FC = () => {
             {filteredHotels.length === 0 ? (
               <div className="p-10 text-center text-slate-400 text-xs">
                 <Building2 className="w-9 h-9 mx-auto mb-2 text-slate-300" />
-                ምንም የተመዘገበ ሆቴል አልተገኘም / No registered hotels match your search
+                ምንም የተመዘገበ ሆቴል አልተገኘም / No registered hotels match your filter
               </div>
             ) : (
               <div className="overflow-x-auto">
@@ -2610,28 +3169,47 @@ export const Dashboard: React.FC = () => {
                       <th className="px-3 py-2.5">የሆቴሉ ስም / Hotel Name (A–Z)</th>
                       <th className="px-3 py-2.5">ኃላፊና ስልክ / Manager</th>
                       <th className="px-3 py-2.5">አድራሻ / Address</th>
-                      <th className="px-3 py-2.5">ዩዘርኔም እና ኢሜል / Login ID</th>
-                      <th className="px-3 py-2.5 whitespace-nowrap">የይለፍ ቃል / Password</th>
+                      <th className="px-3 py-2.5 whitespace-nowrap">የዛሬ ሪፖርት / Today</th>
+                      {isRegionalAdmin && (
+                        <>
+                          <th className="px-3 py-2.5">ዩዘርኔም እና ኢሜል / Login ID</th>
+                          <th className="px-3 py-2.5 whitespace-nowrap">የይለፍ ቃል / Password</th>
+                        </>
+                      )}
                       <th className="px-3 py-2.5 text-right whitespace-nowrap">ድርጊት / Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 font-normal text-slate-700">
                     {filteredHotels.map((hotel, index) => {
                       const hotelId = hotel.uid || hotel.id;
-                      const folderCount = reportCountByHotelUid.get(hotelId) || 0;
-                      const pw = hotel.password || hotel.initialPassword || '';
+                      const comp = hotelCompliance.byUid.get(hotelId);
+                      const folderCount = comp?.totalCount || 0;
+                      const todayCount = comp?.todayCount || 0;
+                      const hasReportedToday = todayCount > 0;
+                      const pw = isRegionalAdmin ? (hotel.password || hotel.initialPassword || '') : '';
                       const isPwShown = !!showClearPasswordMap[hotelId];
 
                       return (
                         <tr
                           key={hotel.id}
-                          onClick={() => openHotelCredentialsModal(hotel, false)}
-                          className="hover:bg-amber-50/40 transition-colors cursor-pointer"
+                          onClick={() => {
+                            setSelectedHotelFolder(hotel);
+                            setSelectedFolderDayFilter('all');
+                          }}
+                          className={cn(
+                            'transition-colors cursor-pointer',
+                            !hasReportedToday ? 'bg-rose-50/35 hover:bg-rose-50/70' : 'hover:bg-amber-50/40'
+                          )}
                         >
                           <td className="px-3 py-2.5 text-slate-400 tabular-nums">{index + 1}</td>
                           <td className="px-3 py-2.5">
                             <div className="flex items-center gap-2">
-                              <div className="w-7 h-7 rounded-lg bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
+                              <div
+                                className={cn(
+                                  'w-7 h-7 rounded-lg flex items-center justify-center shrink-0',
+                                  hasReportedToday ? 'bg-emerald-100 text-emerald-700' : 'bg-rose-100 text-rose-700'
+                                )}
+                              >
                                 <Hotel className="w-3.5 h-3.5" />
                               </div>
                               <div className="min-w-0">
@@ -2639,7 +3217,7 @@ export const Dashboard: React.FC = () => {
                                   {hotel.hotelName || hotel.fullName || 'Unnamed Hotel'}
                                 </span>
                                 <span className="text-[11px] text-slate-400 tabular-nums">
-                                  {folderCount} ሪፖርቶች
+                                  ጠቅላላ: {folderCount} ሪፖርቶች
                                 </span>
                               </div>
                             </div>
@@ -2651,57 +3229,77 @@ export const Dashboard: React.FC = () => {
                           <td className="px-3 py-2.5 text-slate-600 max-w-[200px]">
                             <span className="line-clamp-2">{formatAddressSummary(hotel.hotelAddress)}</span>
                           </td>
-                          <td className="px-3 py-2.5 font-mono text-[11px]">
-                            {hotel.username ? (
-                              <span className="inline-block px-1.5 py-0.5 bg-amber-50 text-amber-900 border border-amber-200 rounded font-semibold mr-1 mb-0.5">
-                                @{hotel.username}
+                          <td className="px-3 py-2.5 whitespace-nowrap">
+                            {hasReportedToday ? (
+                              <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-800 text-[11px] font-bold tabular-nums">
+                                ዛሬ {todayCount} ልኳል
                               </span>
                             ) : (
-                              <span className="text-[11px] text-slate-400 italic block">ዩዘርኔም የለም</span>
-                            )}
-                            <span className="text-slate-600 block truncate max-w-[180px]">{hotel.email}</span>
-                          </td>
-                          <td className="px-3 py-2.5 whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
-                            <div className="inline-flex items-center gap-1.5">
-                              <span className="font-mono text-[11px] px-2 py-0.5 bg-slate-100 border border-slate-200 rounded text-slate-800">
-                                {pw ? (isPwShown ? pw : '••••••') : '—'}
+                              <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-rose-100 border border-rose-300 text-rose-800 text-[11px] font-extrabold">
+                                ሪፖርት ያልላከ
                               </span>
-                              {pw && (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setShowClearPasswordMap((prev) => ({
-                                      ...prev,
-                                      [hotelId]: !prev[hotelId],
-                                    }))
-                                  }
-                                  className="p-1 text-slate-400 hover:text-amber-700 rounded cursor-pointer"
-                                  title={isPwShown ? 'ደብቅ / Hide' : 'አሳይ / Show'}
-                                >
-                                  {isPwShown ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                                </button>
-                              )}
-                            </div>
+                            )}
                           </td>
+                          {isRegionalAdmin && (
+                            <>
+                              <td className="px-3 py-2.5 font-mono text-[11px]" onClick={(e) => e.stopPropagation()}>
+                                {hotel.username ? (
+                                  <span className="inline-block px-1.5 py-0.5 bg-amber-50 text-amber-900 border border-amber-200 rounded font-semibold mr-1 mb-0.5">
+                                    @{hotel.username}
+                                  </span>
+                                ) : (
+                                  <span className="text-[11px] text-slate-400 italic block">ዩዘርኔም የለም</span>
+                                )}
+                                <span className="text-slate-600 block truncate max-w-[180px]">{hotel.email}</span>
+                              </td>
+                              <td className="px-3 py-2.5 whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
+                                <div className="inline-flex items-center gap-1.5">
+                                  <span className="font-mono text-[11px] px-2 py-0.5 bg-slate-100 border border-slate-200 rounded text-slate-800">
+                                    {pw ? (isPwShown ? pw : '••••••') : '—'}
+                                  </span>
+                                  {pw && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setShowClearPasswordMap((prev) => ({
+                                          ...prev,
+                                          [hotelId]: !prev[hotelId],
+                                        }))
+                                      }
+                                      className="p-1 text-slate-400 hover:text-amber-700 rounded cursor-pointer"
+                                      title={isPwShown ? 'ደብቅ / Hide' : 'አሳይ / Show'}
+                                    >
+                                      {isPwShown ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                                    </button>
+                                  )}
+                                </div>
+                              </td>
+                            </>
+                          )}
                           <td className="px-3 py-2.5 text-right whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
                             <div className="inline-flex items-center gap-1.5">
+                              {isRegionalAdmin && (
+                                <button
+                                  type="button"
+                                  onClick={() => openHotelCredentialsModal(hotel, true)}
+                                  className="inline-flex items-center px-2.5 py-1 rounded-lg bg-amber-50 text-amber-900 hover:bg-amber-100 border border-amber-200 text-[11px] font-semibold transition cursor-pointer"
+                                  title="መረጃ፣ ዩዘርኔም እና ፓስዎርድ ቀይር / View & Edit Hotel"
+                                >
+                                  <Edit2 className="w-3 h-3 mr-1" />
+                                  ቀይር
+                                </button>
+                              )}
                               <button
                                 type="button"
-                                onClick={() => openHotelCredentialsModal(hotel, true)}
-                                className="inline-flex items-center px-2.5 py-1 rounded-lg bg-amber-50 text-amber-900 hover:bg-amber-100 border border-amber-200 text-[11px] font-semibold transition cursor-pointer"
-                                title="መረጃ፣ ዩዘርኔም እና ፓስዎርድ ቀይር / View & Edit Hotel"
-                              >
-                                <Edit2 className="w-3 h-3 mr-1" />
-                                ቀይር
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setSelectedHotelFolder(hotel)}
+                                onClick={() => {
+                                  setSelectedHotelFolder(hotel);
+                                  setSelectedFolderDayFilter('all');
+                                }}
                                 className="inline-flex items-center px-2.5 py-1 rounded-lg bg-slate-900 text-white hover:bg-slate-800 text-[11px] font-semibold transition cursor-pointer"
-                                title="የሆቴሉን ሪፖርቶች ክፈት / Open Hotel Reports"
+                                title="የሆቴሉን ፎልደር ክፈት / Open Hotel Folder"
                               >
                                 <FolderClosed className="w-3 h-3 mr-1 text-amber-400" />
-                                ሪፖርት
+                                ፎልደር ክፈት
                               </button>
                             </div>
                           </td>
@@ -2740,35 +3338,71 @@ export const Dashboard: React.FC = () => {
                           {groupedHotels[zone][city].length}
                         </span>
                       </div>
-                      <div className="space-y-2 max-h-[220px] overflow-y-auto pr-1 custom-scrollbar">
+                      <div className="space-y-2 max-h-[260px] overflow-y-auto pr-1 custom-scrollbar">
                         {groupedHotels[zone][city].map((hotel: any) => {
-                          const folderCount = reportCountByHotelUid.get(hotel.uid || hotel.id) || 0;
+                          const hotelId = hotel.uid || hotel.id;
+                          const comp = hotelCompliance.byUid.get(hotelId);
+                          const folderCount = comp?.totalCount || 0;
+                          const todayCount = comp?.todayCount || 0;
+                          const hasReportedToday = todayCount > 0;
                           return (
                             <div
                               key={hotel.id}
-                              onClick={() => setSelectedHotelFolder(hotel)}
-                              className="flex items-center justify-between p-2.5 rounded-xl bg-white hover:bg-amber-50/50 transition-all shadow-2xs border border-slate-200/80 hover:border-amber-300 cursor-pointer"
+                              onClick={() => {
+                                setSelectedHotelFolder(hotel);
+                                setSelectedFolderDayFilter('all');
+                              }}
+                              className={cn(
+                                'flex items-center justify-between p-2.5 rounded-xl transition-all shadow-2xs border cursor-pointer',
+                                hasReportedToday
+                                  ? 'bg-white hover:bg-emerald-50/40 border-slate-200/80 hover:border-emerald-300'
+                                  : 'bg-rose-50/60 hover:bg-rose-50 border-rose-200 border-l-4 border-l-rose-600'
+                              )}
                             >
                               <div className="flex items-center min-w-0 pr-2">
-                                <FolderClosed className="w-4 h-4 text-amber-600 mr-2 shrink-0" />
+                                <FolderClosed
+                                  className={cn(
+                                    'w-4 h-4 mr-2 shrink-0',
+                                    hasReportedToday ? 'text-emerald-600' : 'text-rose-600'
+                                  )}
+                                />
                                 <div className="min-w-0">
-                                  <span className="text-xs font-semibold text-slate-900 truncate block">{hotel.hotelName || hotel.fullName}</span>
-                                  <span className="text-[11px] text-slate-500 truncate block font-normal">
-                                    {hotel.fullName} · {folderCount} ሪፖርቶች
+                                  <span className="text-xs font-semibold text-slate-900 truncate block">
+                                    {hotel.hotelName || hotel.fullName}
                                   </span>
+                                  <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
+                                    <span
+                                      className={cn(
+                                        'px-1.5 py-0.5 rounded text-[10px] font-extrabold tabular-nums',
+                                        hasReportedToday
+                                          ? 'bg-emerald-100 text-emerald-800'
+                                          : 'bg-rose-600 text-white'
+                                      )}
+                                    >
+                                      {hasReportedToday ? `ዛሬ ${todayCount} ሪፖርት` : 'ዛሬ ሪፖርት ያልላከ'}
+                                    </span>
+                                    <span className="text-[11px] text-slate-500 font-normal tabular-nums">
+                                      ጠቅላላ: {folderCount}
+                                    </span>
+                                  </div>
                                 </div>
                               </div>
                               <div className="flex items-center space-x-1.5 shrink-0" onClick={(e) => e.stopPropagation()}>
+                                {isRegionalAdmin && (
+                                  <button
+                                    onClick={() => openHotelCredentialsModal(hotel, false)}
+                                    className="flex items-center justify-center px-2 py-1 rounded-lg bg-amber-50 text-amber-800 hover:bg-amber-100 border border-amber-200/60 text-[11px] font-semibold transition cursor-pointer"
+                                    title="View & Edit Credentials / መረጃና የይለፍ ቃል"
+                                  >
+                                    <Key className="w-3 h-3 mr-1" />
+                                    <span>መረጃ</span>
+                                  </button>
+                                )}
                                 <button
-                                  onClick={() => openHotelCredentialsModal(hotel, false)}
-                                  className="flex items-center justify-center px-2 py-1 rounded-lg bg-amber-50 text-amber-800 hover:bg-amber-100 border border-amber-200/60 text-[11px] font-semibold transition cursor-pointer"
-                                  title="View & Edit Credentials / መረጃና የይለፍ ቃል"
-                                >
-                                  <Key className="w-3 h-3 mr-1" />
-                                  <span>መረጃ</span>
-                                </button>
-                                <button
-                                  onClick={() => setSelectedHotelFolder(hotel)}
+                                  onClick={() => {
+                                    setSelectedHotelFolder(hotel);
+                                    setSelectedFolderDayFilter('all');
+                                  }}
                                   className="flex items-center justify-center px-2.5 py-1 rounded-lg bg-amber-600 text-white hover:bg-amber-700 transition text-[11px] font-semibold cursor-pointer"
                                   title="Open Folder / ፎልደር ክፈት"
                                 >
@@ -3056,17 +3690,39 @@ export const Dashboard: React.FC = () => {
               በቀን ቅደም ተከተል የተደረደሩ ሪፖርቶች · ለማየት የፈለጉትን ክሊክ ያድርጉ ({filteredReports.length})
             </p>
           </div>
-          {profile?.role === 'receptionist' && (
+          <button
+            type="button"
+            onClick={() => {
+              setReportFormError(null);
+              setShowReportModal(true);
+            }}
+            className="flex items-center justify-center px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-xl transition font-semibold text-xs shadow-xs cursor-pointer"
+          >
+            <Plus className="w-4 h-4 mr-1.5" />
+            አዲስ እንግዳ መዝግብ / New Registration
+          </button>
+        </div>
+
+        {profile?.role !== 'receptionist' && hotelCompliance.notReportedToday.length > 0 && (
+          <div className="p-2.5 px-3.5 rounded-xl bg-rose-50 border border-rose-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="font-semibold text-rose-900 flex items-center gap-1.5">
+              <ShieldAlert className="w-4 h-4 text-rose-600 shrink-0" />
+              ዛሬ ሪፖርት ያልላኩ {hotelCompliance.notReportedToday.length} አልጋ ቤቶች አሉ / Not reported today: {hotelCompliance.notReportedToday.length}
+            </span>
             <button
               type="button"
-              onClick={() => setShowReportModal(true)}
-              className="flex items-center justify-center px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-xl transition font-semibold text-xs shadow-xs cursor-pointer"
+              onClick={() => {
+                setHotelDailyFilter('not_reported');
+                setHotelViewMode('folders');
+                setSelectedHotelFolder(null);
+                setActiveTab('hotels');
+              }}
+              className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold transition cursor-pointer"
             >
-              <Plus className="w-4 h-4 mr-1.5" />
-              አዲስ እንግዳ መዝግብ / New Registration
+              ዝርዝሩን እይ / View Non-Reporting
             </button>
-          )}
-        </div>
+          </div>
+        )}
 
         {/* Compact Search, Arrival/Departure Date Range Pickers & Status Filter */}
         <div className="bg-white p-3 rounded-2xl border border-slate-200/90 shadow-2xs space-y-2.5">
@@ -3198,6 +3854,11 @@ export const Dashboard: React.FC = () => {
                         <div className="flex items-center gap-1.5">
                           {isUnreadPolice && <span className="w-1.5 h-1.5 rounded-full bg-amber-500 shrink-0" />}
                           <span className="font-medium text-slate-900">{report.guestName}</span>
+                          {report._hasPendingWrites && (
+                            <span className="px-1.5 py-0.5 bg-amber-100 text-amber-800 rounded text-[10px] font-bold">
+                              በመላክ ላይ / Queued
+                            </span>
+                          )}
                         </div>
                         <span className="text-[11px] text-slate-400 tabular-nums block">
                           {report.phoneNumber || '—'}
@@ -3718,20 +4379,44 @@ export const Dashboard: React.FC = () => {
 
   const handleRegisterPolice = async (e: React.FormEvent) => {
     e.preventDefault();
+    setUserRegisterError(null);
     try {
       setIsUploading(true);
 
-      const cleanUsername = userFormData.username.trim().toLowerCase().replace(/\s+/g, '_');
+      const cleanFullName = userFormData.fullName.trim().slice(0, 100);
+      const cleanPhone = userFormData.phoneNumber.trim().slice(0, 30);
+      const rawUsername = userFormData.username.trim().toLowerCase().replace(/\s+/g, '_');
+      const cleanUsername = rawUsername.replace(/[^a-z0-9._-]/g, '').slice(0, 60);
       const rawEmail = userFormData.email.trim().toLowerCase();
-      const finalEmail = rawEmail || (cleanUsername ? `${cleanUsername}@bgpolice.et` : '');
 
-      if (!finalEmail) {
-        alert('እባክዎ ዩዘርኔም ወይም ኢሜል ያስገቡ! / Please enter a username or email.');
+      if (!cleanFullName) {
+        setUserRegisterError('እባክዎ የፖሊስ አባሉን ሙሉ ስም ያስገቡ! / Please enter full name.');
         return;
       }
 
-      if (userFormData.password.trim().length < 6) {
-        alert('የይለፍ ቃል ቢያንስ 6 ፊደላት/ቁጥሮች መሆን አለበት! / Password must be at least 6 characters.');
+      if (!cleanUsername || cleanUsername.length < 2) {
+        setUserRegisterError(
+          'እባክዎ ዩዘርኔም በእንግሊዝኛ ፊደላትና ቁጥሮች (a-z, 0-9, _, ., - — ቢያንስ 2 ፊደል) ያስገቡ! / Username must use English letters or digits.'
+        );
+        return;
+      }
+
+      if (rawUsername && cleanUsername !== rawUsername) {
+        setUserRegisterError(
+          'ዩዘርኔም ውስጥ የማይፈቀዱ ምልክቶች ወይም የአማርኛ ፊደላት አሉ። እባክዎ የእንግሊዝኛ ፊደላት፣ ቁጥሮች፣ _ ፣ . ወይም - ብቻ ይጠቀሙ (ለምሳሌ: assosa_k1)።'
+        );
+        return;
+      }
+
+      const finalEmail = rawEmail || `${cleanUsername}@bgpolice.et`;
+      if (!/^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test(finalEmail)) {
+        setUserRegisterError('እባክዎ ትክክለኛ ኢሜል ያስገቡ! / Please enter a valid email address.');
+        return;
+      }
+
+      const cleanPassword = userFormData.password.trim();
+      if (cleanPassword.length < 6) {
+        setUserRegisterError('የይለፍ ቃል ቢያንስ 6 ፊደላት/ቁጥሮች መሆን አለበት! / Password must be at least 6 characters.');
         return;
       }
 
@@ -3742,13 +4427,28 @@ export const Dashboard: React.FC = () => {
       const isKebeleLevel = userFormData.role === 'kebele_police';
       const normalizedKebele = canonicalizeKebeleInput(jur.kebele);
 
+      if (!isZoneType && !jur.city.trim()) {
+        setUserRegisterError('እባክዎ ከተማ አስተዳደር ይምረጡ! / Please select a City Administration.');
+        return;
+      }
+
+      if (isZoneType && !jur.zone.trim()) {
+        setUserRegisterError('እባክዎ ዞን ይምረጡ! / Please select a Zone.');
+        return;
+      }
+
       if (isWeredaLevel && !jur.wereda.trim()) {
-        alert('እባክዎ የወረዳ ፖሊስ የሚቆጣጠረውን ወረዳ ይምረጡ ወይም ይጻፉ! / Please select or enter the Wereda.');
+        setUserRegisterError('እባክዎ የወረዳ ፖሊስ የሚቆጣጠረውን ወረዳ ይምረጡ ወይም ይጻፉ! / Please select or enter the Wereda.');
+        return;
+      }
+
+      if (isKebeleLevel && isWeredaRequiredForAddress(jur) && !jur.wereda.trim()) {
+        setUserRegisterError('እባክዎ የቀበሌ ፖሊስ የሚገኝበትን ወረዳ ይምረጡ! / Please select the Wereda.');
         return;
       }
 
       if (isKebeleLevel && !normalizedKebele) {
-        alert('እባክዎ የቀበሌ ፖሊስ የሚቆጣጠረውን ቀበሌ ይምረጡ ወይም ይጻፉ! / Please select or enter the Kebele.');
+        setUserRegisterError('እባክዎ የቀበሌ ፖሊስ የሚቆጣጠረውን ቀበሌ ይምረጡ ወይም ይጻፉ! / Please select or enter the Kebele.');
         return;
       }
 
@@ -3767,77 +4467,107 @@ export const Dashboard: React.FC = () => {
           (cleanUsername && (u.username || '').toLowerCase() === cleanUsername)
       );
       if (existingInUsers) {
-        alert('በዚህ ዩዘርኔም ወይም ኢሜል የተመዘገበ ተጠቃሚ ቀድሞም አለ! / A user with this username or email already exists!');
+        setUserRegisterError('በዚህ ዩዘርኔም ወይም ኢሜል የተመዘገበ ተጠቃሚ ቀድሞም አለ! / A user with this username or email already exists!');
         return;
       }
 
-      // Create the officer's Firebase Auth account immediately via a secondary Auth instance
-      // so the Admin stays signed in and the officer can log in right away with username/email + password.
-      const secondaryAuth = getSecondaryAuth();
-      const cleanPassword = userFormData.password.trim();
-      const nowIso = new Date().toISOString();
-
-      try {
-        const cred = await createUserWithEmailAndPassword(secondaryAuth, finalEmail, cleanPassword);
-        const newUid = cred.user.uid;
-        await firebaseSignOut(secondaryAuth);
-
-        const userDocPayload: Record<string, any> = {
-          uid: newUid,
-          fullName: userFormData.fullName.trim(),
-          email: finalEmail,
-          phoneNumber: userFormData.phoneNumber.trim(),
-          role: userFormData.role,
-          policeJurisdiction: cleanJurisdiction,
-          password: cleanPassword,
-          initialPassword: cleanPassword,
-          createdAt: nowIso,
-          updatedAt: nowIso,
-        };
-        if (cleanUsername) {
-          userDocPayload.username = cleanUsername;
-        }
-
-        await setDoc(doc(db, 'users', newUid), userDocPayload);
-
-        if (cleanUsername) {
-          await setDoc(doc(db, 'usernames', cleanUsername), {
-            email: finalEmail,
-            uid: newUid,
-            createdAt: nowIso,
-          });
-        }
-
-        setShowUserModal(false);
-        setUserFormData({
-          fullName: '',
-          username: '',
-          phoneNumber: '',
-          email: '',
-          password: '',
-          role: 'city_police',
-          jurisdiction: {
-            region: REGION_NAME,
-            locationType: 'city_admin',
-            zone: '',
-            city: 'አሶሳ ከተማ',
-            wereda: '',
-            kebele: '',
-          },
-        });
-        alert(
-          `የፖሊስ ተጠቃሚው በተሳካ ሁኔታ ተመዝግቧል!\nመለያ (Username/Email): ${cleanUsername || finalEmail}\nየይለፍ ቃል: ${cleanPassword}\nወዲያውኑ መግባት ይችላሉ።`
-        );
-      } catch (authErr: any) {
-        if (authErr?.code === 'auth/email-already-in-use') {
-          alert('ይህ ኢሜል በሲስተሙ ውስጥ ቀድሞ ተመዝግቧል! እባክዎ ሌላ ኢሜል ወይም ዩዘርኔም ይጠቀሙ።');
-        } else {
-          throw authErr;
+      const usernameDocSnap = await getDoc(doc(db, 'usernames', cleanUsername));
+      if (usernameDocSnap.exists()) {
+        const mappedUid = usernameDocSnap.data()?.uid;
+        if (mappedUid && allUsers.some((u: any) => u.id === mappedUid || u.uid === mappedUid)) {
+          setUserRegisterError('ይህ ዩዘርኔም በሌላ ተጠቃሚ ተይዟል! እባክዎ ሌላ ዩዘርኔም ይምረጡ።');
+          return;
         }
       }
+
+      // Create the officer's Firebase Auth account via secondary Auth instance
+      // so the Admin stays signed in and the officer can log in right away with username/email + password.
+      const secondaryAuth = getSecondaryAuth();
+      const nowIso = new Date().toISOString();
+      let newUid = '';
+
+      try {
+        try {
+          const cred = await createUserWithEmailAndPassword(secondaryAuth, finalEmail, cleanPassword);
+          newUid = cred.user.uid;
+        } catch (authErr: any) {
+          if (authErr?.code === 'auth/email-already-in-use') {
+            // Recover orphaned Auth account if its previous Firestore write failed and same password matches
+            try {
+              const existingCred = await signInWithEmailAndPassword(secondaryAuth, finalEmail, cleanPassword);
+              newUid = existingCred.user.uid;
+            } catch {
+              setUserRegisterError(
+                'ይህ ኢሜል ወይም ዩዘርኔም በሲስተሙ ውስጥ ቀድሞ ተመዝግቧል! እባክዎ ሌላ ዩዘርኔም ወይም ኢሜል ይጠቀሙ።'
+              );
+              return;
+            }
+          } else {
+            throw authErr;
+          }
+        }
+      } finally {
+        await firebaseSignOut(secondaryAuth).catch(() => {});
+      }
+
+      if (!newUid) {
+        setUserRegisterError('የተጠቃሚ መለያ መፍጠር አልተቻለም። እባክዎ እንደገና ይሞክሩ።');
+        return;
+      }
+
+      const userDocPayload: Record<string, any> = {
+        uid: newUid,
+        username: cleanUsername,
+        fullName: cleanFullName,
+        email: finalEmail,
+        phoneNumber: cleanPhone,
+        role: userFormData.role,
+        policeJurisdiction: cleanJurisdiction,
+        password: cleanPassword,
+        initialPassword: cleanPassword,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'users', newUid), userDocPayload);
+      batch.set(doc(db, 'usernames', cleanUsername), {
+        email: finalEmail,
+        uid: newUid,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+      await batch.commit();
+
+      const matchingPreReg = preRegisteredList.find(
+        (p) => (p.email || '').toLowerCase() === finalEmail
+      );
+      if (matchingPreReg?.id) {
+        await deleteDoc(doc(db, 'pre_registered_users', matchingPreReg.id)).catch(() => {});
+      }
+
+      setRecentlyCreatedOfficer(userDocPayload);
+      setShowUserModal(false);
+      setUserRegisterError(null);
+      setUserFormData({
+        fullName: '',
+        username: '',
+        phoneNumber: '',
+        email: '',
+        password: '',
+        role: 'city_police',
+        jurisdiction: {
+          region: REGION_NAME,
+          locationType: 'city_admin',
+          zone: '',
+          city: 'አሶሳ ከተማ',
+          wereda: '',
+          kebele: '',
+        },
+      });
     } catch (err: any) {
-      console.error(err);
-      alert('ተጠቃሚውን መመዝገብ አልተቻለም: ' + (err?.message || 'Error'));
+      console.error('handleRegisterPolice error:', err);
+      setUserRegisterError('ተጠቃሚውን መመዝገብ አልተቻለም: ' + (err?.message || 'Error'));
     } finally {
       setIsUploading(false);
     }
@@ -3904,6 +4634,13 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
   };
 
   const handleUpdateUserPassword = async (targetUser: any, newPass: string) => {
+    if (profile?.role !== 'regional_police') {
+      setHotelEditFeedback({
+        type: 'error',
+        text: 'የይለፍ ቃል መቀየር የሚችለው የክልሉ ፖሊስ አድሚን ብቻ ነው! / Only Regional Admin can change passwords.',
+      });
+      return;
+    }
     if (!newPass || newPass.trim().length < 6) {
       setHotelEditFeedback({
         type: 'error',
@@ -3949,6 +4686,13 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
   const handleUpdateHotelDetails = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedHotelCredentials) return;
+    if (profile?.role !== 'regional_police') {
+      setHotelEditFeedback({
+        type: 'error',
+        text: 'የሆቴል መረጃና ዩዘርኔም መቀየር የሚችለው የክልሉ ፖሊስ አድሚን ብቻ ነው! / Only Regional Admin can edit credentials.',
+      });
+      return;
+    }
 
     const targetUser = selectedHotelCredentials;
     const isReceptionistTarget = targetUser.role === 'receptionist';
@@ -4434,14 +5178,25 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
               initial={{ opacity: 0, y: 50 }}
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: 50 }}
-              className="fixed bottom-8 left-1/2 -translate-x-1/2 z-[100] flex items-center px-6 py-4 bg-emerald-600 text-white rounded-2xl shadow-2xl space-x-3"
+              className={cn(
+                "fixed bottom-8 left-1/2 -translate-x-1/2 z-[100] flex items-center px-6 py-4 text-white rounded-2xl shadow-2xl space-x-3 max-w-[92vw]",
+                offlineQueuedNotice ? "bg-amber-600" : "bg-emerald-600"
+              )}
             >
               <div className="w-8 h-8 bg-white/20 rounded-full flex items-center justify-center shrink-0">
                 <Check className="w-5 h-5" />
               </div>
               <div>
-                <p className="font-bold text-sm">እንግዳው በተሳካ ሁኔታ ተመዝግቧል!</p>
-                <p className="text-[10px] opacity-80 uppercase font-bold tracking-wider">Guest registered successfully!</p>
+                <p className="font-bold text-sm">
+                  {offlineQueuedNotice
+                    ? 'መረጃው በስልክዎ ላይ ተቀምጧል — ኢንተርኔት ሲመጣ በራሱ ይላካል!'
+                    : 'እንግዳው በተሳካ ሁኔታ ተመዝግቧል!'}
+                </p>
+                <p className="text-[10px] opacity-85 uppercase font-bold tracking-wider">
+                  {offlineQueuedNotice
+                    ? 'Saved offline — will sync automatically when reconnected'
+                    : 'Guest registered successfully!'}
+                </p>
               </div>
             </motion.div>
           )}
@@ -4645,7 +5400,7 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
         </div>
       </main>
 
-      {/* Report Modal (Receptionist) */}
+      {/* Report Modal (Receptionist & Field Police Offline/Online Entry) */}
       <AnimatePresence>
         {showReportModal && (
           <div className="fixed inset-0 z-[100] flex items-center justify-center p-4">
@@ -4653,7 +5408,10 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
-              onClick={() => setShowReportModal(false)}
+              onClick={() => {
+                setShowReportModal(false);
+                setReportFormError(null);
+              }}
               className="absolute inset-0 bg-slate-900/60 backdrop-blur-sm"
             />
             <motion.div 
@@ -4664,11 +5422,61 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
             >
               <div className="p-4 sm:p-6 border-b border-slate-100 flex items-center justify-between shrink-0 gap-2">
                 <h3 className="text-base sm:text-xl font-bold text-slate-800 truncate">New Guest Registration / አዲስ እንግዳ መመዝገቢያ</h3>
-                <button onClick={() => setShowReportModal(false)} className="p-2 hover:bg-slate-50 rounded-lg shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowReportModal(false);
+                    setReportFormError(null);
+                  }}
+                  className="p-2 hover:bg-slate-50 rounded-lg shrink-0"
+                >
                   <X className="w-5 h-5 sm:w-6 sm:h-6 text-slate-400" />
                 </button>
               </div>
               <form onSubmit={handleAddReport} className="p-4 sm:p-6 space-y-4 overflow-y-auto flex-1 touch-pan-y">
+                {reportFormError && (
+                  <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs sm:text-sm font-bold flex items-start gap-2.5">
+                    <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                    <span>{reportFormError}</span>
+                  </div>
+                )}
+
+                {profile?.role !== 'receptionist' && (
+                  <div className="p-3.5 rounded-xl bg-amber-50/70 border border-amber-200 space-y-3">
+                    <div className="space-y-1">
+                      <label className="text-xs font-bold text-amber-900 uppercase">
+                        Select Hotel / Guest House / ሆቴል ወይም አልጋ ቤት ይምረጡ *
+                      </label>
+                      <select
+                        className="w-full px-4 py-2.5 rounded-xl border border-amber-200 bg-white outline-none focus:ring-2 focus:ring-amber-500 text-sm font-semibold text-slate-800"
+                        value={formData.targetHotelUid}
+                        onChange={(e) => setFormData({ ...formData, targetHotelUid: e.target.value })}
+                      >
+                        <option value="">-- ሌላ በእጅ አስገባ / Enter hotel name manually --</option>
+                        {scopedRegisteredHotels.map((hotel) => (
+                          <option key={hotel.uid || hotel.id} value={hotel.uid || hotel.id}>
+                            {hotel.hotelName} ({formatAddressSummary(hotel.hotelAddress)})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    {!formData.targetHotelUid && (
+                      <div className="space-y-1">
+                        <label className="text-xs font-bold text-slate-600 uppercase">
+                          Manual Hotel Name / የሆቴሉ ወይም የአልጋ ቤቱ ስም *
+                        </label>
+                        <input
+                          required={!formData.targetHotelUid}
+                          placeholder="e.g. Assosa Grand Hotel / ለምሳሌ አሶሳ ግራንድ ሆቴል"
+                          className="w-full px-4 py-2.5 rounded-xl border border-slate-200 bg-white outline-none focus:ring-2 focus:ring-amber-500 text-sm"
+                          value={formData.manualHotelName}
+                          onChange={(e) => setFormData({ ...formData, manualHotelName: e.target.value })}
+                        />
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   <div className="space-y-1">
                     <label className="text-xs font-bold text-slate-500 uppercase">Guest Name / የእንግዳ ስም</label>
@@ -4861,16 +5669,22 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                 <div className="pt-4 flex justify-end space-x-3">
                   <button 
                     type="button"
-                    onClick={() => setShowReportModal(false)}
-                    className="px-6 py-2.5 text-slate-600 font-bold hover:bg-slate-50 rounded-xl transition"
+                    disabled={isSubmittingReport}
+                    onClick={() => {
+                      setShowReportModal(false);
+                      setReportFormError(null);
+                    }}
+                    className="px-6 py-2.5 text-slate-600 font-bold hover:bg-slate-50 rounded-xl transition disabled:opacity-50"
                   >
                     Cancel / ሰርዝ
                   </button>
                   <button 
                     type="submit"
-                    className="px-8 py-2.5 bg-amber-600 text-white font-bold rounded-xl shadow-lg shadow-amber-200 hover:bg-amber-700 transition"
+                    disabled={isSubmittingReport || isUploading}
+                    className="px-8 py-2.5 bg-amber-600 text-white font-bold rounded-xl shadow-lg shadow-amber-200 hover:bg-amber-700 transition disabled:opacity-60 flex items-center gap-2"
                   >
-                    Submit Report / ሪፖርት ላክ
+                    {isSubmittingReport && <Loader2 className="w-4 h-4 animate-spin" />}
+                    <span>{isSubmittingReport ? 'Saving... / በማስቀመጥ ላይ...' : 'Submit Report / ሪፖርት ላክ'}</span>
                   </button>
                 </div>
               </form>
@@ -5054,6 +5868,13 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                 </button>
               </div>
               <form onSubmit={handleRegisterPolice} className="p-4 sm:p-6 space-y-4 overflow-y-auto flex-1 touch-pan-y">
+                {userRegisterError && (
+                  <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-800 font-medium flex items-start gap-2">
+                    <ShieldAlert className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                    <span>{userRegisterError}</span>
+                  </div>
+                )}
+
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div className="space-y-1">
                     <label className="text-xs font-bold text-slate-600 uppercase">Full Name / ሙሉ ስም *</label>
@@ -5209,10 +6030,16 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                       type="text"
                       required
                       className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-slate-50 focus:bg-white outline-none focus:ring-2 focus:ring-amber-500 text-sm font-mono"
-                      placeholder="e.g. assosa_w1"
+                      placeholder="e.g. assosa_k1"
                       value={userFormData.username}
-                      onChange={(e) => setUserFormData({...userFormData, username: e.target.value})}
+                      onChange={(e) => {
+                        setUserRegisterError(null);
+                        setUserFormData({...userFormData, username: e.target.value});
+                      }}
                     />
+                    <span className="text-[10px] text-slate-500 block">
+                      በእንግሊዝኛ ፊደላትና ቁጥሮች ብቻ (a-z, 0-9, _, ., -)
+                    </span>
                   </div>
                   <div className="space-y-1">
                     <label className="text-xs font-bold text-slate-600 uppercase">Email / ኢሜል (Optional)</label>
@@ -5525,7 +6352,7 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
 
       {/* User Credentials & Hotel Info Edit Modal */}
       <AnimatePresence>
-        {selectedHotelCredentials && (
+        {selectedHotelCredentials && profile?.role === 'regional_police' && (
           <div className="fixed inset-0 z-[100] flex items-center justify-center p-4">
             <motion.div
               initial={{ opacity: 0 }}
