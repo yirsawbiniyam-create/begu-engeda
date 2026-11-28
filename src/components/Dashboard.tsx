@@ -311,6 +311,11 @@ export const Dashboard: React.FC = () => {
   const [isEditingProfile, setIsEditingProfile] = useState(false);
   const [enlargedImage, setEnlargedImage] = useState<string | null>(null);
   const [policeUsers, setPoliceUsers] = useState<any[]>([]);
+  const [policeContacts, setPoliceContacts] = useState<any[]>([]);
+  const [showPoliceContactPopover, setShowPoliceContactPopover] = useState(false);
+  const [policeContactSearch, setPoliceContactSearch] = useState('');
+  const policeContactPopoverRef = React.useRef<HTMLDivElement | null>(null);
+  const syncedPoliceContactKeysRef = React.useRef<Record<string, string>>({});
   const [allUsers, setAllUsers] = useState<any[]>([]);
   const [preRegisteredList, setPreRegisteredList] = useState<any[]>([]);
   const [selectedHotelFolder, setSelectedHotelFolder] = useState<any>(null);
@@ -557,6 +562,25 @@ export const Dashboard: React.FC = () => {
         };
       }
       await updateDoc(doc(db, 'users', user.uid), updatePayload);
+      if (
+        profile?.role &&
+        ['zone_police', 'city_police', 'wereda_police', 'kebele_police'].includes(profile.role)
+      ) {
+        const cleanName = editProfileData.fullName.trim().slice(0, 100) || profile.fullName || 'Police Officer';
+        const cleanPhone = editProfileData.phoneNumber.trim().slice(0, 30);
+        await setDoc(
+          doc(db, 'police_contacts', user.uid),
+          {
+            uid: user.uid,
+            fullName: cleanName,
+            phoneNumber: cleanPhone,
+            role: profile.role,
+            policeJurisdiction: profile.policeJurisdiction || {},
+            updatedAt: new Date().toISOString(),
+          },
+          { merge: true }
+        ).catch((syncErr) => console.warn('police_contacts self-sync:', syncErr));
+      }
       setIsEditingProfile(false);
     } catch (err) {
       console.error(err);
@@ -596,6 +620,75 @@ export const Dashboard: React.FC = () => {
       doesAddressMatchJurisdiction(h.hotelAddress, profile?.role, profile?.policeJurisdiction)
     );
   }, [allUsers, profile]);
+
+  const matchedReceptionistPolice = React.useMemo(() => {
+    if (profile?.role !== 'receptionist') {
+      return { kebele: [] as any[], wereda: [] as any[], cityOrZone: [] as any[] };
+    }
+    const addr = profile?.hotelAddress;
+    if (!addr) {
+      return { kebele: [] as any[], wereda: [] as any[], cityOrZone: [] as any[] };
+    }
+    const sortByName = (list: any[]) =>
+      [...list].sort((a, b) => (a.fullName || '').localeCompare(b.fullName || ''));
+    const kebele = sortByName(
+      policeContacts.filter(
+        (c) =>
+          c.role === 'kebele_police' &&
+          doesAddressMatchJurisdiction(addr, 'kebele_police', c.policeJurisdiction)
+      )
+    );
+    const wereda = sortByName(
+      policeContacts.filter(
+        (c) =>
+          c.role === 'wereda_police' &&
+          doesAddressMatchJurisdiction(addr, 'wereda_police', c.policeJurisdiction)
+      )
+    );
+    const cityOrZone = sortByName(
+      policeContacts.filter(
+        (c) =>
+          (c.role === 'city_police' &&
+            doesAddressMatchJurisdiction(addr, 'city_police', c.policeJurisdiction)) ||
+          (c.role === 'zone_police' &&
+            doesAddressMatchJurisdiction(addr, 'zone_police', c.policeJurisdiction))
+      )
+    );
+    return { kebele, wereda, cityOrZone };
+  }, [profile, policeContacts]);
+
+  const handleCopyPhoneNumber = React.useCallback((phone: string, copyId: string) => {
+    const clean = (phone || '').trim();
+    if (!clean) return;
+    navigator.clipboard?.writeText(clean).catch(() => {});
+    setCopiedField(`phone-${copyId}`);
+    setTimeout(() => {
+      setCopiedField((prev) => (prev === `phone-${copyId}` ? null : prev));
+    }, 2200);
+  }, []);
+
+  useEffect(() => {
+    if (!showPoliceContactPopover) return;
+    const handleOutside = (event: MouseEvent) => {
+      if (
+        policeContactPopoverRef.current &&
+        !policeContactPopoverRef.current.contains(event.target as Node)
+      ) {
+        setShowPoliceContactPopover(false);
+      }
+    };
+    const handleEsc = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setShowPoliceContactPopover(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    window.addEventListener('keydown', handleEsc);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      window.removeEventListener('keydown', handleEsc);
+    };
+  }, [showPoliceContactPopover]);
 
   useEffect(() => {
     const syncDayKey = () => {
@@ -1232,12 +1325,61 @@ export const Dashboard: React.FC = () => {
       handleFirestoreError(error, OperationType.LIST, 'wanted_persons');
     });
 
+    const unsubPoliceContacts = onSnapshot(collection(db, 'police_contacts'), (snapshot) => {
+      const contacts = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }));
+      setPoliceContacts(contacts);
+    }, (error) => {
+      console.warn('police_contacts listener:', error);
+    });
+
+    const syncOfficerContactDoc = (officer: any) => {
+      const uid = officer?.uid || officer?.id;
+      if (
+        !uid ||
+        !['zone_police', 'city_police', 'wereda_police', 'kebele_police'].includes(officer?.role)
+      ) {
+        return;
+      }
+      const cleanName = (officer.fullName || 'Police Officer').trim().slice(0, 100);
+      const cleanPhone = (officer.phoneNumber || '').trim().slice(0, 30);
+      const jur = officer.policeJurisdiction || {};
+      const sig = `${cleanName}|${cleanPhone}|${officer.role}|${JSON.stringify(jur)}`;
+      if (syncedPoliceContactKeysRef.current[uid] === sig) return;
+      syncedPoliceContactKeysRef.current[uid] = sig;
+      setDoc(
+        doc(db, 'police_contacts', uid),
+        {
+          uid,
+          fullName: cleanName,
+          phoneNumber: cleanPhone,
+          role: officer.role,
+          policeJurisdiction: jur,
+          updatedAt: new Date().toISOString(),
+        },
+        { merge: true }
+      ).catch((err) => {
+        delete syncedPoliceContactKeysRef.current[uid];
+        console.warn('police_contacts sync error:', err);
+      });
+    };
+
+    if (
+      user?.uid &&
+      ['zone_police', 'city_police', 'wereda_police', 'kebele_police'].includes(profile.role)
+    ) {
+      syncOfficerContactDoc({ uid: user.uid, ...profile });
+    }
+
     let unsubUsers = () => {};
     if (profile.role === 'regional_police') {
       unsubUsers = onSnapshot(query(collection(db, 'users')), (snapshot) => {
         const usersData = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
         setAllUsers(usersData);
-        setPoliceUsers(usersData.filter((u: any) => ['zone_police', 'city_police', 'wereda_police', 'kebele_police'].includes(u.role)));
+        const officers = usersData.filter((u: any) =>
+          ['zone_police', 'city_police', 'wereda_police', 'kebele_police'].includes(u.role)
+        );
+        setPoliceUsers(officers);
+        officers.forEach(syncOfficerContactDoc);
       }, (error) => {
         handleFirestoreError(error, OperationType.LIST, 'users');
       });
@@ -1304,6 +1446,7 @@ export const Dashboard: React.FC = () => {
     return () => {
       unsubReports();
       unsubWanted();
+      unsubPoliceContacts();
       unsubUsers();
       unsubPreUsers();
       if (toastTimerRef.current) {
@@ -2505,72 +2648,118 @@ export const Dashboard: React.FC = () => {
 
               return (
                 <div className="p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 max-h-[340px] overflow-y-auto custom-scrollbar">
-                  {activeList.map((entry) => (
-                    <button
-                      key={entry.uid}
-                      type="button"
-                      onClick={() => {
-                        setSelectedHotelFolder(entry.hotel);
-                        setSelectedFolderDayFilter('all');
-                        setFolderDailyStatusFilter('all');
-                        setShowAllFolderDays(false);
-                        setActiveTab('hotels');
-                      }}
-                      className={cn(
-                        'text-left p-3.5 rounded-2xl border transition flex items-start justify-between gap-2.5 cursor-pointer group',
-                        entry.hasReportedToday
-                          ? 'bg-emerald-50/40 border-emerald-200 hover:border-emerald-400 hover:bg-emerald-50/80'
-                          : 'bg-rose-50/60 border-rose-200 hover:border-rose-400 hover:bg-rose-50'
-                      )}
-                    >
-                      <div className="min-w-0 flex items-start gap-2.5">
-                        <div
-                          className={cn(
-                            'w-9 h-9 rounded-xl flex items-center justify-center shrink-0',
-                            entry.hasReportedToday
-                              ? 'bg-emerald-100 text-emerald-700'
-                              : 'bg-rose-100 text-rose-700'
-                          )}
-                        >
-                          <FolderClosed className="w-4 h-4" />
-                        </div>
-                        <div className="min-w-0">
-                          <p className="text-xs font-extrabold text-slate-900 truncate group-hover:text-amber-800">
-                            {entry.hotel.hotelName || entry.hotel.fullName}
-                          </p>
-                          <p className="text-[11px] text-slate-600 truncate">
-                            {formatAddressSummary(entry.hotel.hotelAddress)}
-                          </p>
-                          <p className="text-[11px] text-slate-600 tabular-nums mt-0.5">
-                            <span className="text-emerald-700 font-bold">የላኩበት: {entry.reportedDaysCount} ቀን</span>
-                            {' · '}
-                            <span className={cn('font-bold', entry.missedDaysCount > 0 ? 'text-rose-700' : 'text-slate-500')}>
-                              ያልላኩበት: {entry.missedDaysCount} ቀን
-                            </span>
-                            {' · '}ጠቅላላ {entry.totalCount}
-                          </p>
-                          {entry.missedDaysCount > 0 && (
-                            <p className="text-[10px] text-rose-700 font-semibold truncate mt-0.5 tabular-nums">
-                              ያልላኩባቸው ቀናት: {entry.missedDays.slice(0, 2).map((d) => d.dateKey).join(', ')}
-                              {entry.missedDaysCount > 2 ? ` (+${entry.missedDaysCount - 2})` : ''}
-                            </p>
-                          )}
-                        </div>
-                      </div>
-                      <span
+                  {activeList.map((entry) => {
+                    const openFolder = () => {
+                      setSelectedHotelFolder(entry.hotel);
+                      setSelectedFolderDayFilter('all');
+                      setFolderDailyStatusFilter('all');
+                      setShowAllFolderDays(false);
+                      setActiveTab('hotels');
+                    };
+                    const phoneCopyKey = `ov-${entry.uid}`;
+                    const isPhoneCopied = copiedField === `phone-${phoneCopyKey}`;
+                    return (
+                      <div
+                        key={entry.uid}
+                        role="button"
+                        tabIndex={0}
+                        onClick={openFolder}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            openFolder();
+                          }
+                        }}
                         className={cn(
-                          'px-2 py-1 rounded-lg text-[10px] font-extrabold whitespace-nowrap shrink-0 tabular-nums',
+                          'text-left p-3.5 rounded-2xl border transition flex items-start justify-between gap-2.5 cursor-pointer group outline-none focus:ring-2 focus:ring-amber-500/40',
                           entry.hasReportedToday
-                            ? 'bg-emerald-600 text-white'
-                            : 'bg-rose-600 text-white'
+                            ? 'bg-emerald-50/40 border-emerald-200 hover:border-emerald-400 hover:bg-emerald-50/80'
+                            : 'bg-rose-50/60 border-rose-200 hover:border-rose-400 hover:bg-rose-50'
                         )}
                       >
-                        {entry.hasReportedToday
-                          ? `ዛሬ ${entry.todayCount} ሪፖርት`
-                          : 'ሪፖርት ያልላከ'}
-                      </span>
-                    </button>
-                  ))}
+                        <div className="min-w-0 flex items-start gap-2.5">
+                          <div
+                            className={cn(
+                              'w-9 h-9 rounded-xl flex items-center justify-center shrink-0',
+                              entry.hasReportedToday
+                                ? 'bg-emerald-100 text-emerald-700'
+                                : 'bg-rose-100 text-rose-700'
+                            )}
+                          >
+                            <FolderClosed className="w-4 h-4" />
+                          </div>
+                          <div className="min-w-0">
+                            <p className="text-xs font-extrabold text-slate-900 truncate group-hover:text-amber-800">
+                              {entry.hotel.hotelName || entry.hotel.fullName}
+                            </p>
+                            <p className="text-[11px] text-slate-600 truncate">
+                              {formatAddressSummary(entry.hotel.hotelAddress)}
+                            </p>
+                            <div
+                              className="flex flex-wrap items-center gap-1.5 mt-0.5 text-[11px]"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <span className="text-slate-600 truncate max-w-[120px]">
+                                ኃላፊ: {entry.hotel.fullName || '—'}
+                              </span>
+                              {entry.hotel.phoneNumber ? (
+                                <span className="inline-flex items-center gap-1">
+                                  <a
+                                    href={`tel:${sanitizePhoneHref(entry.hotel.phoneNumber)}`}
+                                    className="inline-flex items-center gap-0.5 font-bold text-amber-800 hover:underline tabular-nums"
+                                    title="ይደውሉ / Call Hotel"
+                                  >
+                                    <Phone className="w-3 h-3 shrink-0" />
+                                    {entry.hotel.phoneNumber}
+                                  </a>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleCopyPhoneNumber(entry.hotel.phoneNumber, phoneCopyKey)}
+                                    className="p-0.5 rounded text-slate-400 hover:text-amber-700 hover:bg-amber-100/70 transition cursor-pointer"
+                                    title="ስልክ ኮፒ / Copy Phone"
+                                  >
+                                    {isPhoneCopied ? (
+                                      <Check className="w-3 h-3 text-emerald-600" />
+                                    ) : (
+                                      <Copy className="w-3 h-3" />
+                                    )}
+                                  </button>
+                                </span>
+                              ) : (
+                                <span className="text-slate-400">ስልክ የለም</span>
+                              )}
+                            </div>
+                            <p className="text-[11px] text-slate-600 tabular-nums mt-0.5">
+                              <span className="text-emerald-700 font-bold">የላኩበት: {entry.reportedDaysCount} ቀን</span>
+                              {' · '}
+                              <span className={cn('font-bold', entry.missedDaysCount > 0 ? 'text-rose-700' : 'text-slate-500')}>
+                                ያልላኩበት: {entry.missedDaysCount} ቀን
+                              </span>
+                              {' · '}ጠቅላላ {entry.totalCount}
+                            </p>
+                            {entry.missedDaysCount > 0 && (
+                              <p className="text-[10px] text-rose-700 font-semibold truncate mt-0.5 tabular-nums">
+                                ያልላኩባቸው ቀናት: {entry.missedDays.slice(0, 2).map((d) => d.dateKey).join(', ')}
+                                {entry.missedDaysCount > 2 ? ` (+${entry.missedDaysCount - 2})` : ''}
+                              </p>
+                            )}
+                          </div>
+                        </div>
+                        <span
+                          className={cn(
+                            'px-2 py-1 rounded-lg text-[10px] font-extrabold whitespace-nowrap shrink-0 tabular-nums',
+                            entry.hasReportedToday
+                              ? 'bg-emerald-600 text-white'
+                              : 'bg-rose-600 text-white'
+                          )}
+                        >
+                          {entry.hasReportedToday
+                            ? `ዛሬ ${entry.todayCount} ሪፖርት`
+                            : 'ሪፖርት ያልላከ'}
+                        </span>
+                      </div>
+                    );
+                  })}
                 </div>
               );
             })()}
@@ -3930,9 +4119,44 @@ export const Dashboard: React.FC = () => {
                         : 'ዛሬ ሪፖርት ያልላከ (0)'}
                     </span>
                   </div>
-                  <p className="text-[11px] text-slate-300 font-normal mt-0.5">
-                    ኃላፊ: {selectedHotelFolder.fullName || '—'} · ስልክ: {selectedHotelFolder.phoneNumber || '—'} · ጠቅላላ: {hotelReports.length} · ሆቴሉ ውስጥ ያሉ: {activeStayCount} · ቀኑ ያለፈባቸው: {overdueStayCount} · የወጡ: {checkedOutCount}
-                  </p>
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-slate-300 font-normal mt-0.5">
+                    <span>ኃላፊ: {selectedHotelFolder.fullName || '—'}</span>
+                    <span>·</span>
+                    {selectedHotelFolder.phoneNumber ? (
+                      <span className="inline-flex items-center gap-1.5">
+                        <span>ስልክ:</span>
+                        <a
+                          href={`tel:${sanitizePhoneHref(selectedHotelFolder.phoneNumber)}`}
+                          className="inline-flex items-center gap-1 font-bold text-amber-300 hover:text-amber-200 hover:underline tabular-nums"
+                        >
+                          <Phone className="w-3 h-3" />
+                          {selectedHotelFolder.phoneNumber}
+                        </a>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleCopyPhoneNumber(selectedHotelFolder.phoneNumber, `folder-hdr-${folderUid}`)
+                          }
+                          className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[10px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          {copiedField === `phone-folder-hdr-${folderUid}` ? (
+                            <>
+                              <Check className="w-2.5 h-2.5 text-emerald-400" />
+                              ተገልብጧል
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-2.5 h-2.5" />
+                              ኮፒ
+                            </>
+                          )}
+                        </button>
+                      </span>
+                    ) : (
+                      <span>ስልክ: —</span>
+                    )}
+                    <span>· ጠቅላላ: {hotelReports.length} · ሆቴሉ ውስጥ ያሉ: {activeStayCount} · ቀኑ ያለፈባቸው: {overdueStayCount} · የወጡ: {checkedOutCount}</span>
+                  </div>
                 </div>
               </div>
               <span className="text-[11px] text-amber-300 font-medium">
@@ -4551,9 +4775,34 @@ export const Dashboard: React.FC = () => {
                               </div>
                             </div>
                           </td>
-                          <td className="px-3 py-2.5">
+                          <td className="px-3 py-2.5" onClick={(e) => e.stopPropagation()}>
                             <span className="text-slate-800 block">{hotel.fullName || '—'}</span>
-                            <span className="text-[11px] text-amber-700 tabular-nums">{hotel.phoneNumber || 'ስልክ የለም'}</span>
+                            {hotel.phoneNumber ? (
+                              <div className="inline-flex items-center gap-1.5 mt-0.5">
+                                <a
+                                  href={`tel:${sanitizePhoneHref(hotel.phoneNumber)}`}
+                                  className="inline-flex items-center gap-1 text-[11px] font-bold text-amber-700 hover:underline tabular-nums"
+                                  title="ይደውሉ / Call Hotel"
+                                >
+                                  <Phone className="w-3 h-3" />
+                                  {hotel.phoneNumber}
+                                </a>
+                                <button
+                                  type="button"
+                                  onClick={() => handleCopyPhoneNumber(hotel.phoneNumber, `list-${hotelId}`)}
+                                  className="p-0.5 rounded text-slate-400 hover:text-amber-700 hover:bg-amber-50 transition cursor-pointer"
+                                  title="ስልክ ኮፒ / Copy Phone"
+                                >
+                                  {copiedField === `phone-list-${hotelId}` ? (
+                                    <Check className="w-3 h-3 text-emerald-600" />
+                                  ) : (
+                                    <Copy className="w-3 h-3" />
+                                  )}
+                                </button>
+                              </div>
+                            ) : (
+                              <span className="text-[11px] text-slate-400 tabular-nums">ስልክ የለም</span>
+                            )}
                           </td>
                           <td className="px-3 py-2.5 text-slate-600 max-w-[200px]">
                             <span className="line-clamp-2">{formatAddressSummary(hotel.hotelAddress)}</span>
@@ -4712,6 +4961,36 @@ export const Dashboard: React.FC = () => {
                                   <span className="text-xs font-semibold text-slate-900 truncate block">
                                     {hotel.hotelName || hotel.fullName}
                                   </span>
+                                  <div
+                                    className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-600 mt-0.5"
+                                    onClick={(e) => e.stopPropagation()}
+                                  >
+                                    <span className="truncate max-w-[115px]">{hotel.fullName || '—'}</span>
+                                    {hotel.phoneNumber && (
+                                      <span className="inline-flex items-center gap-1">
+                                        <a
+                                          href={`tel:${sanitizePhoneHref(hotel.phoneNumber)}`}
+                                          className="inline-flex items-center gap-0.5 font-bold text-amber-800 hover:underline tabular-nums"
+                                          title="ይደውሉ / Call Hotel"
+                                        >
+                                          <Phone className="w-3 h-3" />
+                                          {hotel.phoneNumber}
+                                        </a>
+                                        <button
+                                          type="button"
+                                          onClick={() => handleCopyPhoneNumber(hotel.phoneNumber, `card-${hotelId}`)}
+                                          className="p-0.5 rounded text-slate-400 hover:text-amber-700 hover:bg-amber-100/70 transition cursor-pointer"
+                                          title="ስልክ ኮፒ / Copy Phone"
+                                        >
+                                          {copiedField === `phone-card-${hotelId}` ? (
+                                            <Check className="w-3 h-3 text-emerald-600" />
+                                          ) : (
+                                            <Copy className="w-3 h-3" />
+                                          )}
+                                        </button>
+                                      </span>
+                                    )}
+                                  </div>
                                   <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
                                     <span
                                       className={cn(
@@ -6027,6 +6306,14 @@ export const Dashboard: React.FC = () => {
         createdAt: nowIso,
         updatedAt: nowIso,
       });
+      batch.set(doc(db, 'police_contacts', newUid), {
+        uid: newUid,
+        fullName: cleanFullName,
+        phoneNumber: cleanPhone,
+        role: userFormData.role,
+        policeJurisdiction: cleanJurisdiction,
+        updatedAt: nowIso,
+      });
       await batch.commit();
 
       const matchingPreReg = preRegisteredList.find(
@@ -6305,6 +6592,23 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
             updatedAt: nowIso,
           });
         }
+        if (
+          !isReceptionistTarget &&
+          ['zone_police', 'city_police', 'wereda_police', 'kebele_police'].includes(targetUser.role)
+        ) {
+          await setDoc(
+            doc(db, 'police_contacts', targetUid),
+            {
+              uid: targetUid,
+              fullName: cleanFullName.slice(0, 100),
+              phoneNumber: cleanPhone.slice(0, 30),
+              role: targetUser.role,
+              policeJurisdiction: targetUser.policeJurisdiction || targetUser.jurisdiction || {},
+              updatedAt: nowIso,
+            },
+            { merge: true }
+          ).catch((syncErr) => console.warn('police_contacts update sync:', syncErr));
+        }
       }
 
       setSelectedHotelCredentials((prev: any) =>
@@ -6340,6 +6644,80 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
       alert('መሰረዝ አልተቻለም: ' + err.message);
     }
   };
+
+  const renderReceptionistPoliceGroup = (
+    officers: any[],
+    roleTitle: string,
+    emptyLabel: string,
+    scopePrefix: string
+  ) => (
+    <div className="rounded-xl border border-amber-200/80 bg-white/95 p-2.5 space-y-1.5">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-[10px] font-black uppercase tracking-wider text-amber-800 flex items-center gap-1">
+          <Shield className="w-3 h-3 text-amber-600 shrink-0" />
+          {roleTitle}
+        </span>
+      </div>
+      {officers.length === 0 ? (
+        <p className="text-[11px] text-slate-400 font-medium">{emptyLabel}</p>
+      ) : (
+        <div className="space-y-1.5">
+          {officers.map((officer) => {
+            const oId = officer.uid || officer.id;
+            const copyKey = `${scopePrefix}-${oId}`;
+            const isCopied = copiedField === `phone-${copyKey}`;
+            return (
+              <div
+                key={copyKey}
+                className="flex items-center justify-between gap-2 bg-slate-50/80 border border-slate-200/80 rounded-lg px-2.5 py-1.5"
+              >
+                <div className="min-w-0">
+                  <p className="text-xs font-extrabold text-slate-900 truncate">{officer.fullName}</p>
+                  {officer.phoneNumber ? (
+                    <a
+                      href={`tel:${sanitizePhoneHref(officer.phoneNumber)}`}
+                      className="text-xs font-extrabold text-amber-700 hover:underline tabular-nums inline-flex items-center gap-1"
+                    >
+                      <Phone className="w-3 h-3 shrink-0" />
+                      {officer.phoneNumber}
+                    </a>
+                  ) : (
+                    <span className="text-[11px] text-slate-400">ስልክ አልተመዘገበም</span>
+                  )}
+                </div>
+                {officer.phoneNumber && (
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => handleCopyPhoneNumber(officer.phoneNumber, copyKey)}
+                      className={cn(
+                        'px-2 py-1 rounded-md text-[10px] font-extrabold border transition inline-flex items-center gap-1 cursor-pointer',
+                        isCopied
+                          ? 'bg-emerald-600 border-emerald-600 text-white'
+                          : 'bg-white hover:bg-amber-50 border-slate-200 text-slate-700'
+                      )}
+                      title="ስልክ ቁጥሩን ኮፒ አድርግ / Copy Phone"
+                    >
+                      {isCopied ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                      {isCopied ? 'ተገልብጧል' : 'ኮፒ'}
+                    </button>
+                    <a
+                      href={`tel:${sanitizePhoneHref(officer.phoneNumber)}`}
+                      className="px-2 py-1 rounded-md text-[10px] font-extrabold bg-emerald-600 hover:bg-emerald-700 text-white transition inline-flex items-center gap-1"
+                      title="አሁን ይደውሉ / Call Now"
+                    >
+                      <Phone className="w-3 h-3" />
+                      ደውል
+                    </a>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
 
   return (
 
@@ -6538,7 +6916,7 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
             </div>
           </div>
 
-          <div className="flex items-center space-x-3">
+          <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
             <div className="relative hidden md:block">
               <Search className="absolute left-3.5 top-3 w-4 h-4 text-slate-400" />
               <input 
@@ -6551,9 +6929,234 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                   }
                 }}
                 placeholder="Search guest name or ID..." 
-                className="pl-10 pr-4 py-2 bg-slate-50 hover:bg-slate-100/80 focus:bg-white border border-slate-200 rounded-xl outline-none focus:ring-4 focus:ring-amber-500/10 focus:border-amber-500 w-64 text-xs font-medium transition-all shadow-2xs"
+                className="pl-10 pr-4 py-2 bg-slate-50 hover:bg-slate-100/80 focus:bg-white border border-slate-200 rounded-xl outline-none focus:ring-4 focus:ring-amber-500/10 focus:border-amber-500 w-44 xl:w-56 text-xs font-medium transition-all shadow-2xs"
               />
             </div>
+
+            {/* Top-Right Police Contact Indicator Box (All Pages for Receptionist; Police Directory Popover for Police) */}
+            {profile?.role === 'receptionist' ? (
+              <div ref={policeContactPopoverRef} className="relative no-print">
+                <button
+                  type="button"
+                  onClick={() => setShowPoliceContactPopover((prev) => !prev)}
+                  className={cn(
+                    'flex items-center gap-2 px-2 sm:px-2.5 py-1.5 rounded-xl border transition shadow-2xs cursor-pointer text-left',
+                    showPoliceContactPopover
+                      ? 'bg-amber-100 border-amber-400 text-slate-950'
+                      : 'bg-amber-50/90 hover:bg-amber-100/80 border-amber-300/80 text-slate-900'
+                  )}
+                  title="ለሚያጋጥምዎት ችግር የቀበሌና የወረዳ ፖሊስ ስልክ ቁጥር ይመልከቱ"
+                >
+                  <div className="w-7 h-7 rounded-lg bg-amber-600 text-white flex items-center justify-center shrink-0 shadow-2xs">
+                    <Phone className="w-3.5 h-3.5" />
+                  </div>
+                  <div className="hidden sm:block min-w-0">
+                    <p className="text-[10px] font-black text-amber-950 leading-tight whitespace-nowrap">
+                      ለችግር ለፖሊስ ይደውሉ
+                    </p>
+                    <p className="text-[10px] font-bold text-slate-700 leading-tight truncate max-w-[180px] xl:max-w-[260px] tabular-nums">
+                      {matchedReceptionistPolice.kebele[0] || matchedReceptionistPolice.wereda[0]
+                        ? [
+                            matchedReceptionistPolice.kebele[0]
+                              ? `ቀበሌ: ${matchedReceptionistPolice.kebele[0].fullName}${matchedReceptionistPolice.kebele[0].phoneNumber ? ` (${matchedReceptionistPolice.kebele[0].phoneNumber})` : ''}`
+                              : null,
+                            matchedReceptionistPolice.wereda[0]
+                              ? `ወረዳ: ${matchedReceptionistPolice.wereda[0].fullName}${matchedReceptionistPolice.wereda[0].phoneNumber ? ` (${matchedReceptionistPolice.wereda[0].phoneNumber})` : ''}`
+                              : null,
+                          ]
+                            .filter(Boolean)
+                            .join(' · ')
+                        : 'የቀበሌና የወረዳ ፖሊስ ስልክ'}
+                    </p>
+                  </div>
+                  <span className="sm:hidden text-[10px] font-black text-amber-950 whitespace-nowrap">
+                    ፖሊስ
+                  </span>
+                  <ChevronDown
+                    className={cn(
+                      'w-3.5 h-3.5 text-amber-800 shrink-0 transition-transform',
+                      showPoliceContactPopover && 'rotate-180'
+                    )}
+                  />
+                </button>
+
+                {showPoliceContactPopover && (
+                  <div className="absolute right-0 top-full mt-2 w-[min(92vw,370px)] bg-white rounded-2xl border border-amber-200 shadow-2xl z-50 overflow-hidden">
+                    <div className="px-3.5 py-2.5 bg-slate-950 text-white flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="text-[11px] font-extrabold text-amber-300 leading-snug">
+                          ለሚያጋጥምዎት ችግር በዚህ ስልክ ቁጥር ለፖሊሱ ይደውሉ
+                        </p>
+                        <p className="text-[10px] text-slate-300 truncate mt-0.5">
+                          አድራሻ: {formatAddressSummary(profile?.hotelAddress)}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setShowPoliceContactPopover(false)}
+                        className="p-1 text-slate-400 hover:text-white rounded-lg cursor-pointer shrink-0"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+                    <div className="p-3 bg-amber-50/40 space-y-2.5 max-h-[65vh] overflow-y-auto custom-scrollbar">
+                      {renderReceptionistPoliceGroup(
+                        matchedReceptionistPolice.kebele,
+                        'የቀበሌ ፖሊስ / Kebele Police',
+                        'የዚህ ቀበሌ ፖሊስ ስልክ ገና አልተመዘገበም',
+                        'hdr-kebele'
+                      )}
+                      {renderReceptionistPoliceGroup(
+                        matchedReceptionistPolice.wereda,
+                        'የወረዳ ፖሊስ / Wereda Police',
+                        'የዚህ ወረዳ ፖሊስ ስልክ ገና አልተመዘገበም',
+                        'hdr-wereda'
+                      )}
+                      {matchedReceptionistPolice.cityOrZone.length > 0 &&
+                        renderReceptionistPoliceGroup(
+                          matchedReceptionistPolice.cityOrZone,
+                          'የከተማ / ዞን ፖሊስ',
+                          '',
+                          'hdr-cityzone'
+                        )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div ref={policeContactPopoverRef} className="relative no-print">
+                <button
+                  type="button"
+                  onClick={() => setShowPoliceContactPopover((prev) => !prev)}
+                  className={cn(
+                    'flex items-center gap-1.5 px-2.5 py-2 rounded-xl border text-xs font-bold transition shadow-2xs cursor-pointer',
+                    showPoliceContactPopover
+                      ? 'bg-amber-50 border-amber-400 text-amber-900'
+                      : 'bg-white hover:bg-slate-50 border-slate-200 text-slate-700'
+                  )}
+                  title="የፖሊስ አባላት ስልክ ቁጥር / Police Contacts"
+                >
+                  <Phone className="w-4 h-4 text-amber-600 shrink-0" />
+                  <span className="hidden xl:inline whitespace-nowrap">የፖሊስ ስልኮች</span>
+                </button>
+
+                {showPoliceContactPopover && (
+                  <div className="absolute right-0 top-full mt-2 w-[min(92vw,370px)] bg-white rounded-2xl border border-slate-200 shadow-2xl z-50 overflow-hidden">
+                    <div className="px-3.5 py-2.5 bg-slate-950 text-white flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="text-xs font-extrabold text-amber-300 flex items-center gap-1.5">
+                          <Phone className="w-3.5 h-3.5" />
+                          የፖሊስ አባላት ስልክ ማውጫ
+                        </p>
+                        <p className="text-[10px] text-slate-300">
+                          ፖሊሶችን በስልክ ደውለው ለማግኘት (ያለ የይለፍ ቃል)
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setShowPoliceContactPopover(false)}
+                        className="p-1 text-slate-400 hover:text-white rounded-lg cursor-pointer shrink-0"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+                    <div className="p-2.5 border-b border-slate-100 bg-slate-50">
+                      <div className="relative">
+                        <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                        <input
+                          type="text"
+                          value={policeContactSearch}
+                          onChange={(e) => setPoliceContactSearch(e.target.value)}
+                          placeholder="ስም፣ ስልክ ወይም አድራሻ ፈልግ..."
+                          className="w-full pl-8 pr-3 py-1.5 rounded-lg border border-slate-200 bg-white text-xs outline-none focus:ring-2 focus:ring-amber-500"
+                        />
+                      </div>
+                    </div>
+                    <div className="p-2.5 space-y-2 max-h-[55vh] overflow-y-auto custom-scrollbar">
+                      {(() => {
+                        const q = policeContactSearch.trim().toLowerCase();
+                        const filtered = policeContacts
+                          .filter((c) => {
+                            if (!q) return true;
+                            const hay = [
+                              c.fullName,
+                              c.phoneNumber,
+                              c.role,
+                              formatAddressSummary(c.policeJurisdiction),
+                            ]
+                              .filter(Boolean)
+                              .join(' ')
+                              .toLowerCase();
+                            return hay.includes(q);
+                          })
+                          .sort((a, b) => (a.fullName || '').localeCompare(b.fullName || ''));
+                        if (filtered.length === 0) {
+                          return (
+                            <p className="text-center text-xs text-slate-400 py-5">
+                              ምንም የተመዘገበ የፖሊስ ስልክ አልተገኘም
+                            </p>
+                          );
+                        }
+                        return filtered.map((c) => {
+                          const cid = c.uid || c.id;
+                          const copyKey = `pdir-${cid}`;
+                          const isCopied = copiedField === `phone-${copyKey}`;
+                          return (
+                            <div
+                              key={cid}
+                              className="p-2.5 rounded-xl border border-slate-200 bg-slate-50/70 flex items-center justify-between gap-2"
+                            >
+                              <div className="min-w-0">
+                                <p className="text-xs font-bold text-slate-900 truncate">{c.fullName}</p>
+                                <p className="text-[10px] font-semibold text-slate-500 truncate">
+                                  {c.role?.replace('_', ' ')} · {formatAddressSummary(c.policeJurisdiction)}
+                                </p>
+                                {c.phoneNumber ? (
+                                  <a
+                                    href={`tel:${sanitizePhoneHref(c.phoneNumber)}`}
+                                    className="text-xs font-extrabold text-amber-700 hover:underline tabular-nums inline-flex items-center gap-1 mt-0.5"
+                                  >
+                                    <Phone className="w-3 h-3" />
+                                    {c.phoneNumber}
+                                  </a>
+                                ) : (
+                                  <span className="text-[10px] text-slate-400">ስልክ የለም</span>
+                                )}
+                              </div>
+                              {c.phoneNumber && (
+                                <div className="flex items-center gap-1 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleCopyPhoneNumber(c.phoneNumber, copyKey)}
+                                    className={cn(
+                                      'px-2 py-1 rounded-md text-[10px] font-bold border transition cursor-pointer inline-flex items-center gap-1',
+                                      isCopied
+                                        ? 'bg-emerald-600 border-emerald-600 text-white'
+                                        : 'bg-white hover:bg-amber-50 border-slate-200 text-slate-700'
+                                    )}
+                                  >
+                                    {isCopied ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                                    {isCopied ? 'ተገልብጧል' : 'ኮፒ'}
+                                  </button>
+                                  <a
+                                    href={`tel:${sanitizePhoneHref(c.phoneNumber)}`}
+                                    className="px-2 py-1 rounded-md text-[10px] font-bold bg-emerald-600 hover:bg-emerald-700 text-white transition inline-flex items-center gap-1"
+                                  >
+                                    <Phone className="w-3 h-3" />
+                                    ደውል
+                                  </a>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        });
+                      })()}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
             <button 
               onClick={() => window.print()}
               className="p-2.5 text-slate-600 hover:text-slate-900 bg-white hover:bg-slate-50 border border-slate-200 rounded-xl transition shadow-2xs active:scale-[0.98] no-print"
@@ -6956,6 +7559,45 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                 </button>
               </div>
               <form onSubmit={handleAddReport} className="p-4 sm:p-6 space-y-4 overflow-y-auto flex-1 touch-pan-y">
+                {profile?.role === 'receptionist' && (
+                  <div className="rounded-xl border border-amber-200 bg-amber-50/75 p-3 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <p className="text-[11px] font-extrabold text-amber-950 flex items-center gap-1.5">
+                        <Phone className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                        ለሚያጋጥምዎት ችግር በዚህ ስልክ ቁጥር ለፖሊሱ ይደውሉ
+                      </p>
+                      <span className="text-[10px] font-semibold text-amber-800 truncate">
+                        {formatAddressSummary(profile?.hotelAddress)}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      {renderReceptionistPoliceGroup(
+                        matchedReceptionistPolice.kebele,
+                        'የቀበሌ ፖሊስ / Kebele Police',
+                        'የዚህ ቀበሌ ፖሊስ ስልክ ገና አልተመዘገበም',
+                        'modal-kebele'
+                      )}
+                      {renderReceptionistPoliceGroup(
+                        matchedReceptionistPolice.wereda,
+                        'የወረዳ ፖሊስ / Wereda Police',
+                        'የዚህ ወረዳ ፖሊስ ስልክ ገና አልተመዘገበም',
+                        'modal-wereda'
+                      )}
+                      {matchedReceptionistPolice.cityOrZone.length > 0 &&
+                        matchedReceptionistPolice.wereda.length === 0 && (
+                          <div className="sm:col-span-2">
+                            {renderReceptionistPoliceGroup(
+                              matchedReceptionistPolice.cityOrZone,
+                              'የከተማ / ዞን ፖሊስ',
+                              '',
+                              'modal-cityzone'
+                            )}
+                          </div>
+                        )}
+                    </div>
+                  </div>
+                )}
+
                 {reportFormError && (
                   <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs sm:text-sm font-bold flex items-start gap-2.5">
                     <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
@@ -7784,6 +8426,45 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                             label="Location" 
                             value={formatAddressSummary(selectedReport.hotelAddress)} 
                           />
+                          {profile?.role !== 'receptionist' && (() => {
+                            const reportHotel = allUsers.find(
+                              (u) => (u.uid || u.id) === selectedReport.receptionistUid
+                            );
+                            if (!reportHotel) return null;
+                            const copyKey = `detail-hotel-${selectedReport.id}`;
+                            const isCopied = copiedField === `phone-${copyKey}`;
+                            return (
+                              <>
+                                {reportHotel.fullName && (
+                                  <DetailRow label="Receptionist / ኃላፊ" value={reportHotel.fullName} />
+                                )}
+                                <div className="flex justify-between items-center gap-2">
+                                  <span className="text-sm text-slate-500">Hotel Phone / ስልክ</span>
+                                  {reportHotel.phoneNumber ? (
+                                    <div className="flex items-center gap-1.5">
+                                      <a
+                                        href={`tel:${sanitizePhoneHref(reportHotel.phoneNumber)}`}
+                                        className="text-sm font-bold text-amber-700 hover:underline inline-flex items-center gap-1 tabular-nums"
+                                      >
+                                        <Phone className="w-3.5 h-3.5" />
+                                        {reportHotel.phoneNumber}
+                                      </a>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleCopyPhoneNumber(reportHotel.phoneNumber, copyKey)}
+                                        className="px-2 py-0.5 rounded-md border border-slate-200 bg-slate-50 hover:bg-amber-50 text-[11px] font-bold text-slate-700 inline-flex items-center gap-1 cursor-pointer"
+                                      >
+                                        {isCopied ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+                                        {isCopied ? 'ተገልብጧል' : 'ኮፒ'}
+                                      </button>
+                                    </div>
+                                  ) : (
+                                    <span className="text-sm text-slate-400">አልተገለጸም</span>
+                                  )}
+                                </div>
+                              </>
+                            );
+                          })()}
                         </div>
                       </section>
                     </div>
