@@ -795,9 +795,17 @@ export const Dashboard: React.FC = () => {
   }, [currentNavKey]);
 
   const handleGoBack = React.useCallback(() => {
-    if (typeof window !== 'undefined' && navIdxRef.current > 0) {
-      window.history.back();
-      return;
+    if (navIdxRef.current > 0) {
+      const prevIdx = navIdxRef.current - 1;
+      const prevSnap = navStackRef.current[prevIdx];
+      if (prevSnap) {
+        navIdxRef.current = prevIdx;
+        applyNavSnapshot(prevSnap);
+        if (typeof window !== 'undefined') {
+          window.history.replaceState({ __beguApp: 'dashboard', __beguIdx: prevIdx }, '');
+        }
+        return;
+      }
     }
     // Fallback if at root depth while a view/overlay is active
     if (enlargedImage) {
@@ -832,6 +840,7 @@ export const Dashboard: React.FC = () => {
       setActiveTab('overview');
     }
   }, [
+    applyNavSnapshot,
     enlargedImage,
     selectedReport,
     showReportModal,
@@ -858,8 +867,9 @@ export const Dashboard: React.FC = () => {
       fallbackClose: () => void
     ) => {
       const curIdx = navIdxRef.current;
-      if (typeof window !== 'undefined' && curIdx > 0) {
-        const prevSnap = navStackRef.current[curIdx - 1];
+      if (curIdx > 0) {
+        const prevIdx = curIdx - 1;
+        const prevSnap = navStackRef.current[prevIdx];
         const wouldCloseTarget =
           (target === 'enlargedImage' && !prevSnap.enlargedImage) ||
           (target === 'selectedReport' && !prevSnap.selectedReport) ||
@@ -870,13 +880,17 @@ export const Dashboard: React.FC = () => {
           (target === 'docsFullScreen' && !prevSnap.docsFullScreen) ||
           (target === 'mobileMenu' && !prevSnap.mobileMenuOpen);
         if (wouldCloseTarget) {
-          window.history.back();
+          navIdxRef.current = prevIdx;
+          applyNavSnapshot(prevSnap);
+          if (typeof window !== 'undefined') {
+            window.history.replaceState({ __beguApp: 'dashboard', __beguIdx: prevIdx }, '');
+          }
           return;
         }
       }
       fallbackClose();
     },
-    []
+    [applyNavSnapshot]
   );
 
   useEffect(() => {
@@ -885,9 +899,13 @@ export const Dashboard: React.FC = () => {
     const handlePopState = (event: PopStateEvent) => {
       const state = event.state;
       if (state && state.__beguApp === 'dashboard' && typeof state.__beguIdx === 'number') {
-        const target = navStackRef.current[state.__beguIdx];
+        let targetIdx = state.__beguIdx;
+        if (targetIdx >= navIdxRef.current && navIdxRef.current > 0) {
+          targetIdx = navIdxRef.current - 1;
+        }
+        const target = navStackRef.current[targetIdx];
         if (target) {
-          navIdxRef.current = state.__beguIdx;
+          navIdxRef.current = targetIdx;
           applyNavSnapshot(target);
           return;
         }
@@ -2193,7 +2211,7 @@ export const Dashboard: React.FC = () => {
 
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
           <div className={cn(
-            "bg-white p-6 md:p-7 rounded-3xl border border-slate-200/90 shadow-sm",
+            "bg-white p-6 md:p-7 rounded-3xl border border-slate-200/90 shadow-sm min-w-0",
             profile?.role === 'receptionist' ? "lg:col-span-3" : "lg:col-span-2"
           )}>
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-5">
@@ -2261,8 +2279,8 @@ export const Dashboard: React.FC = () => {
               </div>
             </div>
 
-            <div className="h-64 sm:h-80 w-full min-h-[250px]">
-              <ResponsiveContainer width="100%" height="100%">
+            <div className="h-64 sm:h-80 w-full min-w-0 min-h-[250px]">
+              <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={250} initialDimension={{ width: 520, height: 260 }}>
                 {chartType === 'area' ? (
                   <AreaChart data={chartData} margin={{ top: 10, right: 12, left: -12, bottom: 0 }}>
                     <defs>
@@ -2358,7 +2376,7 @@ export const Dashboard: React.FC = () => {
           </div>
 
           {profile?.role !== 'receptionist' && (
-            <div className="bg-white p-6 md:p-7 rounded-3xl border border-slate-200/90 shadow-sm flex flex-col justify-between">
+            <div className="bg-white p-6 md:p-7 rounded-3xl border border-slate-200/90 shadow-sm flex flex-col justify-between min-w-0">
               <div>
                 <div className="flex items-center justify-between mb-4">
                   <div>
@@ -2366,8 +2384,8 @@ export const Dashboard: React.FC = () => {
                     <p className="text-xs text-slate-500 font-medium mt-0.5">የሁኔታዎች ስርጭት · Real-time</p>
                   </div>
                 </div>
-                <div className="h-56 w-full min-h-[220px]">
-                  <ResponsiveContainer width="100%" height="100%">
+                <div className="h-56 w-full min-w-0 min-h-[220px]">
+                  <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={220} initialDimension={{ width: 320, height: 220 }}>
                     <PieChart cx="50%" cy="50%">
                       <Pie
                         data={statusData}

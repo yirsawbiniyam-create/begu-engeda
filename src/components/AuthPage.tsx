@@ -70,6 +70,7 @@ export const AuthPage: React.FC = () => {
 
   const modeRef = React.useRef<AuthMode>(mode);
   modeRef.current = mode;
+  const userDismissedAutoRegisterRef = React.useRef(false);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -81,9 +82,13 @@ export const AuthPage: React.FC = () => {
       const state = event.state;
       if (state?.__beguApp === 'auth') {
         const nextMode: AuthMode = state.__authMode === 'register' ? 'register' : 'login';
+        if (nextMode === 'login') {
+          userDismissedAutoRegisterRef.current = true;
+        }
         setMode(nextMode);
         setError('');
       } else if (modeRef.current === 'register') {
+        userDismissedAutoRegisterRef.current = true;
         setMode('login');
         setError('');
       }
@@ -91,12 +96,10 @@ export const AuthPage: React.FC = () => {
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && modeRef.current === 'register') {
-        if (window.history.state?.__beguApp === 'auth' && window.history.state?.__authMode === 'register') {
-          window.history.back();
-        } else {
-          setMode('login');
-          setError('');
-        }
+        userDismissedAutoRegisterRef.current = true;
+        setMode('login');
+        setError('');
+        window.history.replaceState({ __beguApp: 'auth', __authMode: 'login' }, '');
       }
     };
 
@@ -109,6 +112,7 @@ export const AuthPage: React.FC = () => {
   }, []);
 
   const handleGoToRegister = () => {
+    userDismissedAutoRegisterRef.current = false;
     setMode('register');
     setError('');
     if (typeof window !== 'undefined') {
@@ -117,21 +121,20 @@ export const AuthPage: React.FC = () => {
   };
 
   const handleBackToLogin = () => {
-    if (
-      typeof window !== 'undefined' &&
-      window.history.state?.__beguApp === 'auth' &&
-      window.history.state?.__authMode === 'register'
-    ) {
-      window.history.back();
-      return;
-    }
+    userDismissedAutoRegisterRef.current = true;
     setMode('login');
     setError('');
+    if (user && !profile) {
+      auth.signOut().catch(() => {});
+    }
+    if (typeof window !== 'undefined') {
+      window.history.replaceState({ __beguApp: 'auth', __authMode: 'login' }, '');
+    }
   };
 
-  // Auto-switch to register mode only if user is authenticated without profile
+  // Auto-switch to register mode only if user is authenticated without profile and hasn't pressed Back
   useEffect(() => {
-    if (user && !profile && mode === 'login') {
+    if (user && !profile && mode === 'login' && !userDismissedAutoRegisterRef.current) {
       setMode('register');
       if (user.email) setEmail(user.email);
       if (typeof window !== 'undefined') {
@@ -302,6 +305,8 @@ export const AuthPage: React.FC = () => {
         setError('የይለፍ ቃሉ ቢያንስ 6 ፊደላት መሆን አለበት፡፡ / Password should be at least 6 characters.');
       } else if (err.code === 'auth/email-already-in-use') {
         setError('ይህ ኢሜል አስቀድሞ ተመዝግቧል፡፡ እባክዎ "ግባ" የሚለውን ይጠቀሙ፡፡ / Email already in use. Please login.');
+      } else if (err.code === 'auth/network-request-failed') {
+        setError('የኢንተርኔት ግንኙነት ተቋርጧል። እባክዎ ኔትወርክዎን አረጋግጠው እንደገና ይሞክሩ። / Network connection failed. Please check your internet and try again.');
       } else {
         setError(err.message || 'An error occurred during authentication.');
       }
@@ -638,23 +643,34 @@ export const AuthPage: React.FC = () => {
                   </div>
                 </div>
 
-                <button
-                  type="submit"
-                  disabled={loading || isUploadingDoc}
-                  className="w-full py-3.5 px-6 bg-gradient-to-r from-amber-500 via-amber-400 to-yellow-500 hover:from-amber-400 hover:to-yellow-400 text-slate-950 font-black rounded-xl shadow-xl shadow-amber-500/25 transition-all flex items-center justify-center space-x-2 text-sm uppercase tracking-wide disabled:opacity-50 mt-2"
-                >
-                  {loading ? (
-                    <>
-                      <Loader2 className="w-4 h-4 animate-spin mr-2" />
-                      <span>በመመዝገብ ላይ... / Registering...</span>
-                    </>
-                  ) : (
-                    <>
-                      <Hotel className="w-4 h-4 mr-1" />
-                      <span>ይመዝገቡና ይግቡ / Complete Registration</span>
-                    </>
-                  )}
-                </button>
+                <div className="flex flex-col sm:flex-row gap-2.5 mt-2">
+                  <button
+                    type="button"
+                    onClick={handleBackToLogin}
+                    disabled={loading}
+                    className="sm:w-auto px-4 py-3.5 bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold rounded-xl border border-slate-700 transition flex items-center justify-center gap-1.5 text-xs sm:text-sm cursor-pointer disabled:opacity-50"
+                  >
+                    <ArrowLeft className="w-4 h-4" />
+                    <span>ተመለስ / Back</span>
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={loading || isUploadingDoc}
+                    className="flex-1 py-3.5 px-6 bg-gradient-to-r from-amber-500 via-amber-400 to-yellow-500 hover:from-amber-400 hover:to-yellow-400 text-slate-950 font-black rounded-xl shadow-xl shadow-amber-500/25 transition-all flex items-center justify-center space-x-2 text-sm uppercase tracking-wide disabled:opacity-50 cursor-pointer"
+                  >
+                    {loading ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin mr-2" />
+                        <span>በመመዝገብ ላይ... / Registering...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Hotel className="w-4 h-4 mr-1" />
+                        <span>ይመዝገቡና ይግቡ / Complete Registration</span>
+                      </>
+                    )}
+                  </button>
+                </div>
               </motion.form>
             )}
           </AnimatePresence>
