@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { flushSync } from 'react-dom';
 import { 
   LayoutDashboard, 
   FileText, 
@@ -542,7 +543,45 @@ export const Dashboard: React.FC = () => {
     } else {
       document.body.classList.remove('report-open');
     }
+    return () => {
+      document.body.classList.remove('report-open');
+    };
   }, [selectedReport]);
+
+  const handlePrintSingleReport = (report: any) => {
+    setStayActionFeedback(null);
+    flushSync(() => {
+      setSelectedReport(report);
+      document.body.classList.add('report-open');
+    });
+    if (profile?.role !== 'receptionist') {
+      markAsRead(report.id);
+    }
+    const triggerPrint = () => {
+      requestAnimationFrame(() => {
+        window.print();
+      });
+    };
+    if (isSafeImageSrc(report.idCardUrl)) {
+      const preload = new Image();
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        triggerPrint();
+      };
+      preload.onload = finish;
+      preload.onerror = finish;
+      preload.src = report.idCardUrl;
+      if (preload.complete) {
+        finish();
+      } else {
+        setTimeout(finish, 900);
+      }
+    } else {
+      triggerPrint();
+    }
+  };
 
   const handleUpdateProfile = async () => {
     if (!user) return;
@@ -3555,6 +3594,14 @@ export const Dashboard: React.FC = () => {
                                 <Eye className="w-3.5 h-3.5 mr-1.5" />
                                 View / እይ
                               </button>
+                              <button
+                                type="button"
+                                onClick={() => handlePrintSingleReport(report)}
+                                className="inline-flex items-center p-1.5 text-slate-600 hover:text-amber-700 hover:bg-amber-50 rounded-xl transition border border-slate-200 hover:border-amber-300 shadow-2xs cursor-pointer"
+                                title="የዚህን እንግዳ ሪፖርት አትም / Print Guest Report"
+                              >
+                                <Printer className="w-3.5 h-3.5" />
+                              </button>
                             </div>
                           </td>
                         </tr>
@@ -4673,31 +4720,41 @@ export const Dashboard: React.FC = () => {
                             )}
                           </td>
                           <td className="px-3 py-2 text-right whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
-                            {canManageReportStay(report) && (
-                              !stay.isCheckedOut ? (
-                                <button
-                                  type="button"
-                                  disabled={isBusy}
-                                  onClick={() => handleCheckOutGuest(report)}
-                                  className={cn(
-                                    'px-2.5 py-1 rounded-lg text-[11px] font-bold text-white transition cursor-pointer disabled:opacity-50 inline-flex items-center gap-1',
-                                    stay.isOverdue ? 'bg-rose-600 hover:bg-rose-700' : 'bg-slate-900 hover:bg-slate-800'
-                                  )}
-                                >
-                                  <LogOut className="w-3 h-3" />
-                                  {isBusy ? '...' : 'ወጥቷል / Left'}
-                                </button>
-                              ) : (
-                                <button
-                                  type="button"
-                                  disabled={isBusy}
-                                  onClick={() => handleReactivateGuest(report)}
-                                  className="px-2 py-1 rounded-lg text-[11px] font-semibold bg-white hover:bg-emerald-50 text-emerald-800 border border-emerald-200 transition cursor-pointer disabled:opacity-50"
-                                >
-                                  {isBusy ? '...' : 'መልስ / Active'}
-                                </button>
-                              )
-                            )}
+                            <div className="inline-flex items-center justify-end gap-1.5">
+                              {canManageReportStay(report) && (
+                                !stay.isCheckedOut ? (
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => handleCheckOutGuest(report)}
+                                    className={cn(
+                                      'px-2.5 py-1 rounded-lg text-[11px] font-bold text-white transition cursor-pointer disabled:opacity-50 inline-flex items-center gap-1',
+                                      stay.isOverdue ? 'bg-rose-600 hover:bg-rose-700' : 'bg-slate-900 hover:bg-slate-800'
+                                    )}
+                                  >
+                                    <LogOut className="w-3 h-3" />
+                                    {isBusy ? '...' : 'ወጥቷል / Left'}
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => handleReactivateGuest(report)}
+                                    className="px-2 py-1 rounded-lg text-[11px] font-semibold bg-white hover:bg-emerald-50 text-emerald-800 border border-emerald-200 transition cursor-pointer disabled:opacity-50"
+                                  >
+                                    {isBusy ? '...' : 'መልስ / Active'}
+                                  </button>
+                                )
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => handlePrintSingleReport(report)}
+                                className="p-1.5 rounded-lg bg-white hover:bg-amber-50 text-slate-600 hover:text-amber-700 border border-slate-200 hover:border-amber-300 transition cursor-pointer"
+                                title="የዚህን እንግዳ ሪፖርት አትም / Print Guest Report"
+                              >
+                                <Printer className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
                           </td>
                         </tr>
                       );
@@ -5878,31 +5935,41 @@ export const Dashboard: React.FC = () => {
                         )}
                       </td>
                       <td className="px-3 py-2 text-right whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
-                        {canManageReportStay(report) && (
-                          !stay.isCheckedOut ? (
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() => handleCheckOutGuest(report)}
-                              className={cn(
-                                'px-2.5 py-1 rounded-lg text-[11px] font-bold text-white transition cursor-pointer disabled:opacity-50 inline-flex items-center gap-1',
-                                stay.isOverdue ? 'bg-rose-600 hover:bg-rose-700' : 'bg-slate-900 hover:bg-slate-800'
-                              )}
-                            >
-                              <LogOut className="w-3 h-3" />
-                              {isBusy ? '...' : 'ወጥቷል / Left'}
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() => handleReactivateGuest(report)}
-                              className="px-2 py-1 rounded-lg text-[11px] font-semibold bg-white hover:bg-emerald-50 text-emerald-800 border border-emerald-200 transition cursor-pointer disabled:opacity-50"
-                            >
-                              {isBusy ? '...' : 'መልስ / Active'}
-                            </button>
-                          )
-                        )}
+                        <div className="inline-flex items-center justify-end gap-1.5">
+                          {canManageReportStay(report) && (
+                            !stay.isCheckedOut ? (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => handleCheckOutGuest(report)}
+                                className={cn(
+                                  'px-2.5 py-1 rounded-lg text-[11px] font-bold text-white transition cursor-pointer disabled:opacity-50 inline-flex items-center gap-1',
+                                  stay.isOverdue ? 'bg-rose-600 hover:bg-rose-700' : 'bg-slate-900 hover:bg-slate-800'
+                                )}
+                              >
+                                <LogOut className="w-3 h-3" />
+                                {isBusy ? '...' : 'ወጥቷል / Left'}
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => handleReactivateGuest(report)}
+                                className="px-2 py-1 rounded-lg text-[11px] font-semibold bg-white hover:bg-emerald-50 text-emerald-800 border border-emerald-200 transition cursor-pointer disabled:opacity-50"
+                              >
+                                {isBusy ? '...' : 'መልስ / Active'}
+                              </button>
+                            )
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => handlePrintSingleReport(report)}
+                            className="p-1.5 rounded-lg bg-white hover:bg-amber-50 text-slate-600 hover:text-amber-700 border border-slate-200 hover:border-amber-300 transition cursor-pointer"
+                            title="የዚህን እንግዳ ሪፖርት አትም / Print Guest Report"
+                          >
+                            <Printer className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   );
@@ -6964,7 +7031,7 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
 
   return (
 
-    <div className="min-h-screen bg-slate-900/5 flex font-sans antialiased text-slate-900">
+    <div className="min-h-screen print:min-h-0 print:block print:bg-white bg-slate-900/5 flex font-sans antialiased text-slate-900">
       {/* Sidebar */}
       <AnimatePresence>
         {isSidebarOpen && (
@@ -6975,7 +7042,7 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
               onClick={() => closeTopOverlay('mobileMenu', () => setIsSidebarOpen(false))}
-              className="fixed inset-0 bg-slate-950/70 backdrop-blur-sm z-40 lg:hidden"
+              className="fixed inset-0 bg-slate-950/70 backdrop-blur-sm z-40 lg:hidden no-print"
             />
             <motion.aside
               initial={{ x: -280 }}
@@ -7544,7 +7611,7 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: 50 }}
               className={cn(
-                "fixed bottom-8 left-1/2 -translate-x-1/2 z-[100] flex items-center px-6 py-4 text-white rounded-2xl shadow-2xl space-x-3 max-w-[92vw]",
+                "fixed bottom-8 left-1/2 -translate-x-1/2 z-[100] flex items-center px-6 py-4 text-white rounded-2xl shadow-2xl space-x-3 max-w-[92vw] no-print",
                 offlineQueuedNotice ? "bg-amber-600" : "bg-emerald-600"
               )}
             >
@@ -8515,13 +8582,13 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
       {/* Report Detail Modal */}
       <AnimatePresence>
         {selectedReport && (
-          <div className="fixed inset-0 z-[100] flex items-center justify-center p-4">
+          <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 report-modal-overlay">
             <motion.div 
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
               onClick={() => closeTopOverlay('selectedReport', () => setSelectedReport(null))}
-              className="absolute inset-0 bg-slate-900/60 backdrop-blur-sm"
+              className="absolute inset-0 bg-slate-900/60 backdrop-blur-sm report-modal-backdrop"
             />
             <motion.div 
               id="printable-report"
@@ -8530,9 +8597,9 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
               exit={{ opacity: 0, scale: 0.95, y: 20 }}
               className="relative w-full max-w-2xl bg-white rounded-2xl shadow-2xl overflow-hidden max-h-[90vh] flex flex-col"
             >
-              <div className="p-4 sm:p-6 border-b border-slate-100 flex items-center justify-between bg-slate-50 shrink-0 gap-2">
+              <div className="p-4 sm:p-6 print:p-2 print:pb-2 border-b border-slate-100 print:border-slate-300 flex items-center justify-between bg-slate-50 print:bg-white shrink-0 gap-2">
                 <div className="flex items-center space-x-3 min-w-0">
-                  <div className="w-10 h-10 rounded-xl bg-amber-500/10 border border-amber-500/20 flex items-center justify-center overflow-hidden shrink-0">
+                  <div className="w-10 h-10 print:w-9 print:h-9 rounded-xl bg-amber-500/10 border border-amber-500/20 flex items-center justify-center overflow-hidden shrink-0">
                     {isSafeImageSrc(config.logoUrl) ? (
                       <img
                         src={config.logoUrl!}
@@ -8545,20 +8612,30 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                     )}
                   </div>
                   <div className="min-w-0">
-                    <h3 className="text-base sm:text-lg font-bold text-slate-800 truncate">የእንግዳ መረጃ ዝርዝር / Guest Details</h3>
-                    <p className="text-[11px] text-slate-500 font-medium truncate">ቤንሻንጉል ጉሙዝ ክልል ፖሊስ ኮሚሽን • Report ID: {selectedReport.id}</p>
+                    <h3 className="text-base sm:text-lg print:text-sm font-bold text-slate-800 truncate">የእንግዳ መረጃ ዝርዝር / Guest Details</h3>
+                    <p className="text-[11px] print:text-[10px] text-slate-500 font-medium truncate">ቤንሻንጉል ጉሙዝ ክልል ፖሊስ ኮሚሽን • Report ID: {selectedReport.id}</p>
                   </div>
                 </div>
-                <div className="flex items-center space-x-2 no-print">
+                <div className="hidden print:block text-right text-[9px] text-slate-500 shrink-0 tabular-nums leading-tight">
+                  <p className="font-bold text-slate-700">የታተመበት / Printed</p>
+                  <p>{format(new Date(), 'MMM dd, yyyy HH:mm')}</p>
+                </div>
+                <div className="flex items-center space-x-2 no-print shrink-0">
                   <button 
+                    type="button"
                     onClick={() => window.print()}
-                    className="p-2 bg-white border border-slate-200 rounded-lg text-slate-600 hover:text-amber-600 transition shadow-sm"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-bold transition shadow-sm cursor-pointer"
                     title="Print / አትም"
                   >
-                    <Printer className="w-5 h-5" />
+                    <Printer className="w-4 h-4" />
+                    <span>አትም / Print</span>
                   </button>
-                  <button onClick={() => closeTopOverlay('selectedReport', () => setSelectedReport(null))} className="p-2 hover:bg-slate-200 rounded-lg transition">
-                    <X className="w-6 h-6 text-slate-400" />
+                  <button
+                    type="button"
+                    onClick={() => closeTopOverlay('selectedReport', () => setSelectedReport(null))}
+                    className="p-2 hover:bg-slate-200 rounded-lg transition cursor-pointer"
+                  >
+                    <X className="w-5 h-5 text-slate-500" />
                   </button>
                 </div>
               </div>
@@ -8577,10 +8654,10 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                   Date.now() < stay.expectedCheckOutDate.getTime();
 
                 return (
-                  <div className="p-4 md:p-8 space-y-5 overflow-y-auto flex-1 touch-pan-y">
+                  <div className="report-modal-body p-4 md:p-8 print:p-0 print:pt-2.5 space-y-5 print:space-y-2.5 overflow-y-auto flex-1 touch-pan-y">
                     <div
                       className={cn(
-                        'p-3.5 rounded-2xl border flex flex-wrap items-center justify-between gap-3',
+                        'p-3.5 print:p-2 rounded-2xl print:rounded-lg border flex flex-wrap items-center justify-between gap-3 print:gap-2',
                         stay.isCheckedOut
                           ? 'bg-slate-100 border-slate-300 text-slate-800'
                           : stay.isOverdue
@@ -8600,7 +8677,7 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                           )}
                         />
                         <div className="min-w-0">
-                          <p className="text-xs sm:text-sm font-extrabold">
+                          <p className="text-xs sm:text-sm print:text-[11px] font-extrabold">
                             {stay.isCheckedOut
                               ? 'እንግዳው ከሆቴሉ ወጥቷል (አሁን ሆቴሉ ውስጥ የለም) / Guest Has Left Hotel'
                               : stay.isOverdue
@@ -8608,38 +8685,38 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                                 : 'እንግዳው አሁን ሆቴሉ ውስጥ ይገኛል (Active / Present in Hotel)'}
                           </p>
                           {stay.actualCheckOutDate ? (
-                            <p className="text-[11px] opacity-80 tabular-nums">
+                            <p className="text-[11px] print:text-[10px] opacity-80 tabular-nums">
                               የወጡበት ቀንና ሰዓት: {format(stay.actualCheckOutDate, 'MMM dd, yyyy HH:mm')}
                             </p>
                           ) : stay.expectedCheckOutDate ? (
-                            <p className="text-[11px] opacity-80 tabular-nums">
+                            <p className="text-[11px] print:text-[10px] opacity-80 tabular-nums">
                               የታቀደ መውጫ ቀን: {format(stay.expectedCheckOutDate, 'MMM dd, yyyy HH:mm')}
                             </p>
                           ) : null}
                         </div>
                       </div>
-                      <span className={cn('px-2.5 py-1 rounded-lg border text-xs font-extrabold', stay.badgeTone)}>
+                      <span className={cn('px-2.5 py-1 print:px-2 print:py-0.5 rounded-lg border text-xs print:text-[10px] font-extrabold', stay.badgeTone)}>
                         {stay.badgeText}
                       </span>
                     </div>
 
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
-                      <div className="space-y-6">
-                      <section>
-                        <h4 className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-3">Identity / ማንነት</h4>
-                        <div className="space-y-3">
-                          <DetailRow label="Full Name" value={selectedReport.guestName} />
+                    <div className="grid grid-cols-1 md:grid-cols-2 print:grid-cols-[1.25fr_0.95fr] gap-8 print:gap-4 print:items-start">
+                      <div className="space-y-6 print:space-y-2.5">
+                      <section className="print:border print:border-slate-200 print:rounded-lg print:p-2">
+                        <h4 className="text-[10px] print:text-[9px] font-bold text-slate-400 print:text-slate-600 uppercase tracking-widest mb-3 print:mb-1.5 print:border-b print:border-slate-100 print:pb-0.5">Identity / ማንነት</h4>
+                        <div className="space-y-3 print:space-y-1">
+                          <DetailRow label="Full Name / ሙሉ ስም" value={selectedReport.guestName} />
                           <DetailRow label="ID / Passport No." value={selectedReport.idNumber || 'Not provided / አልተገለጸም'} />
-                          <DetailRow label="Phone" value={selectedReport.phoneNumber} />
-                          <DetailRow label="Nationality" value={selectedReport.nationality} />
+                          <DetailRow label="Phone / ስልክ" value={selectedReport.phoneNumber} />
+                          <DetailRow label="Nationality / ዜግነት" value={selectedReport.nationality} />
                         </div>
                       </section>
-                      <section>
-                        <h4 className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-3">Visit & Stay Info / የጉብኝት እና የቆይታ መረጃ</h4>
-                        <div className="space-y-3">
-                          <DetailRow label="Origin" value={selectedReport.origin} />
-                          <DetailRow label="Purpose" value={selectedReport.purpose} />
-                          <DetailRow label="Room" value={selectedReport.roomNumber} />
+                      <section className="print:border print:border-slate-200 print:rounded-lg print:p-2">
+                        <h4 className="text-[10px] print:text-[9px] font-bold text-slate-400 print:text-slate-600 uppercase tracking-widest mb-3 print:mb-1.5 print:border-b print:border-slate-100 print:pb-0.5">Visit & Stay Info / የጉብኝት እና የቆይታ መረጃ</h4>
+                        <div className="space-y-3 print:space-y-1">
+                          <DetailRow label="Origin / የመጣበት" value={selectedReport.origin} />
+                          <DetailRow label="Purpose / ጉዳይ" value={selectedReport.purpose} />
+                          <DetailRow label="Room / ክፍል" value={selectedReport.roomNumber} />
                           {stay.checkInDate && (
                             <DetailRow
                               label="Check-in / የገባበት ቀን"
@@ -8664,20 +8741,20 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                               value={format(stay.actualCheckOutDate, 'MMM dd, yyyy HH:mm')}
                             />
                           )}
-                          <div className="flex justify-between items-center">
-                            <span className="text-sm text-slate-500">Stay Status / ሁኔታ</span>
-                            <span className={cn('px-2.5 py-0.5 rounded-md border text-xs font-semibold', stay.badgeTone)}>
+                          <div className="flex justify-between items-center gap-2">
+                            <span className="text-sm print:text-[11px] text-slate-500">Stay Status / ሁኔታ</span>
+                            <span className={cn('px-2.5 py-0.5 print:px-1.5 print:py-0 rounded-md border text-xs print:text-[10px] font-semibold', stay.badgeTone)}>
                               {stay.badgeText}
                             </span>
                           </div>
                         </div>
                       </section>
-                      <section>
-                        <h4 className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-3">Hotel Info / የሆቴል መረጃ</h4>
-                        <div className="space-y-3">
-                          <DetailRow label="Hotel" value={selectedReport.hotelName} />
+                      <section className="print:border print:border-slate-200 print:rounded-lg print:p-2">
+                        <h4 className="text-[10px] print:text-[9px] font-bold text-slate-400 print:text-slate-600 uppercase tracking-widest mb-3 print:mb-1.5 print:border-b print:border-slate-100 print:pb-0.5">Hotel Info / የሆቴል መረጃ</h4>
+                        <div className="space-y-3 print:space-y-1">
+                          <DetailRow label="Hotel / ሆቴል" value={selectedReport.hotelName} />
                           <DetailRow 
-                            label="Location" 
+                            label="Location / አድራሻ" 
                             value={formatAddressSummary(selectedReport.hotelAddress)} 
                           />
                           {profile?.role !== 'receptionist' && (() => {
@@ -8693,27 +8770,27 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                                   <DetailRow label="Receptionist / ኃላፊ" value={reportHotel.fullName} />
                                 )}
                                 <div className="flex justify-between items-center gap-2">
-                                  <span className="text-sm text-slate-500">Hotel Phone / ስልክ</span>
+                                  <span className="text-sm print:text-[11px] text-slate-500 shrink-0">Hotel Phone / ስልክ</span>
                                   {reportHotel.phoneNumber ? (
                                     <div className="flex items-center gap-1.5">
                                       <a
                                         href={`tel:${sanitizePhoneHref(reportHotel.phoneNumber)}`}
-                                        className="text-sm font-bold text-amber-700 hover:underline inline-flex items-center gap-1 tabular-nums"
+                                        className="text-sm print:text-[11px] font-bold text-amber-700 print:text-slate-900 hover:underline print:no-underline inline-flex items-center gap-1 tabular-nums"
                                       >
-                                        <Phone className="w-3.5 h-3.5" />
+                                        <Phone className="w-3.5 h-3.5 print:w-3 print:h-3" />
                                         {reportHotel.phoneNumber}
                                       </a>
                                       <button
                                         type="button"
                                         onClick={() => handleCopyPhoneNumber(reportHotel.phoneNumber, copyKey)}
-                                        className="px-2 py-0.5 rounded-md border border-slate-200 bg-slate-50 hover:bg-amber-50 text-[11px] font-bold text-slate-700 inline-flex items-center gap-1 cursor-pointer"
+                                        className="no-print px-2 py-0.5 rounded-md border border-slate-200 bg-slate-50 hover:bg-amber-50 text-[11px] font-bold text-slate-700 inline-flex items-center gap-1 cursor-pointer"
                                       >
                                         {isCopied ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
                                         {isCopied ? 'ተገልብጧል' : 'ኮፒ'}
                                       </button>
                                     </div>
                                   ) : (
-                                    <span className="text-sm text-slate-400">አልተገለጸም</span>
+                                    <span className="text-sm print:text-[11px] text-slate-400">አልተገለጸም</span>
                                   )}
                                 </div>
                               </>
@@ -8722,46 +8799,48 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                         </div>
                       </section>
                     </div>
-                    <div className="space-y-5">
-                      <h4 className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-3">ID Document / መታወቂያ</h4>
-                      <div
-                        className="aspect-[4/3] bg-slate-100 rounded-2xl border-2 border-dashed border-slate-200 flex items-center justify-center overflow-hidden group relative cursor-pointer"
-                        onClick={() => isSafeImageSrc(selectedReport.idCardUrl) && setEnlargedImage(selectedReport.idCardUrl)}
-                      >
-                        {isSafeImageSrc(selectedReport.idCardUrl) ? (
-                          <img 
-                            src={selectedReport.idCardUrl} 
-                            alt="ID Card" 
-                            className="w-full h-full object-cover"
-                            referrerPolicy="no-referrer"
-                          />
-                        ) : (
-                          <div className="text-center p-6">
-                            <FileText className="w-12 h-12 text-slate-300 mx-auto mb-2" />
-                            <p className="text-xs text-slate-400">No ID photo uploaded</p>
-                          </div>
-                        )}
-                        {isSafeImageSrc(selectedReport.idCardUrl) && (
-                          <div className="absolute inset-x-0 bottom-3 flex justify-center md:inset-0 md:bottom-0 md:bg-slate-900/40 md:opacity-0 md:group-hover:opacity-100 transition md:items-center">
-                            <button 
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setEnlargedImage(selectedReport.idCardUrl);
-                              }}
-                              className="px-4 py-2 bg-white/95 text-slate-900 rounded-xl font-bold text-xs sm:text-sm shadow-xl flex items-center"
-                            >
-                              <ZoomIn className="w-4 h-4 mr-2" />
-                              View Full Size
-                            </button>
-                          </div>
-                        )}
+                    <div className="space-y-5 print:space-y-2.5">
+                      <div>
+                        <h4 className="text-[10px] print:text-[9px] font-bold text-slate-400 print:text-slate-600 uppercase tracking-widest mb-3 print:mb-1.5">ID Document / መታወቂያ</h4>
+                        <div
+                          className="aspect-[4/3] print:aspect-auto print:h-[195px] bg-slate-100 print:bg-white rounded-2xl print:rounded-lg border-2 print:border border-dashed print:border-solid border-slate-200 print:border-slate-300 flex items-center justify-center overflow-hidden group relative cursor-pointer"
+                          onClick={() => isSafeImageSrc(selectedReport.idCardUrl) && setEnlargedImage(selectedReport.idCardUrl)}
+                        >
+                          {isSafeImageSrc(selectedReport.idCardUrl) ? (
+                            <img 
+                              src={selectedReport.idCardUrl} 
+                              alt="ID Card" 
+                              className="w-full h-full object-cover print:object-contain"
+                              referrerPolicy="no-referrer"
+                            />
+                          ) : (
+                            <div className="text-center p-6 print:p-3">
+                              <FileText className="w-12 h-12 print:w-8 print:h-8 text-slate-300 mx-auto mb-2" />
+                              <p className="text-xs print:text-[11px] text-slate-400">No ID photo uploaded / የመታወቂያ ፎቶ የለም</p>
+                            </div>
+                          )}
+                          {isSafeImageSrc(selectedReport.idCardUrl) && (
+                            <div className="no-print absolute inset-x-0 bottom-3 flex justify-center md:inset-0 md:bottom-0 md:bg-slate-900/40 md:opacity-0 md:group-hover:opacity-100 transition md:items-center">
+                              <button 
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setEnlargedImage(selectedReport.idCardUrl);
+                                }}
+                                className="px-4 py-2 bg-white/95 text-slate-900 rounded-xl font-bold text-xs sm:text-sm shadow-xl flex items-center"
+                              >
+                                <ZoomIn className="w-4 h-4 mr-2" />
+                                View Full Size
+                              </button>
+                            </div>
+                          )}
+                        </div>
                       </div>
 
                       {stayActionFeedback && (
                         <div
                           className={cn(
-                            'p-3 rounded-xl border text-xs font-semibold',
+                            'no-print p-3 rounded-xl border text-xs font-semibold',
                             stayActionFeedback.type === 'success'
                               ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
                               : 'bg-rose-50 border-rose-200 text-rose-800'
@@ -8857,15 +8936,28 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                       )}
 
                       {selectedReport.isWantedMatch && profile?.role !== 'receptionist' && (
-                        <div className="p-4 bg-red-50 border border-red-100 rounded-2xl flex items-start">
-                          <ShieldAlert className="w-6 h-6 text-red-600 mr-3 shrink-0" />
+                        <div className="p-4 print:p-2 bg-red-50 border border-red-100 print:border-red-300 rounded-2xl print:rounded-lg flex items-start">
+                          <ShieldAlert className="w-6 h-6 print:w-4 print:h-4 text-red-600 mr-3 print:mr-2 shrink-0" />
                           <div>
-                            <p className="text-sm font-bold text-red-700">Wanted Person Alert!</p>
-                            <p className="text-xs text-red-600 mt-1">This guest matches a profile in the regional wanted database.</p>
+                            <p className="text-sm print:text-xs font-bold text-red-700">Wanted Person Alert!</p>
+                            <p className="text-xs print:text-[10px] text-red-600 mt-1 print:mt-0.5">This guest matches a profile in the regional wanted database.</p>
                           </div>
                         </div>
                       )}
+
+                      <div className="hidden print:block p-2 rounded-lg border border-slate-200 bg-slate-50/70 text-[10px] text-slate-600 space-y-1.5">
+                        <p className="font-bold text-slate-800">ማረጋገጫ / Official Verification</p>
+                        <div className="flex justify-between gap-2 pt-2 border-t border-slate-200">
+                          <span>የተመዘገበበት ሆቴል: {selectedReport.hotelName || '—'}</span>
+                          <span>ፊርማ / Signature: ______________</span>
+                        </div>
+                      </div>
                     </div>
+                    </div>
+
+                    <div className="hidden print:flex items-center justify-between pt-2 border-t border-slate-200 text-[9px] text-slate-500 tabular-nums">
+                      <span>ቤንሻንጉል ጉሙዝ ክልል ፖሊስ ኮሚሽን · ቤጉ እንግዳ (Begu Engeda)</span>
+                      <span>ገጽ 1 / 1</span>
                     </div>
                   </div>
                 );
@@ -9387,8 +9479,8 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
 };
 
 const DetailRow = ({ label, value }: any) => (
-  <div className="flex justify-between items-center">
-    <span className="text-sm text-slate-500">{label}</span>
-    <span className="text-sm font-bold text-slate-800">{value}</span>
+  <div className="flex justify-between items-start gap-3 print:gap-2">
+    <span className="text-sm print:text-[11px] print:leading-tight text-slate-500 shrink-0">{label}</span>
+    <span className="text-sm print:text-[11px] print:leading-tight font-bold text-slate-800 text-right break-words">{value}</span>
   </div>
 );
