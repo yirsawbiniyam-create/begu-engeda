@@ -18,7 +18,8 @@ import {
   User as UserIcon,
   FileText,
   Youtube,
-  ExternalLink
+  ExternalLink,
+  ArrowLeft
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { 
@@ -67,11 +68,75 @@ export const AuthPage: React.FC = () => {
     kebele: ''
   });
 
+  const modeRef = React.useRef<AuthMode>(mode);
+  modeRef.current = mode;
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (window.history.state?.__beguApp !== 'auth') {
+      window.history.replaceState({ __beguApp: 'auth', __authMode: modeRef.current }, '');
+    }
+
+    const handlePopState = (event: PopStateEvent) => {
+      const state = event.state;
+      if (state?.__beguApp === 'auth') {
+        const nextMode: AuthMode = state.__authMode === 'register' ? 'register' : 'login';
+        setMode(nextMode);
+        setError('');
+      } else if (modeRef.current === 'register') {
+        setMode('login');
+        setError('');
+      }
+    };
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && modeRef.current === 'register') {
+        if (window.history.state?.__beguApp === 'auth' && window.history.state?.__authMode === 'register') {
+          window.history.back();
+        } else {
+          setMode('login');
+          setError('');
+        }
+      }
+    };
+
+    window.addEventListener('popstate', handlePopState);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('popstate', handlePopState);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, []);
+
+  const handleGoToRegister = () => {
+    setMode('register');
+    setError('');
+    if (typeof window !== 'undefined') {
+      window.history.pushState({ __beguApp: 'auth', __authMode: 'register' }, '');
+    }
+  };
+
+  const handleBackToLogin = () => {
+    if (
+      typeof window !== 'undefined' &&
+      window.history.state?.__beguApp === 'auth' &&
+      window.history.state?.__authMode === 'register'
+    ) {
+      window.history.back();
+      return;
+    }
+    setMode('login');
+    setError('');
+  };
+
   // Auto-switch to register mode only if user is authenticated without profile
   useEffect(() => {
     if (user && !profile && mode === 'login') {
       setMode('register');
       if (user.email) setEmail(user.email);
+      if (typeof window !== 'undefined') {
+        window.history.pushState({ __beguApp: 'auth', __authMode: 'register' }, '');
+      }
     }
   }, [user, profile, mode]);
 
@@ -400,8 +465,8 @@ export const AuthPage: React.FC = () => {
                     አዲስ ሆቴል ወይም አልጋ ቤት ነዎት?{' '}
                     <button
                       type="button"
-                      onClick={() => { setMode('register'); setError(''); }}
-                      className="text-amber-400 font-bold hover:underline ml-1"
+                      onClick={handleGoToRegister}
+                      className="text-amber-400 font-bold hover:underline ml-1 cursor-pointer"
                     >
                       እዚህ ተመዝገቡ (Create Hotel Account)
                     </button>
@@ -427,9 +492,10 @@ export const AuthPage: React.FC = () => {
                   </p>
                   <button
                     type="button"
-                    onClick={() => { setMode('login'); setError(''); }}
-                    className="text-xs text-amber-400 hover:underline font-bold"
+                    onClick={handleBackToLogin}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-xs text-amber-300 font-bold transition cursor-pointer"
                   >
+                    <ArrowLeft className="w-3.5 h-3.5" />
                     ወደ ሎጊን ተመለስ
                   </button>
                 </div>

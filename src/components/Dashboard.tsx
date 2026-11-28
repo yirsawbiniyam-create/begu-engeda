@@ -52,7 +52,8 @@ import {
   TrendingUp,
   Presentation,
   List,
-  AlertTriangle
+  AlertTriangle,
+  ArrowLeft
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { 
@@ -289,13 +290,19 @@ export const Dashboard: React.FC = () => {
   const [isSidebarOpen, setIsSidebarOpen] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
   );
+  const [docsFullScreen, setDocsFullScreen] = useState(false);
+  const [canGoBack, setCanGoBack] = useState(false);
   const selectTab = (tab: string) => {
     setActiveTab(tab);
+    if (tab !== 'hotels') {
+      setSelectedHotelFolder(null);
+    }
     if (typeof window !== 'undefined' && window.innerWidth < 1024) {
       setIsSidebarOpen(false);
     }
   };
   const [showReportModal, setShowReportModal] = useState(false);
+  const [showWantedModal, setShowWantedModal] = useState(false);
   const [selectedReport, setSelectedReport] = useState<any>(null);
   const [isUploading, setIsUploading] = useState(false);
   const [isSubmittingReport, setIsSubmittingReport] = useState(false);
@@ -604,6 +611,332 @@ export const Dashboard: React.FC = () => {
       document.removeEventListener('visibilitychange', syncDayKey);
     };
   }, []);
+
+  // --- Unified Browser/Mobile History & In-App Back Navigation ---
+  type DashboardNavSnapshot = {
+    activeTab: string;
+    selectedHotelFolder: any | null;
+    selectedReport: any | null;
+    showReportModal: boolean;
+    showUserModal: boolean;
+    showWantedModal: boolean;
+    selectedHotelCredentials: any | null;
+    enlargedImage: string | null;
+    docsFullScreen: boolean;
+    mobileMenuOpen: boolean;
+  };
+
+  const getNavSnapshotKey = (s: DashboardNavSnapshot) =>
+    JSON.stringify([
+      s.activeTab,
+      s.selectedHotelFolder ? (s.selectedHotelFolder.uid || s.selectedHotelFolder.id || 'folder') : null,
+      s.selectedReport ? (s.selectedReport.id || 'report') : null,
+      s.showReportModal,
+      s.showUserModal,
+      s.showWantedModal,
+      s.selectedHotelCredentials ? (s.selectedHotelCredentials.uid || s.selectedHotelCredentials.id || 'creds') : null,
+      s.enlargedImage || null,
+      s.docsFullScreen,
+      s.mobileMenuOpen,
+    ]);
+
+  const navStackRef = React.useRef<DashboardNavSnapshot[]>([]);
+  const navIdxRef = React.useRef<number>(0);
+  const isRestoringNavRef = React.useRef<boolean>(false);
+  const hasInitNavRef = React.useRef<boolean>(false);
+  const reportsRef = React.useRef<any[]>(reports);
+  reportsRef.current = reports;
+  const allUsersRef = React.useRef<any[]>(allUsers);
+  allUsersRef.current = allUsers;
+
+  const isMobileViewport = typeof window !== 'undefined' ? window.innerWidth < 1024 : false;
+  const currentNavSnapshot: DashboardNavSnapshot = {
+    activeTab,
+    selectedHotelFolder,
+    selectedReport,
+    showReportModal,
+    showUserModal,
+    showWantedModal,
+    selectedHotelCredentials,
+    enlargedImage,
+    docsFullScreen,
+    mobileMenuOpen: isMobileViewport ? isSidebarOpen : false,
+  };
+  const currentNavKey = getNavSnapshotKey(currentNavSnapshot);
+
+  const applyNavSnapshot = React.useCallback((snap: DashboardNavSnapshot) => {
+    isRestoringNavRef.current = true;
+    setActiveTab(snap.activeTab);
+
+    if (snap.selectedHotelFolder) {
+      const fUid = snap.selectedHotelFolder.uid || snap.selectedHotelFolder.id;
+      const freshFolder = allUsersRef.current.find((u) => (u.uid || u.id) === fUid);
+      setSelectedHotelFolder(freshFolder || snap.selectedHotelFolder);
+    } else {
+      setSelectedHotelFolder(null);
+      setSelectedFolderDayFilter('all');
+      setFolderDailyStatusFilter('all');
+      setShowAllFolderDays(false);
+      setFolderPresenceFilter('all');
+    }
+
+    if (snap.selectedReport) {
+      const freshReport = reportsRef.current.find((r) => r.id === snap.selectedReport.id);
+      setSelectedReport(freshReport || snap.selectedReport);
+    } else {
+      setSelectedReport(null);
+    }
+
+    setShowReportModal(snap.showReportModal);
+    if (!snap.showReportModal) setReportFormError(null);
+
+    setShowUserModal(snap.showUserModal);
+    if (!snap.showUserModal) setUserRegisterError(null);
+
+    setShowWantedModal(snap.showWantedModal);
+
+    if (snap.selectedHotelCredentials) {
+      const cUid = snap.selectedHotelCredentials.uid || snap.selectedHotelCredentials.id;
+      const freshCreds = allUsersRef.current.find((u) => (u.uid || u.id) === cUid);
+      setSelectedHotelCredentials(freshCreds || snap.selectedHotelCredentials);
+    } else {
+      setSelectedHotelCredentials(null);
+      setEditingPasswordMode(false);
+      setNewPasswordInput('');
+      setIsEditingHotelDetails(false);
+      setHotelEditFeedback(null);
+    }
+
+    setEnlargedImage(snap.enlargedImage);
+    setDocsFullScreen(snap.docsFullScreen);
+
+    if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+      setIsSidebarOpen(snap.mobileMenuOpen);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+
+    if (!hasInitNavRef.current) {
+      hasInitNavRef.current = true;
+      navStackRef.current = [currentNavSnapshot];
+      navIdxRef.current = 0;
+      window.history.replaceState({ __beguApp: 'dashboard', __beguIdx: 0 }, '');
+      setCanGoBack(false);
+      return;
+    }
+
+    if (isRestoringNavRef.current) {
+      isRestoringNavRef.current = false;
+      const hasOpenLayer =
+        currentNavSnapshot.activeTab !== 'overview' ||
+        !!currentNavSnapshot.selectedHotelFolder ||
+        !!currentNavSnapshot.selectedReport ||
+        currentNavSnapshot.showReportModal ||
+        currentNavSnapshot.showUserModal ||
+        currentNavSnapshot.showWantedModal ||
+        !!currentNavSnapshot.selectedHotelCredentials ||
+        !!currentNavSnapshot.enlargedImage ||
+        currentNavSnapshot.docsFullScreen;
+      setCanGoBack(navIdxRef.current > 0 || hasOpenLayer);
+      return;
+    }
+
+    const prevSnap = navStackRef.current[navIdxRef.current];
+    if (!prevSnap || getNavSnapshotKey(prevSnap) === currentNavKey) {
+      return;
+    }
+
+    // If closing the mobile sidebar while navigating to a tab/modal, replace the transient menu entry
+    if (
+      prevSnap.mobileMenuOpen &&
+      !currentNavSnapshot.mobileMenuOpen &&
+      (prevSnap.activeTab !== currentNavSnapshot.activeTab ||
+        prevSnap.selectedHotelFolder !== currentNavSnapshot.selectedHotelFolder ||
+        prevSnap.showReportModal !== currentNavSnapshot.showReportModal)
+    ) {
+      navStackRef.current[navIdxRef.current] = currentNavSnapshot;
+      window.history.replaceState({ __beguApp: 'dashboard', __beguIdx: navIdxRef.current }, '');
+    } else {
+      // Detect if an overlay was closed directly without popping (e.g. direct setter)
+      const closedOverlayDirectly =
+        (prevSnap.enlargedImage && !currentNavSnapshot.enlargedImage) ||
+        (prevSnap.selectedReport && !currentNavSnapshot.selectedReport) ||
+        (prevSnap.showReportModal && !currentNavSnapshot.showReportModal) ||
+        (prevSnap.showUserModal && !currentNavSnapshot.showUserModal) ||
+        (prevSnap.showWantedModal && !currentNavSnapshot.showWantedModal) ||
+        (prevSnap.selectedHotelCredentials && !currentNavSnapshot.selectedHotelCredentials) ||
+        (prevSnap.docsFullScreen && !currentNavSnapshot.docsFullScreen) ||
+        (prevSnap.mobileMenuOpen && !currentNavSnapshot.mobileMenuOpen);
+
+      if (closedOverlayDirectly && navIdxRef.current > 0) {
+        navStackRef.current[navIdxRef.current] = currentNavSnapshot;
+        window.history.replaceState({ __beguApp: 'dashboard', __beguIdx: navIdxRef.current }, '');
+      } else {
+        navStackRef.current = navStackRef.current.slice(0, navIdxRef.current + 1);
+        navStackRef.current.push(currentNavSnapshot);
+        navIdxRef.current = navStackRef.current.length - 1;
+        window.history.pushState({ __beguApp: 'dashboard', __beguIdx: navIdxRef.current }, '');
+      }
+    }
+
+    const hasOpenLayer =
+      currentNavSnapshot.activeTab !== 'overview' ||
+      !!currentNavSnapshot.selectedHotelFolder ||
+      !!currentNavSnapshot.selectedReport ||
+      currentNavSnapshot.showReportModal ||
+      currentNavSnapshot.showUserModal ||
+      currentNavSnapshot.showWantedModal ||
+      !!currentNavSnapshot.selectedHotelCredentials ||
+      !!currentNavSnapshot.enlargedImage ||
+      currentNavSnapshot.docsFullScreen;
+    setCanGoBack(navIdxRef.current > 0 || hasOpenLayer);
+  }, [currentNavKey]);
+
+  const handleGoBack = React.useCallback(() => {
+    if (typeof window !== 'undefined' && navIdxRef.current > 0) {
+      window.history.back();
+      return;
+    }
+    // Fallback if at root depth while a view/overlay is active
+    if (enlargedImage) {
+      setEnlargedImage(null);
+    } else if (selectedReport) {
+      setSelectedReport(null);
+    } else if (showReportModal) {
+      setShowReportModal(false);
+      setReportFormError(null);
+    } else if (showUserModal) {
+      setShowUserModal(false);
+      setUserRegisterError(null);
+    } else if (showWantedModal) {
+      setShowWantedModal(false);
+    } else if (selectedHotelCredentials) {
+      setSelectedHotelCredentials(null);
+      setEditingPasswordMode(false);
+      setNewPasswordInput('');
+      setIsEditingHotelDetails(false);
+      setHotelEditFeedback(null);
+    } else if (docsFullScreen) {
+      setDocsFullScreen(false);
+    } else if (typeof window !== 'undefined' && window.innerWidth < 1024 && isSidebarOpen) {
+      setIsSidebarOpen(false);
+    } else if (selectedHotelFolder) {
+      setSelectedHotelFolder(null);
+      setSelectedFolderDayFilter('all');
+      setFolderDailyStatusFilter('all');
+      setShowAllFolderDays(false);
+      setFolderPresenceFilter('all');
+    } else if (activeTab !== 'overview') {
+      setActiveTab('overview');
+    }
+  }, [
+    enlargedImage,
+    selectedReport,
+    showReportModal,
+    showUserModal,
+    showWantedModal,
+    selectedHotelCredentials,
+    docsFullScreen,
+    isSidebarOpen,
+    selectedHotelFolder,
+    activeTab,
+  ]);
+
+  const closeTopOverlay = React.useCallback(
+    (
+      target:
+        | 'enlargedImage'
+        | 'selectedReport'
+        | 'showReportModal'
+        | 'showUserModal'
+        | 'showWantedModal'
+        | 'selectedHotelCredentials'
+        | 'docsFullScreen'
+        | 'mobileMenu',
+      fallbackClose: () => void
+    ) => {
+      const curIdx = navIdxRef.current;
+      if (typeof window !== 'undefined' && curIdx > 0) {
+        const prevSnap = navStackRef.current[curIdx - 1];
+        const wouldCloseTarget =
+          (target === 'enlargedImage' && !prevSnap.enlargedImage) ||
+          (target === 'selectedReport' && !prevSnap.selectedReport) ||
+          (target === 'showReportModal' && !prevSnap.showReportModal) ||
+          (target === 'showUserModal' && !prevSnap.showUserModal) ||
+          (target === 'showWantedModal' && !prevSnap.showWantedModal) ||
+          (target === 'selectedHotelCredentials' && !prevSnap.selectedHotelCredentials) ||
+          (target === 'docsFullScreen' && !prevSnap.docsFullScreen) ||
+          (target === 'mobileMenu' && !prevSnap.mobileMenuOpen);
+        if (wouldCloseTarget) {
+          window.history.back();
+          return;
+        }
+      }
+      fallbackClose();
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+
+    const handlePopState = (event: PopStateEvent) => {
+      const state = event.state;
+      if (state && state.__beguApp === 'dashboard' && typeof state.__beguIdx === 'number') {
+        const target = navStackRef.current[state.__beguIdx];
+        if (target) {
+          navIdxRef.current = state.__beguIdx;
+          applyNavSnapshot(target);
+          return;
+        }
+      }
+      // If browser stepped past an untracked state while we still have internal stack, pop internally
+      if (navIdxRef.current > 0) {
+        navIdxRef.current -= 1;
+        const fallbackSnap = navStackRef.current[navIdxRef.current];
+        if (fallbackSnap) {
+          applyNavSnapshot(fallbackSnap);
+          window.history.pushState({ __beguApp: 'dashboard', __beguIdx: navIdxRef.current }, '');
+        }
+      }
+    };
+
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, [applyNavSnapshot]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      const hasAnyOverlay =
+        !!enlargedImage ||
+        !!selectedReport ||
+        showReportModal ||
+        showUserModal ||
+        showWantedModal ||
+        !!selectedHotelCredentials ||
+        docsFullScreen ||
+        (window.innerWidth < 1024 && isSidebarOpen);
+      if (hasAnyOverlay) {
+        handleGoBack();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [
+    enlargedImage,
+    selectedReport,
+    showReportModal,
+    showUserModal,
+    showWantedModal,
+    selectedHotelCredentials,
+    docsFullScreen,
+    isSidebarOpen,
+    handleGoBack,
+  ]);
 
   const hotelCompliance = React.useMemo(() => {
     const todayDate = new Date();
@@ -1091,7 +1424,7 @@ export const Dashboard: React.FC = () => {
       }
 
       setOfflineQueuedNotice(queuedLocally);
-      setShowReportModal(false);
+      closeTopOverlay('showReportModal', () => setShowReportModal(false));
       setShowSuccessToast(true);
       setTimeout(() => {
         setShowSuccessToast(false);
@@ -3548,15 +3881,10 @@ export const Dashboard: React.FC = () => {
                 </button>
               )}
               <button
-                onClick={() => {
-                  setSelectedHotelFolder(null);
-                  setSelectedFolderDayFilter('all');
-                  setFolderDailyStatusFilter('all');
-                  setShowAllFolderDays(false);
-                  setFolderPresenceFilter('all');
-                }}
-                className="px-3 py-1 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-lg text-xs font-semibold transition cursor-pointer"
+                onClick={handleGoBack}
+                className="px-3 py-1 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-lg text-xs font-semibold transition cursor-pointer inline-flex items-center gap-1"
               >
+                <ArrowLeft className="w-3.5 h-3.5" />
                 ተመለስ / Back
               </button>
             </div>
@@ -5482,7 +5810,6 @@ export const Dashboard: React.FC = () => {
     </div>
   );
 
-  const [showWantedModal, setShowWantedModal] = useState(false);
   const [editingWantedId, setEditingWantedId] = useState<string | null>(null);
   const [wantedFormData, setWantedFormData] = useState({
     fullName: '',
@@ -5505,7 +5832,7 @@ export const Dashboard: React.FC = () => {
           createdAt: new Date().toISOString()
         });
       }
-      setShowWantedModal(false);
+      closeTopOverlay('showWantedModal', () => setShowWantedModal(false));
       setEditingWantedId(null);
       setWantedFormData({ fullName: '', description: '', photoUrl: '' });
     } catch (err) {
@@ -5692,7 +6019,7 @@ export const Dashboard: React.FC = () => {
       }
 
       setRecentlyCreatedOfficer(userDocPayload);
-      setShowUserModal(false);
+      closeTopOverlay('showUserModal', () => setShowUserModal(false));
       setUserRegisterError(null);
       setUserFormData({
         fullName: '',
@@ -6008,7 +6335,7 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
-              onClick={() => setIsSidebarOpen(false)}
+              onClick={() => closeTopOverlay('mobileMenu', () => setIsSidebarOpen(false))}
               className="fixed inset-0 bg-slate-950/70 backdrop-blur-sm z-40 lg:hidden"
             />
             <motion.aside
@@ -6153,14 +6480,32 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
       <main className="flex-1 flex flex-col h-[100dvh] overflow-hidden bg-slate-100/60 min-w-0">
         {/* Header */}
         <header className="h-16 sm:h-20 bg-white/95 backdrop-blur-md border-b border-slate-200/90 px-3 sm:px-6 md:px-8 flex items-center justify-between gap-2 shrink-0 shadow-xs z-20">
-          <div className="flex items-center space-x-2.5 sm:space-x-3 min-w-0">
+          <div className="flex items-center space-x-2 sm:space-x-3 min-w-0">
             <button 
-              onClick={() => setIsSidebarOpen(!isSidebarOpen)}
+              onClick={() => {
+                if (isSidebarOpen && typeof window !== 'undefined' && window.innerWidth < 1024) {
+                  closeTopOverlay('mobileMenu', () => setIsSidebarOpen(false));
+                } else {
+                  setIsSidebarOpen(!isSidebarOpen);
+                }
+              }}
               className="p-2.5 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-xl transition border border-slate-200/80 shadow-2xs active:scale-[0.98] shrink-0"
               title="Toggle Menu"
             >
               {isSidebarOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
             </button>
+            {canGoBack && (
+              <button
+                type="button"
+                onClick={handleGoBack}
+                className="flex items-center gap-1.5 px-2.5 sm:px-3 py-2 text-xs font-extrabold text-slate-800 hover:text-amber-900 bg-slate-100 hover:bg-amber-50 border border-slate-200 hover:border-amber-300 rounded-xl transition shadow-2xs active:scale-[0.98] shrink-0 cursor-pointer"
+                title="ወደ ኋላ ተመለስ / Go Back"
+              >
+                <ArrowLeft className="w-4 h-4 shrink-0" />
+                <span className="sm:hidden">ተመለስ</span>
+                <span className="hidden sm:inline">ተመለስ / Back</span>
+              </button>
+            )}
             <div className="min-w-0">
               <h2 className="text-sm sm:text-lg md:text-xl font-extrabold text-slate-900 capitalize tracking-tight truncate">
                 {activeTab === 'overview' && 'Dashboard Overview / አጠቃላይ እይታ'}
@@ -6527,7 +6872,17 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                   </div>
                 }
               >
-                <SystemDocumentation logoUrl={config.logoUrl} />
+                <SystemDocumentation
+                  logoUrl={config.logoUrl}
+                  isFullScreen={docsFullScreen}
+                  onSetFullScreen={(next) => {
+                    if (!next && docsFullScreen) {
+                      closeTopOverlay('docsFullScreen', () => setDocsFullScreen(false));
+                    } else {
+                      setDocsFullScreen(next);
+                    }
+                  }}
+                />
               </React.Suspense>
             )}
             {activeTab === 'settings' && renderSettings()}
@@ -6553,10 +6908,12 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
-              onClick={() => {
-                setShowReportModal(false);
-                setReportFormError(null);
-              }}
+              onClick={() =>
+                closeTopOverlay('showReportModal', () => {
+                  setShowReportModal(false);
+                  setReportFormError(null);
+                })
+              }
               className="absolute inset-0 bg-slate-900/60 backdrop-blur-sm"
             />
             <motion.div 
@@ -6569,10 +6926,12 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                 <h3 className="text-base sm:text-xl font-bold text-slate-800 truncate">New Guest Registration / አዲስ እንግዳ መመዝገቢያ</h3>
                 <button
                   type="button"
-                  onClick={() => {
-                    setShowReportModal(false);
-                    setReportFormError(null);
-                  }}
+                  onClick={() =>
+                    closeTopOverlay('showReportModal', () => {
+                      setShowReportModal(false);
+                      setReportFormError(null);
+                    })
+                  }
                   className="p-2 hover:bg-slate-50 rounded-lg shrink-0"
                 >
                   <X className="w-5 h-5 sm:w-6 sm:h-6 text-slate-400" />
@@ -6815,10 +7174,12 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                   <button 
                     type="button"
                     disabled={isSubmittingReport}
-                    onClick={() => {
-                      setShowReportModal(false);
-                      setReportFormError(null);
-                    }}
+                    onClick={() =>
+                      closeTopOverlay('showReportModal', () => {
+                        setShowReportModal(false);
+                        setReportFormError(null);
+                      })
+                    }
                     className="px-6 py-2.5 text-slate-600 font-bold hover:bg-slate-50 rounded-xl transition disabled:opacity-50"
                   >
                     Cancel / ሰርዝ
@@ -6846,7 +7207,7 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
-              onClick={() => setShowWantedModal(false)}
+              onClick={() => closeTopOverlay('showWantedModal', () => setShowWantedModal(false))}
               className="absolute inset-0 bg-slate-900/60 backdrop-blur-sm"
             />
             <motion.div 
@@ -6859,7 +7220,7 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                 <h3 className="text-base sm:text-xl font-bold text-slate-800 truncate">
                   {editingWantedId ? 'Edit Wanted Person / ተፈላጊን ቀይር' : 'Add Wanted Person / ተፈላጊ ጨምር'}
                 </h3>
-                <button onClick={() => setShowWantedModal(false)} className="p-2 hover:bg-slate-50 rounded-lg shrink-0">
+                <button onClick={() => closeTopOverlay('showWantedModal', () => setShowWantedModal(false))} className="p-2 hover:bg-slate-50 rounded-lg shrink-0">
                   <X className="w-5 h-5 sm:w-6 sm:h-6 text-slate-400" />
                 </button>
               </div>
@@ -6968,7 +7329,7 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                 <div className="pt-4 flex justify-end space-x-3">
                   <button 
                     type="button"
-                    onClick={() => setShowWantedModal(false)}
+                    onClick={() => closeTopOverlay('showWantedModal', () => setShowWantedModal(false))}
                     className="px-6 py-2.5 text-slate-600 font-bold hover:bg-slate-50 rounded-xl transition"
                   >
                     Cancel / ሰርዝ
@@ -6994,7 +7355,7 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
-              onClick={() => setShowUserModal(false)}
+              onClick={() => closeTopOverlay('showUserModal', () => setShowUserModal(false))}
               className="absolute inset-0 bg-slate-900/60 backdrop-blur-sm"
             />
             <motion.div 
@@ -7008,7 +7369,7 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                   <h3 className="text-base sm:text-lg font-extrabold text-white truncate">የፖሊስ ተጠቃሚ መመዝገቢያ / Register Police User</h3>
                   <p className="text-[11px] sm:text-xs text-amber-300 font-medium mt-0.5 truncate">ዩዘርኔም፣ ፓስዎርድና የስራ አድራሻ በመምረጥ ቀጥታ አካውንት ይክፈቱ</p>
                 </div>
-                <button onClick={() => setShowUserModal(false)} className="p-2 hover:bg-white/10 rounded-lg text-slate-300 shrink-0">
+                <button onClick={() => closeTopOverlay('showUserModal', () => setShowUserModal(false))} className="p-2 hover:bg-white/10 rounded-lg text-slate-300 shrink-0">
                   <X className="w-5 h-5 sm:w-6 sm:h-6" />
                 </button>
               </div>
@@ -7217,7 +7578,7 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                 <div className="pt-4 flex justify-end space-x-3 border-t border-slate-100">
                   <button 
                     type="button"
-                    onClick={() => setShowUserModal(false)}
+                    onClick={() => closeTopOverlay('showUserModal', () => setShowUserModal(false))}
                     className="px-6 py-2.5 text-slate-600 font-bold hover:bg-slate-50 rounded-xl transition"
                   >
                     Cancel / ሰርዝ
@@ -7245,7 +7606,7 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
-              onClick={() => setSelectedReport(null)}
+              onClick={() => closeTopOverlay('selectedReport', () => setSelectedReport(null))}
               className="absolute inset-0 bg-slate-900/60 backdrop-blur-sm"
             />
             <motion.div 
@@ -7282,7 +7643,7 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                   >
                     <Printer className="w-5 h-5" />
                   </button>
-                  <button onClick={() => setSelectedReport(null)} className="p-2 hover:bg-slate-200 rounded-lg transition">
+                  <button onClick={() => closeTopOverlay('selectedReport', () => setSelectedReport(null))} className="p-2 hover:bg-slate-200 rounded-lg transition">
                     <X className="w-6 h-6 text-slate-400" />
                   </button>
                 </div>
@@ -7569,13 +7930,15 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
-              onClick={() => {
-                setSelectedHotelCredentials(null);
-                setEditingPasswordMode(false);
-                setNewPasswordInput('');
-                setIsEditingHotelDetails(false);
-                setHotelEditFeedback(null);
-              }}
+              onClick={() =>
+                closeTopOverlay('selectedHotelCredentials', () => {
+                  setSelectedHotelCredentials(null);
+                  setEditingPasswordMode(false);
+                  setNewPasswordInput('');
+                  setIsEditingHotelDetails(false);
+                  setHotelEditFeedback(null);
+                })
+              }
               className="absolute inset-0 bg-slate-900/70 backdrop-blur-sm"
             />
             <motion.div
@@ -7625,13 +7988,15 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                     </button>
                   )}
                   <button
-                    onClick={() => {
-                      setSelectedHotelCredentials(null);
-                      setEditingPasswordMode(false);
-                      setNewPasswordInput('');
-                      setIsEditingHotelDetails(false);
-                      setHotelEditFeedback(null);
-                    }}
+                    onClick={() =>
+                      closeTopOverlay('selectedHotelCredentials', () => {
+                        setSelectedHotelCredentials(null);
+                        setEditingPasswordMode(false);
+                        setNewPasswordInput('');
+                        setIsEditingHotelDetails(false);
+                        setHotelEditFeedback(null);
+                      })
+                    }
                     className="p-2 hover:bg-white/10 rounded-xl text-white/80 hover:text-white transition shrink-0 cursor-pointer"
                   >
                     <X className="w-5 h-5" />
@@ -8017,13 +8382,15 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
               {/* Modal Footer */}
               <div className="p-3.5 bg-slate-50 border-t border-slate-100 flex justify-end">
                 <button
-                  onClick={() => {
-                    setSelectedHotelCredentials(null);
-                    setEditingPasswordMode(false);
-                    setNewPasswordInput('');
-                    setIsEditingHotelDetails(false);
-                    setHotelEditFeedback(null);
-                  }}
+                  onClick={() =>
+                    closeTopOverlay('selectedHotelCredentials', () => {
+                      setSelectedHotelCredentials(null);
+                      setEditingPasswordMode(false);
+                      setNewPasswordInput('');
+                      setIsEditingHotelDetails(false);
+                      setHotelEditFeedback(null);
+                    })
+                  }
                   className="px-5 py-2 bg-slate-800 hover:bg-slate-900 text-white rounded-xl text-xs font-bold transition shadow-xs cursor-pointer"
                 >
                   ዝጋ / Close
@@ -8042,11 +8409,11 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
             className="fixed inset-0 z-[110] bg-black/95 flex items-center justify-center p-4 md:p-12"
-            onClick={() => setEnlargedImage(null)}
+            onClick={() => closeTopOverlay('enlargedImage', () => setEnlargedImage(null))}
           >
             <button 
               className="absolute top-6 right-6 p-2 bg-white/10 hover:bg-white/20 rounded-full text-white transition"
-              onClick={() => setEnlargedImage(null)}
+              onClick={() => closeTopOverlay('enlargedImage', () => setEnlargedImage(null))}
             >
               <X className="w-8 h-8" />
             </button>

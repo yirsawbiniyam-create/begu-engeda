@@ -38,6 +38,8 @@ const STATIC_SLIDES_PDF_URL = '/docs/Begu_Engeda_Slides_Deck.pdf';
 
 interface SystemDocumentationProps {
   logoUrl?: string | null;
+  isFullScreen?: boolean;
+  onSetFullScreen?: (next: boolean) => void;
 }
 
 interface SlidePreviewData {
@@ -172,11 +174,24 @@ const SLIDE_PREVIEWS: SlidePreviewData[] = [
   },
 ];
 
-export const SystemDocumentation: React.FC<SystemDocumentationProps> = ({ logoUrl }) => {
+export const SystemDocumentation: React.FC<SystemDocumentationProps> = ({
+  logoUrl,
+  isFullScreen: controlledFullScreen,
+  onSetFullScreen,
+}) => {
   const [viewMode, setViewMode] = useState<'slides' | 'document'>('slides');
   const [currentSlide, setCurrentSlide] = useState(0);
   const [isAutoPlaying, setIsAutoPlaying] = useState(false);
-  const [isFullScreen, setIsFullScreen] = useState(false);
+  const [internalFullScreen, setInternalFullScreen] = useState(false);
+  const isFullScreen = controlledFullScreen !== undefined ? controlledFullScreen : internalFullScreen;
+  const setIsFullScreen = (updater: boolean | ((prev: boolean) => boolean)) => {
+    const nextVal = typeof updater === 'function' ? updater(isFullScreen) : updater;
+    if (onSetFullScreen) {
+      onSetFullScreen(nextVal);
+    } else {
+      setInternalFullScreen(nextVal);
+    }
+  };
   const [exportingPptx, setExportingPptx] = useState(false);
   const [exportingPdf, setExportingPdf] = useState(false);
   const [exportingSlidesPdf, setExportingSlidesPdf] = useState(false);
@@ -200,7 +215,7 @@ export const SystemDocumentation: React.FC<SystemDocumentationProps> = ({ logoUr
   useEffect(() => {
     if (viewMode !== 'slides') return;
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && isFullScreen) {
+      if (e.key === 'Escape' && isFullScreen && !onSetFullScreen) {
         setIsFullScreen(false);
       } else if (isFullScreen && e.key === 'ArrowRight') {
         setCurrentSlide((prev) => (prev + 1) % SLIDE_PREVIEWS.length);
@@ -210,7 +225,7 @@ export const SystemDocumentation: React.FC<SystemDocumentationProps> = ({ logoUr
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [viewMode, isFullScreen]);
+  }, [viewMode, isFullScreen, onSetFullScreen]);
 
   const triggerStaticDownload = (url: string, filename: string, isPdf = false) => {
     const link = document.createElement('a');
