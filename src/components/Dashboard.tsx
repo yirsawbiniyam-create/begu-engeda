@@ -5572,6 +5572,92 @@ export const Dashboard: React.FC = () => {
       setReportPresenceFilter('all');
     };
 
+    const handleExportReportsCsv = () => {
+      if (filteredReports.length === 0) return;
+      const escapeCsvCell = (value: unknown): string => {
+        const raw = value === null || value === undefined ? '' : String(value);
+        const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+        return /[",\n\r]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
+      };
+
+      const headers = [
+        '#',
+        'Report ID',
+        'Guest Name',
+        'ID / Passport No.',
+        'Phone Number',
+        'Nationality',
+        'Origin',
+        'Purpose',
+        'Hotel Name',
+        'Room Number',
+        'Zone / City',
+        'Wereda',
+        'Kebele',
+        'Full Address',
+        'Arrival / Check-In',
+        'Stay Days',
+        'Expected Check-Out',
+        'Actual Check-Out',
+        'Presence Status',
+        'Security Status',
+        'Read By Police',
+      ];
+
+      const rows = filteredReports.map((report, idx) => {
+        const stay = getGuestStayInfo(report);
+        const arrivalStr = stay.checkInDate
+          ? format(stay.checkInDate, 'yyyy-MM-dd HH:mm')
+          : report.createdAt
+            ? format(new Date(report.createdAt), 'yyyy-MM-dd HH:mm')
+            : '';
+        const expectedOutStr = stay.expectedCheckOutDate
+          ? format(stay.expectedCheckOutDate, 'yyyy-MM-dd HH:mm')
+          : '';
+        const actualOutStr = stay.actualCheckOutDate
+          ? format(stay.actualCheckOutDate, 'yyyy-MM-dd HH:mm')
+          : '';
+        const addr = report.hotelAddress || {};
+
+        return [
+          idx + 1,
+          report.id || '',
+          report.guestName || '',
+          report.idNumber || '',
+          report.phoneNumber || '',
+          report.nationality || '',
+          report.origin || '',
+          report.purpose || '',
+          report.hotelName || '',
+          report.roomNumber || '',
+          addr.city || addr.zone || '',
+          addr.wereda || '',
+          addr.kebele || '',
+          formatAddressSummary(report.hotelAddress),
+          arrivalStr,
+          stay.stayDays ?? '',
+          expectedOutStr,
+          actualOutStr,
+          stay.presenceLabel,
+          report.isWantedMatch ? 'Wanted' : 'Clear',
+          report.isReadByPolice ? 'Read' : 'Unread',
+        ]
+          .map(escapeCsvCell)
+          .join(',');
+      });
+
+      const csvContent = '\uFEFF' + [headers.map(escapeCsvCell).join(','), ...rows].join('\r\n');
+      const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `begu-engeda-guest-reports-${format(new Date(), 'yyyy-MM-dd-HHmm')}.csv`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    };
+
     const totalReportPages = Math.max(1, Math.ceil(filteredReports.length / REPORTS_PAGE_SIZE));
     const safeReportPage = Math.min(Math.max(1, reportPage), totalReportPages);
     const reportStartIndex = (safeReportPage - 1) * REPORTS_PAGE_SIZE;
@@ -5591,17 +5677,31 @@ export const Dashboard: React.FC = () => {
               በቀን ቅደም ተከተል የተደረደሩ ሪፖርቶች · ለማየት የፈለጉትን ክሊክ ያድርጉ ({filteredReports.length})
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => {
-              setReportFormError(null);
-              setShowReportModal(true);
-            }}
-            className="flex items-center justify-center px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-xl transition font-semibold text-xs shadow-xs cursor-pointer"
-          >
-            <Plus className="w-4 h-4 mr-1.5" />
-            አዲስ እንግዳ መዝግብ / New Registration
-          </button>
+          <div className="flex flex-wrap items-center gap-2 no-print">
+            {profile?.role !== 'receptionist' && (
+              <button
+                type="button"
+                disabled={filteredReports.length === 0}
+                onClick={handleExportReportsCsv}
+                className="flex items-center justify-center px-3.5 py-2 bg-white hover:bg-slate-50 text-slate-800 border border-slate-200 hover:border-amber-400 rounded-xl transition font-semibold text-xs shadow-2xs cursor-pointer disabled:opacity-45 disabled:pointer-events-none"
+                title="Download current filtered guest records as CSV"
+              >
+                <Download className="w-4 h-4 mr-1.5 text-amber-600" />
+                Export to CSV ({filteredReports.length})
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setReportFormError(null);
+                setShowReportModal(true);
+              }}
+              className="flex items-center justify-center px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-xl transition font-semibold text-xs shadow-xs cursor-pointer"
+            >
+              <Plus className="w-4 h-4 mr-1.5" />
+              አዲስ እንግዳ መዝግብ / New Registration
+            </button>
+          </div>
         </div>
 
         {profile?.role !== 'receptionist' && hotelCompliance.notReportedToday.length > 0 && (

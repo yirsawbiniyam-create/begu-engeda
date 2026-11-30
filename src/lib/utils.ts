@@ -79,16 +79,43 @@ export function sanitizePhoneHref(phone?: string | null): string {
   return String(phone).replace(/[^0-9+]/g, '');
 }
 
+let sharedAudioCtx: AudioContext | null = null;
+let userHasInteracted = false;
+
+if (typeof window !== 'undefined') {
+  const unlockAudio = () => {
+    userHasInteracted = true;
+    if (sharedAudioCtx && sharedAudioCtx.state === 'suspended') {
+      sharedAudioCtx.resume().catch(() => {});
+    }
+  };
+  window.addEventListener('pointerdown', unlockAudio, { once: true, passive: true });
+  window.addEventListener('keydown', unlockAudio, { once: true, passive: true });
+}
+
 /**
  * Plays a lightweight notification chime using Web Audio API (no external network requests).
  */
 export function playAlertChime() {
   try {
+    const hasActivation =
+      userHasInteracted ||
+      Boolean((navigator as any)?.userActivation?.hasBeenActive);
+    if (!hasActivation) return;
+
     const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
     if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    const now = ctx.currentTime;
 
+    if (!sharedAudioCtx || sharedAudioCtx.state === 'closed') {
+      sharedAudioCtx = new AudioCtx();
+    }
+    const ctx = sharedAudioCtx;
+    if (ctx.state === 'suspended') {
+      ctx.resume().catch(() => {});
+    }
+    if (ctx.state !== 'running') return;
+
+    const now = ctx.currentTime;
     const osc1 = ctx.createOscillator();
     const gain1 = ctx.createGain();
     osc1.type = 'sine';
@@ -101,10 +128,6 @@ export function playAlertChime() {
     gain1.connect(ctx.destination);
     osc1.start(now);
     osc1.stop(now + 0.3);
-
-    osc1.onended = () => {
-      ctx.close().catch(() => {});
-    };
   } catch {
     // Ignore audio context restrictions before user interaction
   }
