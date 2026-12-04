@@ -80,8 +80,6 @@ import {
   collection, 
   query, 
   where, 
-  orderBy,
-  limit,
   onSnapshot, 
   addDoc, 
   setDoc,
@@ -291,6 +289,30 @@ const enumerateCalendarDaysDescending = (
   return days;
 };
 
+const getReportTimestampMs = (report: any): number => {
+  const raw = report?.createdAt || report?.checkInAt;
+  if (!raw) return 0;
+  if (typeof raw?.toMillis === 'function') return raw.toMillis();
+  if (typeof raw?.seconds === 'number') return raw.seconds * 1000;
+  const parsed = new Date(raw).getTime();
+  return Number.isNaN(parsed) ? 0 : parsed;
+};
+
+const compareReportsChronological = (
+  a: any,
+  b: any,
+  order: 'desc' | 'asc' = 'desc'
+): number => {
+  const ta = getReportTimestampMs(a);
+  const tb = getReportTimestampMs(b);
+  if (ta !== tb) {
+    return order === 'desc' ? tb - ta : ta - tb;
+  }
+  const idA = String(a?.id || '');
+  const idB = String(b?.id || '');
+  return order === 'desc' ? idB.localeCompare(idA) : idA.localeCompare(idB);
+};
+
 // --- Main Dashboard ---
 
 export const Dashboard: React.FC = () => {
@@ -299,7 +321,6 @@ export const Dashboard: React.FC = () => {
   const [activeTab, setActiveTab] = useState('overview');
   const REPORTS_PAGE_SIZE = 50;
   const [reports, setReports] = useState<any[]>([]);
-  const [reportFetchLimit, setReportFetchLimit] = useState(400);
   const [reportPage, setReportPage] = useState(1);
   const [folderReportPage, setFolderReportPage] = useState(1);
   const [liveOverviewPage, setLiveOverviewPage] = useState(1);
@@ -1302,7 +1323,7 @@ export const Dashboard: React.FC = () => {
       const uid = hotel.uid || hotel.id;
       const hotelReports = (reportsByUid.get(uid) || [])
         .slice()
-        .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+        .sort((a, b) => compareReportsChronological(a, b, 'desc'));
 
       let todayCount = 0;
       let earliestMs = Infinity;
@@ -1627,11 +1648,7 @@ export const Dashboard: React.FC = () => {
         where('receptionistUid', '==', user?.uid)
       );
     } else if (profile.role === 'regional_police') {
-      reportsQuery = query(
-        collection(db, 'reports'),
-        orderBy('createdAt', 'desc'),
-        limit(reportFetchLimit)
-      );
+      reportsQuery = collection(db, 'reports');
     } else {
       // Zone/City/Wereda/Kebele Police - query by primary single-field scope to avoid composite index issues,
       // then enforce exact hierarchical address match (including wereda & kebele) on snapshot.
@@ -1694,9 +1711,9 @@ export const Dashboard: React.FC = () => {
             doesAddressMatchJurisdiction(r.hotelAddress, profile.role, profile.policeJurisdiction)
           );
 
-      // Sort client-side to avoid composite index requirement
-      const sortedData = scopedData.sort((a: any, b: any) => 
-        new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+      // Sort client-side in deterministic chronological sequence
+      const sortedData = scopedData.sort((a: any, b: any) =>
+        compareReportsChronological(a, b, 'desc')
       );
 
       // Detect newly registered guest entries in real-time
@@ -2061,7 +2078,7 @@ export const Dashboard: React.FC = () => {
         clearTimeout(msgToastTimerRef.current);
       }
     };
-  }, [profile, user, reportFetchLimit]);
+  }, [profile, user]);
 
   const handleSendDirectMessage = async (recipient: MessagingContact, body: string) => {
     if (!user || !profile || !myCommUid) {
@@ -4042,6 +4059,7 @@ export const Dashboard: React.FC = () => {
                 <table className="w-full text-left border-collapse min-w-[820px]">
                   <thead>
                     <tr className="bg-slate-950 text-slate-200 text-xs font-extrabold uppercase tracking-wider">
+                      <th className="px-4 py-4 w-12">#</th>
                       <th className="px-6 py-4">Guest / እንግዳ</th>
                       <th className="px-6 py-4">Hotel & Room / ሆቴል እና ክፍል</th>
                       <th className="px-6 py-4">Date & Time / ቀን እና ሰዓት</th>
@@ -4050,7 +4068,8 @@ export const Dashboard: React.FC = () => {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 text-sm">
-                    {visibleLiveReports.map((report) => {
+                    {visibleLiveReports.map((report, index) => {
+                      const rowNumber = (showAllLiveRows ? liveStartIdx : 0) + index + 1;
                       const stay = getGuestStayInfo(report);
                       const isUnreadPolice = profile?.role !== 'receptionist' && !report.isReadByPolice;
                       const isBusy = updatingStayId === report.id;
@@ -4069,6 +4088,9 @@ export const Dashboard: React.FC = () => {
                               : "hover:bg-amber-50/35"
                           )}
                         >
+                          <td className="px-4 py-4 text-xs font-bold text-slate-400 tabular-nums">
+                            {rowNumber}
+                          </td>
                           <td className="px-6 py-4">
                             <div className="flex items-center">
                               <div className={cn(
@@ -4862,7 +4884,7 @@ export const Dashboard: React.FC = () => {
         ? complianceEntry.hotelReports
         : reports
             .filter((r) => r.receptionistUid === folderUid)
-            .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+            .sort((a, b) => compareReportsChronological(a, b, 'desc'));
 
       const dailyLog = complianceEntry?.dailyLog || [];
       const todayCount = complianceEntry?.todayCount || 0;
@@ -6152,11 +6174,7 @@ export const Dashboard: React.FC = () => {
 
         return true;
       })
-      .sort((a, b) => {
-        const ta = new Date(a.createdAt || 0).getTime();
-        const tb = new Date(b.createdAt || 0).getTime();
-        return reportSortOrder === 'desc' ? tb - ta : ta - tb;
-      });
+      .sort((a, b) => compareReportsChronological(a, b, reportSortOrder));
 
     const hasActiveReportFilters =
       Boolean(reportSearchQuery.trim()) ||
@@ -6476,34 +6494,44 @@ export const Dashboard: React.FC = () => {
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-100">
-            <span className="text-[11px] font-bold text-slate-500 mr-1">መገኘት / Presence:</span>
-            {(
-              [
-                { id: 'all', label: `ሁሉም (${reports.length})` },
-                { id: 'present', label: `ሆቴሉ ውስጥ ያሉ (${guestPresenceSummary.presentCount})` },
-                { id: 'overdue', label: `ቀኑ ያለፈባቸው (${guestPresenceSummary.overdueCount})` },
-                { id: 'left', label: `የወጡ / የሌሉ (${guestPresenceSummary.leftCount})` },
-              ] as const
-            ).map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setReportPresenceFilter(item.id)}
-                className={cn(
-                  'px-2.5 py-1 rounded-lg text-[11px] font-bold border transition cursor-pointer tabular-nums',
-                  reportPresenceFilter === item.id
-                    ? item.id === 'overdue'
-                      ? 'bg-rose-600 text-white border-rose-600'
-                      : item.id === 'present'
-                        ? 'bg-emerald-600 text-white border-emerald-600'
-                        : 'bg-slate-900 text-white border-slate-900'
-                    : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
-                )}
-              >
-                {item.label}
-              </button>
-            ))}
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] font-bold text-slate-500 mr-1">መገኘት / Presence:</span>
+              {(
+                [
+                  { id: 'all', label: `ሁሉም (${reports.length})` },
+                  { id: 'present', label: `ሆቴሉ ውስጥ ያሉ (${guestPresenceSummary.presentCount})` },
+                  { id: 'overdue', label: `ቀኑ ያለፈባቸው (${guestPresenceSummary.overdueCount})` },
+                  { id: 'left', label: `የወጡ / የሌሉ (${guestPresenceSummary.leftCount})` },
+                ] as const
+              ).map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setReportPresenceFilter(item.id)}
+                  className={cn(
+                    'px-2.5 py-1 rounded-lg text-[11px] font-bold border transition cursor-pointer tabular-nums',
+                    reportPresenceFilter === item.id
+                      ? item.id === 'overdue'
+                        ? 'bg-rose-600 text-white border-rose-600'
+                        : item.id === 'present'
+                          ? 'bg-emerald-600 text-white border-emerald-600'
+                          : 'bg-slate-900 text-white border-slate-900'
+                      : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                  )}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={() => setReportSortOrder((prev) => (prev === 'desc' ? 'asc' : 'desc'))}
+              className="px-2.5 py-1 rounded-lg text-[11px] font-bold border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 transition cursor-pointer whitespace-nowrap"
+              title="የሚገቡትን ሪፖርቶች ቅደም ተከተል ቀይር / Toggle chronological order"
+            >
+              ቅደም ተከተል: {reportSortOrder === 'desc' ? 'አዲስ መጀመሪያ ↓' : 'ከመጀመሪያው ጀምሮ ↑'}
+            </button>
           </div>
         </div>
 
@@ -6694,16 +6722,6 @@ export const Dashboard: React.FC = () => {
             totalItems: filteredReports.length,
             onPageChange: setReportPage,
             scrollTargetRef: reportsTableTopRef,
-            extraAction:
-              profile?.role === 'regional_police' && reports.length >= reportFetchLimit ? (
-                <button
-                  type="button"
-                  onClick={() => setReportFetchLimit((prev) => prev + 250)}
-                  className="ml-1 px-3 py-1.5 rounded-lg bg-amber-50 hover:bg-amber-100 border border-amber-300 text-xs font-bold text-amber-900 transition cursor-pointer"
-                >
-                  ተጨማሪ ሪፖርቶች ጫን / Load Older
-                </button>
-              ) : null,
           })}
         </div>
       </div>
