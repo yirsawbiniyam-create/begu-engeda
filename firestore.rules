@@ -389,7 +389,7 @@ service cloud.firestore {
                     isValidDirectMessage(request.resource.data) &&
                     request.resource.data.isRead == false &&
                     !('readAt' in request.resource.data) && (
-                      (isRegionalPolice() && request.resource.data.senderUid == 'regional_admin_desk') ||
+                      (isRegionalPolice() && request.resource.data.senderUid in ['regional_admin_desk', request.auth.uid]) ||
                       (!isRegionalPolice() && request.resource.data.senderUid == request.auth.uid)
                     );
 
@@ -397,8 +397,8 @@ service cloud.firestore {
                     isValidDirectMessage(request.resource.data) &&
                     request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isRead', 'readAt']) &&
                     request.resource.data.isRead == true && (
-                      (isRegionalPolice() && resource.data.recipientUid == 'regional_admin_desk') ||
-                      (!isRegionalPolice() && resource.data.recipientUid == request.auth.uid)
+                      resource.data.recipientUid == request.auth.uid ||
+                      (isRegionalPolice() && resource.data.recipientUid == 'regional_admin_desk')
                     );
 
       allow delete: if isValidId(messageId) && isAuthenticated() && (

@@ -9,6 +9,7 @@ import {
   Trash2,
   Clock,
   Shield,
+  ShieldCheck,
   Building2,
   Users,
   ArrowLeft,
@@ -16,14 +17,13 @@ import {
   Plus,
   PauseCircle,
   PlayCircle,
-  Lock,
+  MessagesSquare,
   Loader2,
   Calendar,
   X,
 } from 'lucide-react';
 import { addDays, format } from 'date-fns';
 import { cn } from '../lib/utils';
-import { formatAddressSummary } from '../lib/locations';
 
 export const ADMIN_DESK_UID = 'regional_admin_desk';
 
@@ -101,7 +101,7 @@ interface MessagingCenterProps {
   ) => Promise<void>;
   onDeleteAnnouncement: (announcementId: string) => Promise<void>;
   onAcknowledgeAnnouncement: (announcement: AnnouncementRecord) => void;
-  formatAddress: (addr: any) => string;
+  commsError?: string | null;
 }
 
 const getRoleBadgeLabel = (role: string) => {
@@ -179,6 +179,7 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
   onUpdateAnnouncementDuration,
   onDeleteAnnouncement,
   onAcknowledgeAnnouncement,
+  commsError,
 }) => {
   const [subTab, setSubTab] = useState<'private' | 'announcements'>(initialSubTab);
   const [contactSearch, setContactSearch] = useState('');
@@ -219,6 +220,7 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
   const [busyAnnId, setBusyAnnId] = useState<string | null>(null);
 
   const threadEndRef = useRef<HTMLDivElement | null>(null);
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
 
   useEffect(() => {
     setSubTab(initialSubTab);
@@ -329,18 +331,27 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
       });
   }, [allContacts, contactSearch, contactCategoryFilter, peerStats]);
 
-  // Auto-select first contact on desktop when entering Private Chat if none is selected
+  // Auto-select Admin desk for users (so they can ask questions right away) or first contact on desktop for Admin
   useEffect(() => {
-    if (
-      subTab === 'private' &&
-      !selectedPeerUid &&
-      allContacts.length > 0 &&
-      typeof window !== 'undefined' &&
-      window.innerWidth >= 768
-    ) {
+    if (subTab !== 'private' || selectedPeerUid || allContacts.length === 0) return;
+    if (!isRegionalAdmin) {
+      const adminPeer = allContacts.find((c) => c.uid === ADMIN_DESK_UID);
+      if (adminPeer) {
+        onSelectPeerUid(adminPeer.uid);
+        return;
+      }
+    }
+    if (typeof window !== 'undefined' && window.innerWidth >= 768) {
       onSelectPeerUid(sortedFilteredContacts[0]?.uid || allContacts[0].uid);
     }
-  }, [subTab, selectedPeerUid, allContacts, sortedFilteredContacts, onSelectPeerUid]);
+  }, [
+    subTab,
+    selectedPeerUid,
+    allContacts,
+    sortedFilteredContacts,
+    isRegionalAdmin,
+    onSelectPeerUid,
+  ]);
 
   const selectedContact = useMemo(
     () => allContacts.find((c) => c.uid === selectedPeerUid) || null,
@@ -380,6 +391,16 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
       threadEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
     }
   }, [subTab, selectedPeerUid, activeThreadMessages.length]);
+
+  // Focus composer when switching to a peer on desktop or clicking Reply
+  useEffect(() => {
+    if (subTab === 'private' && selectedPeerUid) {
+      const t = setTimeout(() => {
+        composerRef.current?.focus({ preventScroll: true });
+      }, 60);
+      return () => clearTimeout(t);
+    }
+  }, [subTab, selectedPeerUid]);
 
   const handleSendMessageSubmit = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
@@ -505,8 +526,30 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
     });
   }, [announcements, activeAnnouncements, isRegionalAdmin, annListFilter]);
 
+  const quickTemplates = useMemo(() => {
+    if (isRegionalAdmin) {
+      return [
+        'ጥያቄዎ ደርሶናል፤ መፍትሔ እየሰጠን ነው።',
+        'እባክዎ ዝርዝር መረጃውን (ስም እና ስልክ) ይላኩልን።',
+        'ችግሩ ተስተካክሏል፤ አሁን እንደገና መሞከር ይችላሉ።',
+      ];
+    }
+    return [
+      'ሰላም አድሚን፣ ስለ እንግዳ አመዘጋገብ ጥያቄ አለኝ።',
+      'የአካውንት ወይም የይለፍ ቃል እርዳታ እፈልጋለሁ።',
+      'አስቸኳይ ጉዳይ ስላለ እባክዎ መልስ ይስጡን።',
+    ];
+  }, [isRegionalAdmin]);
+
   return (
     <div className="space-y-4">
+      {commsError && (
+        <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+          <span>{commsError}</span>
+        </div>
+      )}
+
       {/* Top Bar */}
       <div className="bg-white rounded-2xl border border-slate-200/90 p-3.5 sm:p-4 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
@@ -516,8 +559,8 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
           </h3>
           <p className="text-[11px] text-slate-500 mt-0.5">
             {isRegionalAdmin
-              ? 'ለአልጋ ቤቶች፣ ለፖሊሶች ወይም ለሁሉም የግል መልዕክት እና በቀን የተገደበ ማስታወቂያ ይላኩ'
-              : 'ከክልል ፖሊስ አድሚን እና ከአካባቢዎ አካላት ጋር በግል ይነጋገሩ፤ የጋራ ማስታወቂያዎችን ይከታተሉ'}
+              ? 'ለአልጋ ቤቶች፣ ለፖሊሶች ወይም ለሁሉም መልዕክት ይጻፉ፤ ለጥያቄዎች መልስ ይስጡ እንዲሁም ማስታወቂያ ያውጡ'
+              : 'ለክልል ፖሊስ አድሚን ወይም ለአካባቢዎ ፖሊሶች ጥያቄና መልዕክት ይጻፉ፤ ማስታወቂያዎችን ይከታተሉ'}
           </p>
         </div>
 
@@ -533,8 +576,8 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
                 : 'text-slate-600 hover:text-slate-900'
             )}
           >
-            <Lock className="w-3.5 h-3.5 text-amber-400" />
-            <span>የግል ውይይት / Private Chat</span>
+            <MessagesSquare className="w-3.5 h-3.5 text-amber-400" />
+            <span>መልዕክትና ጥያቄ / Chat</span>
             {totalUnreadDmCount > 0 && (
               <span className="px-1.5 py-0.5 rounded-full bg-rose-600 text-white text-[10px] font-black tabular-nums">
                 {totalUnreadDmCount}
@@ -572,19 +615,19 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
       </div>
 
       {subTab === 'private' ? (
-        <div className="bg-white rounded-2xl border border-slate-200/90 shadow-xs overflow-hidden grid grid-cols-1 md:grid-cols-[320px_1fr] min-h-[540px] max-h-[75dvh]">
+        <div className="bg-white rounded-2xl border border-slate-200/90 shadow-xs overflow-hidden grid grid-cols-1 md:grid-cols-[320px_1fr] grid-rows-[minmax(0,1fr)] h-[calc(100dvh-235px)] min-h-[460px] max-h-[680px]">
           {/* Left: Private Contact List */}
           <div
             className={cn(
-              'border-r border-slate-200 flex flex-col bg-slate-50/50 min-h-0',
+              'border-r border-slate-200 flex flex-col bg-slate-50/50 h-full min-h-0 overflow-hidden',
               selectedPeerUid ? 'hidden md:flex' : 'flex'
             )}
           >
-            <div className="p-3 border-b border-slate-200/80 space-y-2.5 bg-white">
+            <div className="p-3 border-b border-slate-200/80 space-y-2.5 bg-white shrink-0">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-extrabold text-slate-800 flex items-center gap-1.5">
-                  <Lock className="w-3.5 h-3.5 text-emerald-600" />
-                  የግል ውይይቶች ({allContacts.length})
+                  <MessagesSquare className="w-3.5 h-3.5 text-emerald-600" />
+                  የመልዕክት ተጠቃሚዎች ({allContacts.length})
                 </span>
                 {isRegionalAdmin && onSendBulkDirectMessage && (
                   <button
@@ -735,7 +778,7 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
           {/* Right: Active 1-on-1 Chat Thread */}
           <div
             className={cn(
-              'flex flex-col min-h-0 bg-slate-50/30',
+              'flex flex-col h-full min-h-0 overflow-hidden bg-slate-50/30',
               !selectedPeerUid ? 'hidden md:flex' : 'flex'
             )}
           >
@@ -746,10 +789,10 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
                 </div>
                 <div>
                   <h4 className="text-sm font-extrabold text-slate-800">
-                    የግል ውይይት ለመጀመር ከግራ በኩል ተጠቃሚ ይምረጡ
+                    ውይይት ለመጀመር ከግራ በኩል ተጠቃሚ ይምረጡ
                   </h4>
                   <p className="text-xs text-slate-500 mt-1 max-w-md">
-                    Select a hotel, police officer, or regional admin to open a strictly private 1-on-1 conversation.
+                    መልዕክት ለመላክ ወይም ለጥያቄዎች መልስ ለመስጠት ከግራ በኩል አልጋ ቤት ወይም ፖሊስ ይምረጡ።
                   </p>
                 </div>
               </div>
@@ -761,10 +804,11 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
                     <button
                       type="button"
                       onClick={() => onSelectPeerUid(null)}
-                      className="md:hidden p-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 shrink-0 cursor-pointer"
-                      title="ተመለስ / Back to contacts"
+                      className="md:hidden px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-bold inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                      title="ተጠቃሚዎች / Back to contacts"
                     >
-                      <ArrowLeft className="w-4 h-4" />
+                      <ArrowLeft className="w-3.5 h-3.5" />
+                      <span>ዝርዝር</span>
                     </button>
                     <div
                       className={cn(
@@ -795,21 +839,23 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
                     </div>
                   </div>
                   <span className="hidden sm:inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-50 border border-emerald-200 text-[10px] font-bold text-emerald-800 shrink-0">
-                    <Lock className="w-3 h-3" />
-                    በውስጥ ለብቻ የተጠበቀ / Private 1-on-1
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                    ቀጥታ ውይይት / Direct Chat
                   </span>
                 </div>
 
                 {/* Messages Scroll Area */}
-                <div className="flex-1 overflow-y-auto p-3 sm:p-5 space-y-3">
+                <div className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-5 space-y-3">
                   {activeThreadMessages.length === 0 ? (
                     <div className="h-full flex flex-col items-center justify-center text-center p-6 text-slate-400">
-                      <Lock className="w-8 h-8 text-slate-300 mb-2" />
-                      <p className="text-xs font-semibold text-slate-600">
-                        ገና መልዕክት አልተላላከም / No messages yet
+                      <MessageSquare className="w-9 h-9 text-amber-400/70 mb-2" />
+                      <p className="text-xs font-bold text-slate-700">
+                        {isRegionalAdmin
+                          ? `ለ ${selectedContact.name} መልዕክት ይጻፉ`
+                          : `ለ ${selectedContact.name} ጥያቄ ወይም መልዕክት ይጻፉ`}
                       </p>
-                      <p className="text-[11px] text-slate-400 mt-1">
-                        ከታች መልዕክት ጽፈው በቀጥታ ከ {selectedContact.name} ጋር ይነጋገሩ።
+                      <p className="text-[11px] text-slate-500 mt-1">
+                        ከታች ባለው መጻፊያ ሳጥን ውስጥ መልዕክትዎን ጽፈው «ላክ» የሚለውን ይጫኑ።
                       </p>
                     </div>
                   ) : (
@@ -912,6 +958,26 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
                   </div>
                 )}
 
+                {/* Quick Question / Quick Reply Chips */}
+                <div className="px-3 pt-2 pb-1 bg-white border-t border-slate-100 flex items-center gap-1.5 overflow-x-auto shrink-0">
+                  <span className="text-[10px] font-bold text-slate-400 shrink-0">
+                    {isRegionalAdmin ? 'ፈጣን መልስ:' : 'ፈጣን ጥያቄ:'}
+                  </span>
+                  {quickTemplates.map((tpl) => (
+                    <button
+                      key={tpl}
+                      type="button"
+                      onClick={() => {
+                        setDraftMessage(tpl);
+                        composerRef.current?.focus();
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-amber-50 hover:text-amber-900 border border-slate-200/80 text-[10px] font-semibold text-slate-700 whitespace-nowrap shrink-0 transition cursor-pointer"
+                    >
+                      {tpl}
+                    </button>
+                  ))}
+                </div>
+
                 {/* Composer */}
                 <form
                   onSubmit={handleSendMessageSubmit}
@@ -919,6 +985,7 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
                 >
                   <div className="flex-1">
                     <textarea
+                      ref={composerRef}
                       rows={2}
                       maxLength={2000}
                       value={draftMessage}
@@ -929,8 +996,8 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
                           handleSendMessageSubmit();
                         }
                       }}
-                      placeholder={`ለ ${selectedContact.name} መልዕክት ይጻፉ... (Enter ለመላክ)`}
-                      className="w-full px-3.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs sm:text-sm outline-none focus:ring-2 focus:ring-amber-500 focus:bg-white resize-none"
+                      placeholder={`ለ ${selectedContact.name} መልዕክት ወይም ጥያቄ እዚህ ይጻፉ... (Enter ለመላክ)`}
+                      className="w-full px-3.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs sm:text-sm text-slate-900 outline-none focus:ring-2 focus:ring-amber-500 focus:bg-white resize-none"
                     />
                   </div>
                   <button
@@ -1541,5 +1608,3 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
     </div>
   );
 };
-
-export const formatAddressOrFallback = (addr: any) => formatAddressSummary(addr);

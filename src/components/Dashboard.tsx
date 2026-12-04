@@ -409,6 +409,7 @@ export const Dashboard: React.FC = () => {
   const [liveAlertReports, setLiveAlertReports] = useState<any[]>([]);
   const [directMessages, setDirectMessages] = useState<DirectMessageRecord[]>([]);
   const [announcements, setAnnouncements] = useState<AnnouncementRecord[]>([]);
+  const [commsError, setCommsError] = useState<string | null>(null);
   const [messagesSubTab, setMessagesSubTab] = useState<'private' | 'announcements'>('private');
   const [selectedMessagePeerUid, setSelectedMessagePeerUid] = useState<string | null>(null);
   const [realtimeMsgToast, setRealtimeMsgToast] = useState<DirectMessageRecord | null>(null);
@@ -1574,25 +1575,46 @@ export const Dashboard: React.FC = () => {
       return [adminContact, ...policeList];
     }
 
-    // Local Police: Regional Admin + Scoped Hotels within their jurisdiction
-    const hotelContacts: MessagingContact[] = scopedRegisteredHotels
-      .map((h) => ({
-        uid: h.uid || h.id,
+    // Local Police: Regional Admin + Scoped Hotels within their jurisdiction + fellow local police
+    const seenLocal = new Set<string>([ADMIN_DESK_UID, myCommUid]);
+    const hotelContacts: MessagingContact[] = [];
+    scopedRegisteredHotels.forEach((h) => {
+      const uid = h.uid || h.id;
+      if (!uid || seenLocal.has(uid)) return;
+      seenLocal.add(uid);
+      hotelContacts.push({
+        uid,
         name: h.hotelName || h.fullName || 'Hotel',
         subtitle: `${h.fullName ? `${h.fullName} · ` : ''}${formatAddressSummary(h.hotelAddress)}`,
         role: 'receptionist',
         category: 'hotel' as const,
         phoneNumber: h.phoneNumber || '',
-      }))
-      .filter((c) => Boolean(c.uid));
+      });
+    });
 
-    return [adminContact, ...hotelContacts];
+    const peerPoliceContacts: MessagingContact[] = [];
+    policeContacts.forEach((c) => {
+      const uid = c.uid || c.id;
+      if (!uid || seenLocal.has(uid)) return;
+      seenLocal.add(uid);
+      peerPoliceContacts.push({
+        uid,
+        name: c.fullName || 'Police Officer',
+        subtitle: formatAddressSummary(c.policeJurisdiction),
+        role: c.role || 'police',
+        category: 'police' as const,
+        phoneNumber: c.phoneNumber || '',
+      });
+    });
+
+    return [adminContact, ...hotelContacts, ...peerPoliceContacts];
   }, [
     profile,
     allUsers,
     myCommUid,
     matchedReceptionistPolice,
     scopedRegisteredHotels,
+    policeContacts,
   ]);
 
   useEffect(() => {
@@ -1865,6 +1887,7 @@ export const Dashboard: React.FC = () => {
         dmQuery,
         { includeMetadataChanges: true },
         (snapshot) => {
+          setCommsError(null);
           const list: DirectMessageRecord[] = snapshot.docs
             .map((d) => ({
               id: d.id,
@@ -1904,79 +1927,124 @@ export const Dashboard: React.FC = () => {
         },
         (error) => {
           handleFirestoreError(error, OperationType.LIST, 'direct_messages');
+          setCommsError(
+            'የመልዕክት ሳጥኑን መጫን አልተቻለም፡ እባክዎ ገጹን ያድሱ ወይም እንደገና ይሞክሩ። / Unable to load messages.'
+          );
         }
       );
     }
 
-    const annQuery =
-      profile.role === 'regional_police'
-        ? collection(db, 'announcements')
-        : profile.role === 'receptionist'
-          ? query(
-              collection(db, 'announcements'),
-              where('targetAudience', 'in', ['all', 'hotels'])
-            )
-          : query(
-              collection(db, 'announcements'),
-              where('targetAudience', 'in', ['all', 'police'])
-            );
+    const handleMergedAnnouncements = (list: AnnouncementRecord[]) => {
+      const sorted = [...list].sort(
+        (a, b) =>
+          new Date(b.createdAt || 0).getTime() -
+          new Date(a.createdAt || 0).getTime()
+      );
+      const nowMs = Date.now();
+      const activeTokens = sorted
+        .filter((a) => {
+          const expMs = new Date(a.expiresAt).getTime();
+          return a.isActive && !Number.isNaN(expMs) && expMs > nowMs;
+        })
+        .map((a) => `${a.id}:${a.updatedAt || a.createdAt}`);
 
-    const unsubAnnouncements = onSnapshot(
-      annQuery,
-      (snapshot) => {
-        const list: AnnouncementRecord[] = snapshot.docs
-          .map((d) => ({
+      if (profile.role !== 'regional_police') {
+        let storedAck: Record<string, string> = {};
+        try {
+          const raw = window.localStorage.getItem(`begu_ack_ann_${activeCommUid}`);
+          storedAck = raw ? JSON.parse(raw) : {};
+        } catch {
+          storedAck = {};
+        }
+        const hasUnackedActive = sorted.some((a) => {
+          const expMs = new Date(a.expiresAt).getTime();
+          if (!a.isActive || Number.isNaN(expMs) || expMs <= nowMs) return false;
+          return storedAck[a.id] !== (a.updatedAt || a.createdAt);
+        });
+        const hasNewRealtimeAnn =
+          !isFirstAnnLoadRef.current &&
+          activeTokens.some((t) => !seenAnnTokensRef.current.has(t));
+
+        if ((isFirstAnnLoadRef.current && hasUnackedActive) || hasNewRealtimeAnn) {
+          if (hasNewRealtimeAnn) {
+            playAlertChime();
+            setBannerAnnouncementDismissed(false);
+          }
+          setShowAnnouncementPopup(true);
+        }
+      }
+
+      seenAnnTokensRef.current = new Set(activeTokens);
+      isFirstAnnLoadRef.current = false;
+      setAnnouncements(sorted);
+    };
+
+    let unsubAnnouncements = () => {};
+    if (profile.role === 'regional_police') {
+      unsubAnnouncements = onSnapshot(
+        collection(db, 'announcements'),
+        (snapshot) => {
+          const list: AnnouncementRecord[] = snapshot.docs.map((d) => ({
             id: d.id,
             ...(d.data() as any),
-          }))
-          .sort(
-            (a, b) =>
-              new Date(b.createdAt || 0).getTime() -
-              new Date(a.createdAt || 0).getTime()
-          );
-
-        const nowMs = Date.now();
-        const activeTokens = list
-          .filter((a) => {
-            const expMs = new Date(a.expiresAt).getTime();
-            return a.isActive && !Number.isNaN(expMs) && expMs > nowMs;
-          })
-          .map((a) => `${a.id}:${a.updatedAt || a.createdAt}`);
-
-        if (profile.role !== 'regional_police') {
-          let storedAck: Record<string, string> = {};
-          try {
-            const raw = window.localStorage.getItem(`begu_ack_ann_${activeCommUid}`);
-            storedAck = raw ? JSON.parse(raw) : {};
-          } catch {
-            storedAck = {};
-          }
-          const hasUnackedActive = list.some((a) => {
-            const expMs = new Date(a.expiresAt).getTime();
-            if (!a.isActive || Number.isNaN(expMs) || expMs <= nowMs) return false;
-            return storedAck[a.id] !== (a.updatedAt || a.createdAt);
-          });
-          const hasNewRealtimeAnn =
-            !isFirstAnnLoadRef.current &&
-            activeTokens.some((t) => !seenAnnTokensRef.current.has(t));
-
-          if ((isFirstAnnLoadRef.current && hasUnackedActive) || hasNewRealtimeAnn) {
-            if (hasNewRealtimeAnn) {
-              playAlertChime();
-              setBannerAnnouncementDismissed(false);
-            }
-            setShowAnnouncementPopup(true);
-          }
+          }));
+          handleMergedAnnouncements(list);
+        },
+        (error) => {
+          handleFirestoreError(error, OperationType.LIST, 'announcements');
         }
+      );
+    } else {
+      const annBuckets: {
+        all: AnnouncementRecord[];
+        targeted: AnnouncementRecord[];
+      } = { all: [], targeted: [] };
 
-        seenAnnTokensRef.current = new Set(activeTokens);
-        isFirstAnnLoadRef.current = false;
-        setAnnouncements(list);
-      },
-      (error) => {
-        handleFirestoreError(error, OperationType.LIST, 'announcements');
-      }
-    );
+      const emitMerged = () => {
+        const map = new Map<string, AnnouncementRecord>();
+        [...annBuckets.all, ...annBuckets.targeted].forEach((item) => {
+          map.set(item.id, item);
+        });
+        handleMergedAnnouncements(Array.from(map.values()));
+      };
+
+      const unsubAllAnn = onSnapshot(
+        query(collection(db, 'announcements'), where('targetAudience', '==', 'all')),
+        (snapshot) => {
+          annBuckets.all = snapshot.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as any),
+          }));
+          emitMerged();
+        },
+        (error) => {
+          handleFirestoreError(error, OperationType.LIST, 'announcements/all');
+        }
+      );
+
+      const roleAudience = profile.role === 'receptionist' ? 'hotels' : 'police';
+      const unsubRoleAnn = onSnapshot(
+        query(
+          collection(db, 'announcements'),
+          where('targetAudience', '==', roleAudience)
+        ),
+        (snapshot) => {
+          annBuckets.targeted = snapshot.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as any),
+          }));
+          emitMerged();
+        },
+        (error) => {
+          handleFirestoreError(error, OperationType.LIST, `announcements/${roleAudience}`);
+        }
+      );
+
+      unsubAnnouncements = () => {
+        unsubAllAnn();
+        unsubRoleAnn();
+      };
+    }
 
     return () => {
       unsubReports();
@@ -2001,24 +2069,25 @@ export const Dashboard: React.FC = () => {
     }
     const cleanBody = body.trim().slice(0, 2000);
     if (!cleanBody || recipient.uid === myCommUid) return;
-    const senderDisplayName = (
+    const rawSenderName =
       profile.role === 'regional_police'
         ? 'የክልል ፖሊስ አድሚን / Regional Admin'
         : profile.role === 'receptionist'
           ? profile.hotelName || profile.fullName || 'Hotel Reception'
-          : profile.fullName || 'Police Officer'
-    )
-      .trim()
-      .slice(0, 100);
+          : profile.fullName || 'Police Officer';
+    const senderDisplayName = (String(rawSenderName).trim() || 'User').slice(0, 100);
+    const recipientDisplayName = (String(recipient.name || '').trim() || 'User').slice(0, 100);
+    const senderRoleStr = (String(profile.role || '').trim() || 'user').slice(0, 40);
+    const recipientRoleStr = (String(recipient.role || '').trim() || 'user').slice(0, 40);
     const nowIso = new Date().toISOString();
     try {
       await addDoc(collection(db, 'direct_messages'), {
         senderUid: myCommUid,
         senderName: senderDisplayName,
-        senderRole: String(profile.role || 'user').slice(0, 40),
+        senderRole: senderRoleStr,
         recipientUid: recipient.uid.slice(0, 128),
-        recipientName: (recipient.name || 'User').trim().slice(0, 100),
-        recipientRole: String(recipient.role || 'user').slice(0, 40),
+        recipientName: recipientDisplayName,
+        recipientRole: recipientRoleStr,
         participants: [myCommUid, recipient.uid],
         body: cleanBody,
         isRead: false,
@@ -2055,8 +2124,8 @@ export const Dashboard: React.FC = () => {
           senderName,
           senderRole: 'regional_police',
           recipientUid: recipient.uid.slice(0, 128),
-          recipientName: (recipient.name || 'User').trim().slice(0, 100),
-          recipientRole: String(recipient.role || 'user').slice(0, 40),
+          recipientName: (String(recipient.name || '').trim() || 'User').slice(0, 100),
+          recipientRole: (String(recipient.role || '').trim() || 'user').slice(0, 40),
           participants: [ADMIN_DESK_UID, recipient.uid],
           body: cleanBody,
           isRead: false,
@@ -4571,26 +4640,41 @@ export const Dashboard: React.FC = () => {
                       </div>
 
                       {/* Action buttons */}
-                      <div className="flex items-center space-x-2 pt-1">
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
                         <button
                           onClick={() => openHotelCredentialsModal(u, false)}
-                          className="flex-1 py-1.5 px-3 bg-white hover:bg-amber-50 border border-slate-200 hover:border-amber-300 text-slate-700 hover:text-amber-800 rounded-lg text-xs font-bold transition flex items-center justify-center shadow-sm"
+                          className="flex-1 py-1.5 px-3 bg-white hover:bg-amber-50 border border-slate-200 hover:border-amber-300 text-slate-700 hover:text-amber-800 rounded-lg text-xs font-bold transition flex items-center justify-center shadow-sm cursor-pointer"
                         >
                           <Key className="w-3.5 h-3.5 mr-1.5 text-amber-600" />
                           መረጃና የይለፍ ቃል እይ
                         </button>
+                        {!u.isPreRegistered && (u.uid || u.id) && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedMessagePeerUid(u.uid || u.id);
+                              setMessagesSubTab('private');
+                              selectTab('messages');
+                            }}
+                            className="py-1.5 px-3 rounded-lg text-xs font-bold bg-amber-600 hover:bg-amber-700 text-white transition flex items-center shadow-sm cursor-pointer"
+                            title="በቀጥታ መልዕክት ላክ / Open Chat"
+                          >
+                            <MessageSquare className="w-3.5 h-3.5 mr-1" />
+                            መልዕክት
+                          </button>
+                        )}
                         <button
                           onClick={() => handleCopyFormattedMessage(u, u.id)}
                           className={cn(
-                            "py-1.5 px-3 rounded-lg text-xs font-bold transition flex items-center shadow-sm border",
+                            "py-1.5 px-3 rounded-lg text-xs font-bold transition flex items-center shadow-sm border cursor-pointer",
                             isMsgCopied 
                               ? "bg-green-50 border-green-300 text-green-700" 
                               : "bg-slate-100 hover:bg-slate-200 border-slate-200 text-slate-700"
                           )}
                           title="Copy Full Login Info to Send / ሙሉ መረጃ ኮፒ"
                         >
-                          {isMsgCopied ? <Check className="w-3.5 h-3.5 mr-1" /> : <Send className="w-3.5 h-3.5 mr-1 text-slate-500" />}
-                          {isMsgCopied ? "ተገልብጧል" : "መልዕክት ላክ"}
+                          {isMsgCopied ? <Check className="w-3.5 h-3.5 mr-1" /> : <Copy className="w-3.5 h-3.5 mr-1 text-slate-500" />}
+                          {isMsgCopied ? "ተገልብጧል" : "መረጃ ኮፒ"}
                         </button>
                       </div>
                     </div>
@@ -4689,26 +4773,41 @@ export const Dashboard: React.FC = () => {
                       </div>
 
                       {/* Action buttons */}
-                      <div className="flex items-center space-x-2 pt-1">
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
                         <button
                           onClick={() => openHotelCredentialsModal(u, false)}
-                          className="flex-1 py-1.5 px-3 bg-white hover:bg-amber-50 border border-slate-200 hover:border-amber-300 text-slate-700 hover:text-amber-800 rounded-lg text-xs font-bold transition flex items-center justify-center shadow-sm"
+                          className="flex-1 py-1.5 px-3 bg-white hover:bg-amber-50 border border-slate-200 hover:border-amber-300 text-slate-700 hover:text-amber-800 rounded-lg text-xs font-bold transition flex items-center justify-center shadow-sm cursor-pointer"
                         >
                           <Key className="w-3.5 h-3.5 mr-1.5 text-amber-600" />
                           መረጃና የይለፍ ቃል እይ
                         </button>
+                        {!u.isPreRegistered && (u.uid || u.id) && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedMessagePeerUid(u.uid || u.id);
+                              setMessagesSubTab('private');
+                              selectTab('messages');
+                            }}
+                            className="py-1.5 px-3 rounded-lg text-xs font-bold bg-amber-600 hover:bg-amber-700 text-white transition flex items-center shadow-sm cursor-pointer"
+                            title="በቀጥታ መልዕክት ላክ / Open Chat"
+                          >
+                            <MessageSquare className="w-3.5 h-3.5 mr-1" />
+                            መልዕክት
+                          </button>
+                        )}
                         <button
                           onClick={() => handleCopyFormattedMessage(u, u.id)}
                           className={cn(
-                            "py-1.5 px-3 rounded-lg text-xs font-bold transition flex items-center shadow-sm border",
+                            "py-1.5 px-3 rounded-lg text-xs font-bold transition flex items-center shadow-sm border cursor-pointer",
                             isMsgCopied 
                               ? "bg-green-50 border-green-300 text-green-700" 
                               : "bg-slate-100 hover:bg-slate-200 border-slate-200 text-slate-700"
                           )}
                           title="Copy Full Login Info to Send / ሙሉ መረጃ ኮፒ"
                         >
-                          {isMsgCopied ? <Check className="w-3.5 h-3.5 mr-1" /> : <Send className="w-3.5 h-3.5 mr-1 text-slate-500" />}
-                          {isMsgCopied ? "ተገልብጧል" : "መልዕክት ላክ"}
+                          {isMsgCopied ? <Check className="w-3.5 h-3.5 mr-1" /> : <Copy className="w-3.5 h-3.5 mr-1 text-slate-500" />}
+                          {isMsgCopied ? "ተገልብጧል" : "መረጃ ኮፒ"}
                         </button>
                       </div>
                     </div>
@@ -8473,12 +8572,12 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
               <div className="mb-4 rounded-2xl border border-slate-300 bg-white p-3.5 sm:p-4 shadow-sm flex flex-wrap items-center justify-between gap-3 no-print">
                 <div className="flex items-center gap-3 min-w-0">
                   <div className="w-9 h-9 rounded-xl bg-slate-900 text-amber-400 flex items-center justify-center shrink-0 relative">
-                    <Lock className="w-4 h-4" />
+                    <MessageSquare className="w-4 h-4" />
                     <span className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-rose-600 animate-pulse" />
                   </div>
                   <div className="min-w-0">
                     <p className="text-xs sm:text-sm font-extrabold text-slate-900">
-                      ያልተነበቡ {unreadDirectMessages.length} የግል መልዕክት(ቶች) አሉዎት!
+                      ያልተነበቡ {unreadDirectMessages.length} መልዕክት(ቶች) / ጥያቄ(ዎች) አሉዎት!
                     </p>
                     <p className="text-xs text-slate-600 truncate">
                       ከ <span className="font-bold">{unreadDirectMessages[unreadDirectMessages.length - 1].senderName}</span>:{' '}
@@ -8667,7 +8766,7 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                 onUpdateAnnouncementDuration={handleUpdateAnnouncementDuration}
                 onDeleteAnnouncement={handleDeleteAnnouncement}
                 onAcknowledgeAnnouncement={acknowledgeAnnouncement}
-                formatAddress={formatAddressSummary}
+                commsError={commsError}
               />
             )}
             {activeTab === 'reports' && renderReports()}
