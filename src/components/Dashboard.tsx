@@ -56,7 +56,10 @@ import {
   Presentation,
   List,
   AlertTriangle,
-  ArrowLeft
+  ArrowLeft,
+  MessageSquare,
+  Megaphone,
+  Lock
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { 
@@ -101,6 +104,14 @@ import { useSystemConfig } from '../lib/useSystemConfig';
 import { cn, handleFirestoreError, OperationType, isSafeImageSrc, sanitizePhoneHref, playAlertChime } from '../lib/utils';
 import { AddressSelector } from './AddressSelector';
 import { DateRangePicker, DateRangeValue, DateRangePreset } from './DateRangePicker';
+import {
+  MessagingCenter,
+  ADMIN_DESK_UID,
+  MessagingContact,
+  DirectMessageRecord,
+  AnnouncementRecord,
+  getAnnouncementRemainingInfo,
+} from './MessagingCenter';
 import {
   REGION_NAME,
   StructuredAddress,
@@ -396,6 +407,21 @@ export const Dashboard: React.FC = () => {
   const toastTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const [realtimeToast, setRealtimeToast] = useState<{ report: any; count: number } | null>(null);
   const [liveAlertReports, setLiveAlertReports] = useState<any[]>([]);
+  const [directMessages, setDirectMessages] = useState<DirectMessageRecord[]>([]);
+  const [announcements, setAnnouncements] = useState<AnnouncementRecord[]>([]);
+  const [messagesSubTab, setMessagesSubTab] = useState<'private' | 'announcements'>('private');
+  const [selectedMessagePeerUid, setSelectedMessagePeerUid] = useState<string | null>(null);
+  const [realtimeMsgToast, setRealtimeMsgToast] = useState<DirectMessageRecord | null>(null);
+  const [showAnnouncementPopup, setShowAnnouncementPopup] = useState(false);
+  const [bannerAnnouncementDismissed, setBannerAnnouncementDismissed] = useState(false);
+  const [acknowledgedAnnouncements, setAcknowledgedAnnouncements] = useState<Record<string, string>>({});
+  const [nowTimestampMs, setNowTimestampMs] = useState(() => Date.now());
+  const seenDirectMsgIdsRef = React.useRef<Set<string>>(new Set());
+  const isFirstMsgLoadRef = React.useRef(true);
+  const seenAnnTokensRef = React.useRef<Set<string>>(new Set());
+  const isFirstAnnLoadRef = React.useRef(true);
+  const lastCommsUidRef = React.useRef<string | null>(null);
+  const msgToastTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const [showUserModal, setShowUserModal] = useState(false);
   const [userRegisterError, setUserRegisterError] = useState<string | null>(null);
   const [recentlyCreatedOfficer, setRecentlyCreatedOfficer] = useState<any | null>(null);
@@ -741,8 +767,10 @@ export const Dashboard: React.FC = () => {
 
   useEffect(() => {
     const syncDayKey = () => {
-      const next = format(new Date(), 'yyyy-MM-dd');
+      const now = new Date();
+      const next = format(now, 'yyyy-MM-dd');
       setCurrentDayKey((prev) => (prev === next ? prev : next));
+      setNowTimestampMs(now.getTime());
     };
     const interval = setInterval(syncDayKey, 60000);
     window.addEventListener('focus', syncDayKey);
@@ -1405,6 +1433,168 @@ export const Dashboard: React.FC = () => {
     };
   }, [reports]);
 
+  const myCommUid =
+    profile?.role === 'regional_police' ? ADMIN_DESK_UID : user?.uid || '';
+
+  useEffect(() => {
+    if (!myCommUid || typeof window === 'undefined') {
+      setAcknowledgedAnnouncements({});
+      return;
+    }
+    try {
+      const raw = window.localStorage.getItem(`begu_ack_ann_${myCommUid}`);
+      setAcknowledgedAnnouncements(raw ? JSON.parse(raw) : {});
+    } catch {
+      setAcknowledgedAnnouncements({});
+    }
+  }, [myCommUid]);
+
+  const acknowledgeAnnouncement = React.useCallback(
+    (ann: AnnouncementRecord) => {
+      if (!myCommUid) return;
+      const token = ann.updatedAt || ann.createdAt;
+      setAcknowledgedAnnouncements((prev) => {
+        const next = { ...prev, [ann.id]: token };
+        try {
+          window.localStorage.setItem(`begu_ack_ann_${myCommUid}`, JSON.stringify(next));
+        } catch {
+          // Ignore storage quota errors
+        }
+        return next;
+      });
+    },
+    [myCommUid]
+  );
+
+  const activeAnnouncements = React.useMemo(() => {
+    return announcements
+      .filter((a) => {
+        if (!a.isActive) return false;
+        const expMs = new Date(a.expiresAt).getTime();
+        if (Number.isNaN(expMs) || expMs <= nowTimestampMs) return false;
+        if (profile?.role === 'regional_police') return true;
+        if (a.targetAudience === 'all') return true;
+        if (a.targetAudience === 'hotels' && profile?.role === 'receptionist') return true;
+        if (
+          a.targetAudience === 'police' &&
+          profile?.role &&
+          profile.role !== 'receptionist'
+        ) {
+          return true;
+        }
+        return false;
+      })
+      .sort((a, b) => {
+        if (a.priority === 'urgent' && b.priority !== 'urgent') return -1;
+        if (b.priority === 'urgent' && a.priority !== 'urgent') return 1;
+        return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+      });
+  }, [announcements, nowTimestampMs, profile?.role]);
+
+  const unackActiveAnnouncements = React.useMemo(() => {
+    if (profile?.role === 'regional_police') return [];
+    return activeAnnouncements.filter((a) => {
+      const token = a.updatedAt || a.createdAt;
+      return acknowledgedAnnouncements[a.id] !== token;
+    });
+  }, [activeAnnouncements, acknowledgedAnnouncements, profile?.role]);
+
+  const unreadDirectMessages = React.useMemo(
+    () => directMessages.filter((m) => m.recipientUid === myCommUid && !m.isRead),
+    [directMessages, myCommUid]
+  );
+
+  const totalUnreadCommsCount =
+    unreadDirectMessages.length + unackActiveAnnouncements.length;
+
+  const messagingContacts = React.useMemo<MessagingContact[]>(() => {
+    if (!profile) return [];
+    if (profile.role === 'regional_police') {
+      const list: MessagingContact[] = [];
+      const seen = new Set<string>();
+      allUsers.forEach((u) => {
+        const uid = u.uid || u.id;
+        if (!uid || uid === myCommUid || seen.has(uid)) return;
+        if (u.role === 'receptionist') {
+          seen.add(uid);
+          list.push({
+            uid,
+            name: u.hotelName || u.fullName || 'Hotel',
+            subtitle: `${u.fullName ? `${u.fullName} · ` : ''}${formatAddressSummary(u.hotelAddress)}`,
+            role: 'receptionist',
+            category: 'hotel',
+            phoneNumber: u.phoneNumber || '',
+          });
+        } else if (
+          ['zone_police', 'city_police', 'wereda_police', 'kebele_police'].includes(u.role)
+        ) {
+          seen.add(uid);
+          list.push({
+            uid,
+            name: u.fullName || 'Police Officer',
+            subtitle: formatAddressSummary(u.policeJurisdiction),
+            role: u.role,
+            category: 'police',
+            phoneNumber: u.phoneNumber || '',
+          });
+        }
+      });
+      return list;
+    }
+
+    const adminContact: MessagingContact = {
+      uid: ADMIN_DESK_UID,
+      name: 'የክልል ፖሊስ አድሚን / Regional Admin',
+      subtitle: 'ቤንሻንጉል ጉሙዝ ክልል ፖሊስ ኮሚሽን',
+      role: 'regional_police',
+      category: 'admin',
+    };
+
+    if (profile.role === 'receptionist') {
+      const localPolice = [
+        ...matchedReceptionistPolice.kebele,
+        ...matchedReceptionistPolice.wereda,
+        ...matchedReceptionistPolice.cityOrZone,
+      ];
+      const seen = new Set<string>([ADMIN_DESK_UID]);
+      const policeList: MessagingContact[] = [];
+      localPolice.forEach((c) => {
+        const uid = c.uid || c.id;
+        if (!uid || seen.has(uid)) return;
+        seen.add(uid);
+        policeList.push({
+          uid,
+          name: c.fullName || 'Police Officer',
+          subtitle: formatAddressSummary(c.policeJurisdiction),
+          role: c.role,
+          category: 'police',
+          phoneNumber: c.phoneNumber || '',
+        });
+      });
+      return [adminContact, ...policeList];
+    }
+
+    // Local Police: Regional Admin + Scoped Hotels within their jurisdiction
+    const hotelContacts: MessagingContact[] = scopedRegisteredHotels
+      .map((h) => ({
+        uid: h.uid || h.id,
+        name: h.hotelName || h.fullName || 'Hotel',
+        subtitle: `${h.fullName ? `${h.fullName} · ` : ''}${formatAddressSummary(h.hotelAddress)}`,
+        role: 'receptionist',
+        category: 'hotel' as const,
+        phoneNumber: h.phoneNumber || '',
+      }))
+      .filter((c) => Boolean(c.uid));
+
+    return [adminContact, ...hotelContacts];
+  }, [
+    profile,
+    allUsers,
+    myCommUid,
+    matchedReceptionistPolice,
+    scopedRegisteredHotels,
+  ]);
+
   useEffect(() => {
     if (!profile) return;
 
@@ -1652,17 +1842,331 @@ export const Dashboard: React.FC = () => {
       });
     }
 
+    const activeCommUid =
+      profile.role === 'regional_police' ? ADMIN_DESK_UID : user?.uid || '';
+
+    if (lastCommsUidRef.current !== (activeCommUid || null)) {
+      lastCommsUidRef.current = activeCommUid || null;
+      isFirstMsgLoadRef.current = true;
+      seenDirectMsgIdsRef.current = new Set();
+      isFirstAnnLoadRef.current = true;
+      seenAnnTokensRef.current = new Set();
+      setRealtimeMsgToast(null);
+      setBannerAnnouncementDismissed(false);
+    }
+
+    let unsubDirectMessages = () => {};
+    if (activeCommUid) {
+      const dmQuery = query(
+        collection(db, 'direct_messages'),
+        where('participants', 'array-contains', activeCommUid)
+      );
+      unsubDirectMessages = onSnapshot(
+        dmQuery,
+        { includeMetadataChanges: true },
+        (snapshot) => {
+          const list: DirectMessageRecord[] = snapshot.docs
+            .map((d) => ({
+              id: d.id,
+              _hasPendingWrites: d.metadata.hasPendingWrites,
+              ...(d.data() as any),
+            }))
+            .sort(
+              (a, b) =>
+                new Date(a.createdAt || 0).getTime() -
+                new Date(b.createdAt || 0).getTime()
+            );
+
+          const newlyArrived = isFirstMsgLoadRef.current
+            ? []
+            : list.filter(
+                (m) =>
+                  !seenDirectMsgIdsRef.current.has(m.id) &&
+                  m.recipientUid === activeCommUid &&
+                  !m.isRead
+              );
+
+          seenDirectMsgIdsRef.current = new Set(list.map((m) => m.id));
+          isFirstMsgLoadRef.current = false;
+          setDirectMessages(list);
+
+          if (newlyArrived.length > 0) {
+            playAlertChime();
+            const latest = newlyArrived[newlyArrived.length - 1];
+            setRealtimeMsgToast(latest);
+            if (msgToastTimerRef.current) {
+              clearTimeout(msgToastTimerRef.current);
+            }
+            msgToastTimerRef.current = setTimeout(() => {
+              setRealtimeMsgToast(null);
+            }, 12000);
+          }
+        },
+        (error) => {
+          handleFirestoreError(error, OperationType.LIST, 'direct_messages');
+        }
+      );
+    }
+
+    const annQuery =
+      profile.role === 'regional_police'
+        ? collection(db, 'announcements')
+        : profile.role === 'receptionist'
+          ? query(
+              collection(db, 'announcements'),
+              where('targetAudience', 'in', ['all', 'hotels'])
+            )
+          : query(
+              collection(db, 'announcements'),
+              where('targetAudience', 'in', ['all', 'police'])
+            );
+
+    const unsubAnnouncements = onSnapshot(
+      annQuery,
+      (snapshot) => {
+        const list: AnnouncementRecord[] = snapshot.docs
+          .map((d) => ({
+            id: d.id,
+            ...(d.data() as any),
+          }))
+          .sort(
+            (a, b) =>
+              new Date(b.createdAt || 0).getTime() -
+              new Date(a.createdAt || 0).getTime()
+          );
+
+        const nowMs = Date.now();
+        const activeTokens = list
+          .filter((a) => {
+            const expMs = new Date(a.expiresAt).getTime();
+            return a.isActive && !Number.isNaN(expMs) && expMs > nowMs;
+          })
+          .map((a) => `${a.id}:${a.updatedAt || a.createdAt}`);
+
+        if (profile.role !== 'regional_police') {
+          let storedAck: Record<string, string> = {};
+          try {
+            const raw = window.localStorage.getItem(`begu_ack_ann_${activeCommUid}`);
+            storedAck = raw ? JSON.parse(raw) : {};
+          } catch {
+            storedAck = {};
+          }
+          const hasUnackedActive = list.some((a) => {
+            const expMs = new Date(a.expiresAt).getTime();
+            if (!a.isActive || Number.isNaN(expMs) || expMs <= nowMs) return false;
+            return storedAck[a.id] !== (a.updatedAt || a.createdAt);
+          });
+          const hasNewRealtimeAnn =
+            !isFirstAnnLoadRef.current &&
+            activeTokens.some((t) => !seenAnnTokensRef.current.has(t));
+
+          if ((isFirstAnnLoadRef.current && hasUnackedActive) || hasNewRealtimeAnn) {
+            if (hasNewRealtimeAnn) {
+              playAlertChime();
+              setBannerAnnouncementDismissed(false);
+            }
+            setShowAnnouncementPopup(true);
+          }
+        }
+
+        seenAnnTokensRef.current = new Set(activeTokens);
+        isFirstAnnLoadRef.current = false;
+        setAnnouncements(list);
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, 'announcements');
+      }
+    );
+
     return () => {
       unsubReports();
       unsubWanted();
       unsubPoliceContacts();
       unsubUsers();
       unsubPreUsers();
+      unsubDirectMessages();
+      unsubAnnouncements();
       if (toastTimerRef.current) {
         clearTimeout(toastTimerRef.current);
       }
+      if (msgToastTimerRef.current) {
+        clearTimeout(msgToastTimerRef.current);
+      }
     };
   }, [profile, user, reportFetchLimit]);
+
+  const handleSendDirectMessage = async (recipient: MessagingContact, body: string) => {
+    if (!user || !profile || !myCommUid) {
+      throw new Error('Authentication required');
+    }
+    const cleanBody = body.trim().slice(0, 2000);
+    if (!cleanBody || recipient.uid === myCommUid) return;
+    const senderDisplayName = (
+      profile.role === 'regional_police'
+        ? 'የክልል ፖሊስ አድሚን / Regional Admin'
+        : profile.role === 'receptionist'
+          ? profile.hotelName || profile.fullName || 'Hotel Reception'
+          : profile.fullName || 'Police Officer'
+    )
+      .trim()
+      .slice(0, 100);
+    const nowIso = new Date().toISOString();
+    try {
+      await addDoc(collection(db, 'direct_messages'), {
+        senderUid: myCommUid,
+        senderName: senderDisplayName,
+        senderRole: String(profile.role || 'user').slice(0, 40),
+        recipientUid: recipient.uid.slice(0, 128),
+        recipientName: (recipient.name || 'User').trim().slice(0, 100),
+        recipientRole: String(recipient.role || 'user').slice(0, 40),
+        participants: [myCommUid, recipient.uid],
+        body: cleanBody,
+        isRead: false,
+        createdAt: nowIso,
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, 'direct_messages');
+      throw err;
+    }
+  };
+
+  const handleSendBulkDirectMessage = async (
+    recipients: MessagingContact[],
+    body: string
+  ): Promise<number> => {
+    if (!user || !profile || profile.role !== 'regional_police') {
+      throw new Error('Only Regional Police Admin can broadcast direct messages');
+    }
+    const cleanBody = body.trim().slice(0, 2000);
+    if (!cleanBody || recipients.length === 0) return 0;
+
+    const nowIso = new Date().toISOString();
+    const senderName = 'የክልል ፖሊስ አድሚን / Regional Admin';
+    let sent = 0;
+    const chunkSize = 400;
+    for (let i = 0; i < recipients.length; i += chunkSize) {
+      const chunk = recipients.slice(i, i + chunkSize);
+      const batch = writeBatch(db);
+      chunk.forEach((recipient) => {
+        if (!recipient.uid || recipient.uid === ADMIN_DESK_UID) return;
+        const msgRef = doc(collection(db, 'direct_messages'));
+        batch.set(msgRef, {
+          senderUid: ADMIN_DESK_UID,
+          senderName,
+          senderRole: 'regional_police',
+          recipientUid: recipient.uid.slice(0, 128),
+          recipientName: (recipient.name || 'User').trim().slice(0, 100),
+          recipientRole: String(recipient.role || 'user').slice(0, 40),
+          participants: [ADMIN_DESK_UID, recipient.uid],
+          body: cleanBody,
+          isRead: false,
+          createdAt: nowIso,
+        });
+        sent += 1;
+      });
+      await batch.commit();
+    }
+    return sent;
+  };
+
+  const handleMarkMessagesRead = async (messageIds: string[]) => {
+    if (!user || messageIds.length === 0) return;
+    const nowIso = new Date().toISOString();
+    const chunkSize = 400;
+    for (let i = 0; i < messageIds.length; i += chunkSize) {
+      const chunk = messageIds.slice(i, i + chunkSize);
+      const batch = writeBatch(db);
+      chunk.forEach((id) => {
+        batch.update(doc(db, 'direct_messages', id), {
+          isRead: true,
+          readAt: nowIso,
+        });
+      });
+      await batch.commit();
+    }
+  };
+
+  const handleDeleteDirectMessage = async (messageId: string) => {
+    if (!user) return;
+    try {
+      await deleteDoc(doc(db, 'direct_messages', messageId));
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `direct_messages/${messageId}`);
+    }
+  };
+
+  const handleCreateAnnouncement = async (payload: {
+    title: string;
+    body: string;
+    targetAudience: 'all' | 'hotels' | 'police';
+    priority: 'normal' | 'urgent';
+    durationDays: number;
+  }) => {
+    if (!user || profile?.role !== 'regional_police') {
+      throw new Error('Only Regional Police Admin can post announcements');
+    }
+    const cleanDays = Math.max(1, Math.min(365, Math.floor(payload.durationDays || 1)));
+    const nowDate = new Date();
+    const nowIso = nowDate.toISOString();
+    const expiresAt = addDays(nowDate, cleanDays).toISOString();
+    try {
+      await addDoc(collection(db, 'announcements'), {
+        title: payload.title.trim().slice(0, 140),
+        body: payload.body.trim().slice(0, 3000),
+        targetAudience: payload.targetAudience,
+        priority: payload.priority,
+        durationDays: cleanDays,
+        expiresAt,
+        isActive: true,
+        createdByUid: user.uid,
+        createdByName: (profile.fullName || 'የክልል ፖሊስ አድሚን / Regional Admin').slice(0, 100),
+        createdAt: nowIso,
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, 'announcements');
+      throw err;
+    }
+  };
+
+  const handleToggleAnnouncementActive = async (ann: AnnouncementRecord) => {
+    if (!user || profile?.role !== 'regional_police') return;
+    try {
+      await updateDoc(doc(db, 'announcements', ann.id), {
+        isActive: !ann.isActive,
+        updatedAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `announcements/${ann.id}`);
+    }
+  };
+
+  const handleUpdateAnnouncementDuration = async (
+    ann: AnnouncementRecord,
+    newDays: number
+  ) => {
+    if (!user || profile?.role !== 'regional_police') return;
+    const cleanDays = Math.max(1, Math.min(365, Math.floor(newDays || 1)));
+    const nowDate = new Date();
+    try {
+      await updateDoc(doc(db, 'announcements', ann.id), {
+        durationDays: cleanDays,
+        expiresAt: addDays(nowDate, cleanDays).toISOString(),
+        isActive: true,
+        updatedAt: nowDate.toISOString(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `announcements/${ann.id}`);
+    }
+  };
+
+  const handleDeleteAnnouncement = async (announcementId: string) => {
+    if (!user || profile?.role !== 'regional_police') return;
+    try {
+      await deleteDoc(doc(db, 'announcements', announcementId));
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `announcements/${announcementId}`);
+    }
+  };
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -7219,6 +7723,20 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                 />
               )}
               <SidebarItem 
+                icon={MessageSquare} 
+                label="መልዕክቶችና ማስታወቂያ" 
+                active={activeTab === 'messages'} 
+                onClick={() => {
+                  setMessagesSubTab(
+                    unackActiveAnnouncements.length > 0 && unreadDirectMessages.length === 0
+                      ? 'announcements'
+                      : 'private'
+                  );
+                  selectTab('messages');
+                }} 
+                badge={totalUnreadCommsCount > 0 ? totalUnreadCommsCount : undefined}
+              />
+              <SidebarItem 
                 icon={BookOpen} 
                 label="Manual / መመሪያ" 
                 active={activeTab === 'manual'} 
@@ -7319,6 +7837,7 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                 {activeTab === 'users' && 'User Management / የተጠቃሚዎች መቆጣጠሪያ'}
                 {activeTab === 'hotels' && 'Hotel Directory / የአልጋ ቤቶች ማህደር'}
                 {activeTab === 'wanted' && 'Wanted Persons / የተፈላጊዎች መዝገብ'}
+                {activeTab === 'messages' && 'መልዕክቶችና ማስታወቂያ / Messages & Notices'}
                 {activeTab === 'manual' && 'System Manual / የሲስተሙ መመሪያ'}
                 {activeTab === 'docs' && 'System Docs / ሙሉ ሰነድ (PPT & PDF)'}
                 {activeTab === 'settings' && 'System Settings / መቼቶች'}
@@ -7415,6 +7934,31 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
               title="Print Page"
             >
               <Printer className="w-5 h-5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMessagesSubTab(
+                  unackActiveAnnouncements.length > 0 && unreadDirectMessages.length === 0
+                    ? 'announcements'
+                    : 'private'
+                );
+                selectTab('messages');
+              }}
+              className={cn(
+                'relative p-2.5 rounded-xl border transition shadow-2xs active:scale-[0.98] no-print cursor-pointer',
+                activeTab === 'messages'
+                  ? 'bg-amber-50 border-amber-400 text-amber-800'
+                  : 'bg-white hover:bg-slate-50 border-slate-200 text-slate-600 hover:text-slate-900'
+              )}
+              title="መልዕክቶችና ማስታወቂያ / Messages & Announcements"
+            >
+              <MessageSquare className="w-5 h-5" />
+              {totalUnreadCommsCount > 0 && (
+                <span className="absolute -top-1 -right-1 min-w-5 h-5 px-1 bg-rose-600 text-white text-[10px] font-extrabold flex items-center justify-center rounded-full border-2 border-white shadow-sm animate-pulse tabular-nums">
+                  {totalUnreadCommsCount}
+                </span>
+              )}
             </button>
             <button 
               onClick={() => setActiveTab('reports')}
@@ -7703,6 +8247,70 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
           )}
         </AnimatePresence>
 
+        {/* Real-Time Incoming Direct Message Toast Notification */}
+        <AnimatePresence>
+          {realtimeMsgToast && (
+            <motion.div
+              initial={{ opacity: 0, x: 40, scale: 0.96 }}
+              animate={{ opacity: 1, x: 0, scale: 1 }}
+              exit={{ opacity: 0, x: 40, scale: 0.96 }}
+              className={cn(
+                'fixed right-4 sm:right-6 z-[111] w-[calc(100%-2rem)] max-w-md rounded-2xl border border-amber-400/70 bg-slate-950 text-white shadow-2xl p-4 no-print',
+                realtimeToast ? 'top-60' : 'top-24'
+              )}
+              role="status"
+              aria-live="polite"
+            >
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-xl bg-amber-500/20 border border-amber-400/50 text-amber-300 flex items-center justify-center shrink-0">
+                  <MessageSquare className="w-5 h-5" />
+                </div>
+                <div className="flex-1 min-w-0">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-black uppercase tracking-wider text-amber-300">
+                      አዲስ የግል መልዕክት / New Private Message
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setRealtimeMsgToast(null)}
+                      className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 transition shrink-0 cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                  <p className="text-sm font-extrabold text-white truncate mt-1">
+                    {realtimeMsgToast.senderName}
+                  </p>
+                  <p className="text-xs text-slate-300 line-clamp-2 mt-0.5">
+                    {realtimeMsgToast.body}
+                  </p>
+                  <div className="flex items-center gap-2 mt-3">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedMessagePeerUid(realtimeMsgToast.senderUid);
+                        setMessagesSubTab('private');
+                        setActiveTab('messages');
+                        setRealtimeMsgToast(null);
+                      }}
+                      className="px-3 py-1.5 rounded-lg text-xs font-extrabold bg-amber-500 hover:bg-amber-400 text-slate-950 transition whitespace-nowrap cursor-pointer"
+                    >
+                      ክፈትና መልስ ጻፍ / Reply
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setRealtimeMsgToast(null)}
+                      className="px-3 py-1.5 rounded-lg text-xs font-bold bg-white/10 hover:bg-white/20 text-slate-200 transition cursor-pointer"
+                    >
+                      ዝጋ
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+
         {/* Success Toast */}
         <AnimatePresence>
           {showSuccessToast && (
@@ -7770,6 +8378,129 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                 </p>
               </div>
             </div>
+
+            {/* Active Admin Announcements On-Screen Banner (Shown on Entry Until Expired or Deleted by Admin) */}
+            {profile?.role !== 'regional_police' &&
+              activeAnnouncements.length > 0 &&
+              !bannerAnnouncementDismissed && (
+                <div
+                  className={cn(
+                    'mb-4 rounded-2xl border p-4 shadow-sm no-print space-y-2.5',
+                    activeAnnouncements[0].priority === 'urgent'
+                      ? 'bg-rose-50 border-rose-300 text-rose-950'
+                      : 'bg-amber-50 border-amber-300 text-slate-900'
+                  )}
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="flex items-start gap-3 min-w-0">
+                      <div
+                        className={cn(
+                          'w-9 h-9 rounded-xl flex items-center justify-center shrink-0 text-white',
+                          activeAnnouncements[0].priority === 'urgent'
+                            ? 'bg-rose-600'
+                            : 'bg-amber-600'
+                        )}
+                      >
+                        <Megaphone className="w-4 h-4" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[11px] font-black uppercase tracking-wider text-amber-900">
+                            {activeAnnouncements[0].priority === 'urgent'
+                              ? 'አስቸኳይ የአድሚን ማስታወቂያ / Urgent Notice'
+                              : 'የክልል ፖሊስ አድሚን ማስታወቂያ / Official Announcement'}
+                          </span>
+                          <span className="px-2 py-0.5 rounded-md bg-white/90 border border-amber-200 text-[10px] font-bold text-slate-700 tabular-nums">
+                            {getAnnouncementRemainingInfo(activeAnnouncements[0].expiresAt, nowTimestampMs).label}
+                          </span>
+                          {activeAnnouncements.length > 1 && (
+                            <span className="px-2 py-0.5 rounded-md bg-slate-900 text-white text-[10px] font-bold tabular-nums">
+                              +{activeAnnouncements.length - 1} ተጨማሪ
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-sm font-extrabold text-slate-900 mt-1">
+                          {activeAnnouncements[0].title}
+                        </p>
+                        <p className="text-xs text-slate-700 mt-0.5 whitespace-pre-wrap line-clamp-3">
+                          {activeAnnouncements[0].body}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          acknowledgeAnnouncement(activeAnnouncements[0]);
+                          setSelectedMessagePeerUid(ADMIN_DESK_UID);
+                          setMessagesSubTab('private');
+                          setActiveTab('messages');
+                        }}
+                        className="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <MessageSquare className="w-3.5 h-3.5 text-amber-400" />
+                        <span>ለአድሚኑ መልስ ጻፍ</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMessagesSubTab('announcements');
+                          setActiveTab('messages');
+                        }}
+                        className="px-3 py-1.5 rounded-xl bg-white hover:bg-amber-100 border border-amber-300 text-amber-950 text-xs font-bold cursor-pointer"
+                      >
+                        ሁሉንም እይ ({activeAnnouncements.length})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          acknowledgeAnnouncement(activeAnnouncements[0]);
+                          setBannerAnnouncementDismissed(true);
+                        }}
+                        className="p-1.5 rounded-lg text-slate-500 hover:text-slate-800 hover:bg-white/70 cursor-pointer"
+                        title="ለጊዜው ደብቅ / Dismiss for now"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+            {/* On-Screen Unread Private Message Alert (Shown on Entry / Any Tab Until Read) */}
+            {unreadDirectMessages.length > 0 && activeTab !== 'messages' && (
+              <div className="mb-4 rounded-2xl border border-slate-300 bg-white p-3.5 sm:p-4 shadow-sm flex flex-wrap items-center justify-between gap-3 no-print">
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-9 h-9 rounded-xl bg-slate-900 text-amber-400 flex items-center justify-center shrink-0 relative">
+                    <Lock className="w-4 h-4" />
+                    <span className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-rose-600 animate-pulse" />
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-xs sm:text-sm font-extrabold text-slate-900">
+                      ያልተነበቡ {unreadDirectMessages.length} የግል መልዕክት(ቶች) አሉዎት!
+                    </p>
+                    <p className="text-xs text-slate-600 truncate">
+                      ከ <span className="font-bold">{unreadDirectMessages[unreadDirectMessages.length - 1].senderName}</span>:{' '}
+                      {unreadDirectMessages[unreadDirectMessages.length - 1].body}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const latest = unreadDirectMessages[unreadDirectMessages.length - 1];
+                    setSelectedMessagePeerUid(latest.senderUid);
+                    setMessagesSubTab('private');
+                    setActiveTab('messages');
+                  }}
+                  className="px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-extrabold inline-flex items-center gap-1.5 shrink-0 cursor-pointer transition"
+                >
+                  <MessageSquare className="w-3.5 h-3.5" />
+                  <span>መልዕክቱን ክፈትና መልስ ጻፍ</span>
+                </button>
+              </div>
+            )}
 
             {/* Real-Time Jurisdiction Guest Entry Banner (Police Officers) */}
             <AnimatePresence>
@@ -7903,6 +8634,42 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
             {activeTab === 'users' && renderUserManagement()}
             {activeTab === 'hotels' && renderHotelDirectory()}
             {activeTab === 'wanted' && renderWanted()}
+            {activeTab === 'messages' && (
+              <MessagingCenter
+                myCommUid={myCommUid}
+                myDisplayName={
+                  profile?.role === 'regional_police'
+                    ? 'የክልል ፖሊስ አድሚን / Regional Admin'
+                    : profile?.role === 'receptionist'
+                      ? profile?.hotelName || profile?.fullName || 'Hotel'
+                      : profile?.fullName || 'Police Officer'
+                }
+                myRole={profile?.role || 'user'}
+                isRegionalAdmin={profile?.role === 'regional_police'}
+                contacts={messagingContacts}
+                directMessages={directMessages}
+                announcements={announcements}
+                activeAnnouncements={activeAnnouncements}
+                acknowledgedMap={acknowledgedAnnouncements}
+                initialSubTab={messagesSubTab}
+                selectedPeerUid={selectedMessagePeerUid}
+                onSelectPeerUid={setSelectedMessagePeerUid}
+                onSendDirectMessage={handleSendDirectMessage}
+                onSendBulkDirectMessage={
+                  profile?.role === 'regional_police'
+                    ? handleSendBulkDirectMessage
+                    : undefined
+                }
+                onMarkMessagesRead={handleMarkMessagesRead}
+                onDeleteDirectMessage={handleDeleteDirectMessage}
+                onCreateAnnouncement={handleCreateAnnouncement}
+                onToggleAnnouncementActive={handleToggleAnnouncementActive}
+                onUpdateAnnouncementDuration={handleUpdateAnnouncementDuration}
+                onDeleteAnnouncement={handleDeleteAnnouncement}
+                onAcknowledgeAnnouncement={acknowledgeAnnouncement}
+                formatAddress={formatAddressSummary}
+              />
+            )}
             {activeTab === 'reports' && renderReports()}
             {activeTab === 'manual' && renderManual()}
             {activeTab === 'docs' && (
@@ -9573,6 +10340,129 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
             />
           </motion.div>
         )}
+      </AnimatePresence>
+
+      {/* Automatic On-Screen Announcement Modal Popup on Login / New Admin Broadcast */}
+      <AnimatePresence>
+        {showAnnouncementPopup &&
+          profile?.role !== 'regional_police' &&
+          unackActiveAnnouncements.length > 0 && (
+            <div className="fixed inset-0 z-[115] flex items-center justify-center p-4 no-print">
+              <motion.div
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                onClick={() => {
+                  unackActiveAnnouncements.forEach(acknowledgeAnnouncement);
+                  setShowAnnouncementPopup(false);
+                }}
+                className="absolute inset-0 bg-slate-950/70 backdrop-blur-sm"
+              />
+              <motion.div
+                initial={{ opacity: 0, scale: 0.95, y: 18 }}
+                animate={{ opacity: 1, scale: 1, y: 0 }}
+                exit={{ opacity: 0, scale: 0.95, y: 18 }}
+                className="relative w-full max-w-xl bg-white rounded-3xl shadow-2xl border border-amber-300 overflow-hidden max-h-[88dvh] flex flex-col"
+              >
+                <div className="p-4 sm:p-5 bg-gradient-to-r from-slate-950 via-slate-900 to-amber-950 text-white flex items-center justify-between gap-3 shrink-0">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-10 h-10 rounded-xl bg-amber-500 text-slate-950 flex items-center justify-center shrink-0 shadow-md">
+                      <Megaphone className="w-5 h-5" />
+                    </div>
+                    <div className="min-w-0">
+                      <h3 className="text-sm sm:text-base font-black text-amber-300 truncate">
+                        አስፈላጊ የአድሚን ማስታወቂያ / Official Announcement
+                      </h3>
+                      <p className="text-[11px] text-slate-300 truncate">
+                        ከቤንሻንጉል ጉሙዝ ክልል ፖሊስ ኮሚሽን አድሚን
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      unackActiveAnnouncements.forEach(acknowledgeAnnouncement);
+                      setShowAnnouncementPopup(false);
+                    }}
+                    className="p-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/10 cursor-pointer"
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
+                </div>
+
+                <div className="p-4 sm:p-6 overflow-y-auto space-y-4">
+                  {unackActiveAnnouncements.map((ann) => {
+                    const rem = getAnnouncementRemainingInfo(ann.expiresAt, nowTimestampMs);
+                    return (
+                      <div
+                        key={ann.id}
+                        className={cn(
+                          'rounded-2xl border p-4 space-y-2',
+                          ann.priority === 'urgent'
+                            ? 'bg-rose-50 border-rose-300'
+                            : 'bg-amber-50/60 border-amber-200'
+                        )}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span
+                            className={cn(
+                              'px-2 py-0.5 rounded-md text-[10px] font-black uppercase',
+                              ann.priority === 'urgent'
+                                ? 'bg-rose-600 text-white'
+                                : 'bg-slate-900 text-amber-300'
+                            )}
+                          >
+                            {ann.priority === 'urgent' ? 'አስቸኳይ / Urgent' : 'ማስታወቂያ / Notice'}
+                          </span>
+                          <span className="text-[11px] font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md tabular-nums">
+                            {rem.label}
+                          </span>
+                        </div>
+                        <h4 className="text-sm sm:text-base font-extrabold text-slate-900">
+                          {ann.title}
+                        </h4>
+                        <p className="text-xs sm:text-sm text-slate-700 leading-relaxed whitespace-pre-wrap">
+                          {ann.body}
+                        </p>
+                        <p className="text-[10px] text-slate-500 tabular-nums">
+                          የተለቀቀበት: {format(new Date(ann.createdAt), 'MMM dd, yyyy HH:mm')} · የሚያበቃበት:{' '}
+                          {format(new Date(ann.expiresAt), 'MMM dd, yyyy')}
+                        </p>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <div className="p-4 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-end gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      unackActiveAnnouncements.forEach(acknowledgeAnnouncement);
+                      setShowAnnouncementPopup(false);
+                      setSelectedMessagePeerUid(ADMIN_DESK_UID);
+                      setMessagesSubTab('private');
+                      setActiveTab('messages');
+                    }}
+                    className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <MessageSquare className="w-4 h-4 text-amber-400" />
+                    <span>ለአድሚኑ በግል መልስ ጻፍ</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      unackActiveAnnouncements.forEach(acknowledgeAnnouncement);
+                      setShowAnnouncementPopup(false);
+                    }}
+                    className="px-5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Check className="w-4 h-4" />
+                    <span>ተረድቻለሁ / Acknowledge</span>
+                  </button>
+                </div>
+              </motion.div>
+            </div>
+          )}
       </AnimatePresence>
     </div>
   );

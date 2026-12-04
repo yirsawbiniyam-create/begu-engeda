@@ -166,6 +166,58 @@ service cloud.firestore {
              (!('updatedAt' in data) || isValidDateString(data.updatedAt));
     }
 
+    function isValidAnnouncement(data) {
+      let requiredFields = [
+        'title', 'body', 'targetAudience', 'priority', 'durationDays',
+        'expiresAt', 'isActive', 'createdByUid', 'createdByName', 'createdAt'
+      ];
+      let allowedFields = [
+        'title', 'body', 'targetAudience', 'priority', 'durationDays',
+        'expiresAt', 'isActive', 'createdByUid', 'createdByName', 'createdAt', 'updatedAt'
+      ];
+      return data.keys().hasAll(requiredFields) &&
+             data.keys().hasOnly(allowedFields) &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 140 &&
+             data.body is string && data.body.size() >= 1 && data.body.size() <= 3000 &&
+             data.targetAudience in ['all', 'hotels', 'police'] &&
+             data.priority in ['normal', 'urgent'] &&
+             data.durationDays is int && data.durationDays >= 1 && data.durationDays <= 365 &&
+             isValidDateString(data.expiresAt) &&
+             data.isActive is bool &&
+             data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128 &&
+             data.createdByName is string && data.createdByName.size() >= 1 && data.createdByName.size() <= 100 &&
+             isValidDateString(data.createdAt) &&
+             (!('updatedAt' in data) || isValidDateString(data.updatedAt));
+    }
+
+    function isValidDirectMessage(data) {
+      let requiredFields = [
+        'senderUid', 'senderName', 'senderRole', 'recipientUid',
+        'recipientName', 'recipientRole', 'participants', 'body', 'isRead', 'createdAt'
+      ];
+      let allowedFields = [
+        'senderUid', 'senderName', 'senderRole', 'recipientUid',
+        'recipientName', 'recipientRole', 'participants', 'body', 'isRead', 'readAt', 'createdAt'
+      ];
+      return data.keys().hasAll(requiredFields) &&
+             data.keys().hasOnly(allowedFields) &&
+             data.senderUid is string && data.senderUid.size() >= 1 && data.senderUid.size() <= 128 &&
+             data.recipientUid is string && data.recipientUid.size() >= 1 && data.recipientUid.size() <= 128 &&
+             data.senderUid != data.recipientUid &&
+             data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 100 &&
+             data.senderRole is string && data.senderRole.size() >= 1 && data.senderRole.size() <= 40 &&
+             data.recipientName is string && data.recipientName.size() >= 1 && data.recipientName.size() <= 100 &&
+             data.recipientRole is string && data.recipientRole.size() >= 1 && data.recipientRole.size() <= 40 &&
+             data.participants is list &&
+             data.participants.size() == 2 &&
+             data.senderUid in data.participants &&
+             data.recipientUid in data.participants &&
+             data.body is string && data.body.size() >= 1 && data.body.size() <= 2000 &&
+             data.isRead is bool &&
+             (!('readAt' in data) || isValidDateString(data.readAt)) &&
+             isValidDateString(data.createdAt);
+    }
+
     // ===============================================================
     // Rules
     // ===============================================================
@@ -295,6 +347,64 @@ service cloud.firestore {
                                request.resource.data.policeJurisdiction == getUserData().get('policeJurisdiction', {}))
                             );
       allow delete: if isValidId(officerUid) && isRegionalPolice();
+    }
+
+    match /announcements/{announcementId} {
+      allow get: if isValidId(announcementId) && isAuthenticated() && (
+        isRegionalPolice() ||
+        resource.data.targetAudience == 'all' ||
+        (resource.data.targetAudience == 'hotels' &&
+         exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+         getUserData().get('role', '') == 'receptionist') ||
+        (resource.data.targetAudience == 'police' && isPolice())
+      );
+
+      allow list: if isAuthenticated() && (
+        isRegionalPolice() ||
+        resource.data.targetAudience == 'all' ||
+        (resource.data.targetAudience == 'hotels' &&
+         exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+         getUserData().get('role', '') == 'receptionist') ||
+        (resource.data.targetAudience == 'police' && isPolice())
+      );
+
+      allow create, update: if isValidId(announcementId) && isRegionalPolice() &&
+                            isValidAnnouncement(request.resource.data);
+
+      allow delete: if isValidId(announcementId) && isRegionalPolice();
+    }
+
+    match /direct_messages/{messageId} {
+      allow get: if isValidId(messageId) && isAuthenticated() && (
+        request.auth.uid in resource.data.participants ||
+        (isRegionalPolice() && 'regional_admin_desk' in resource.data.participants)
+      );
+
+      allow list: if isAuthenticated() && (
+        request.auth.uid in resource.data.participants ||
+        (isRegionalPolice() && 'regional_admin_desk' in resource.data.participants)
+      );
+
+      allow create: if isValidId(messageId) && isAuthenticated() &&
+                    isValidDirectMessage(request.resource.data) &&
+                    request.resource.data.isRead == false &&
+                    !('readAt' in request.resource.data) && (
+                      (isRegionalPolice() && request.resource.data.senderUid == 'regional_admin_desk') ||
+                      (!isRegionalPolice() && request.resource.data.senderUid == request.auth.uid)
+                    );
+
+      allow update: if isValidId(messageId) && isAuthenticated() &&
+                    isValidDirectMessage(request.resource.data) &&
+                    request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isRead', 'readAt']) &&
+                    request.resource.data.isRead == true && (
+                      (isRegionalPolice() && resource.data.recipientUid == 'regional_admin_desk') ||
+                      (!isRegionalPolice() && resource.data.recipientUid == request.auth.uid)
+                    );
+
+      allow delete: if isValidId(messageId) && isAuthenticated() && (
+        isRegionalPolice() ||
+        resource.data.senderUid == request.auth.uid
+      );
     }
   }
 }

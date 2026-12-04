@@ -102,6 +102,44 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "fullName", "role", "policeJurisdiction"]
+    },
+    "Announcement": {
+      "title": "System Announcement",
+      "description": "Timed broadcast notices posted by Regional Police Admin for hotels, police, or all system users",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "body": { "type": "string", "minLength": 1, "maxLength": 3000 },
+        "targetAudience": { "type": "string", "enum": ["all", "hotels", "police"] },
+        "priority": { "type": "string", "enum": ["normal", "urgent"] },
+        "durationDays": { "type": "integer", "description": "Number of days the announcement stays visible (1-365)" },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "isActive": { "type": "boolean" },
+        "createdByUid": { "type": "string", "maxLength": 128 },
+        "createdByName": { "type": "string", "maxLength": 100 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title", "body", "targetAudience", "priority", "durationDays", "expiresAt", "isActive", "createdByUid", "createdByName", "createdAt"]
+    },
+    "DirectMessage": {
+      "title": "Direct Message",
+      "description": "Private 1-on-1 message strictly between two participants (e.g., Admin and Hotel/Police, or Police and Hotel)",
+      "type": "object",
+      "properties": {
+        "senderUid": { "type": "string", "maxLength": 128 },
+        "senderName": { "type": "string", "maxLength": 100 },
+        "senderRole": { "type": "string", "maxLength": 40 },
+        "recipientUid": { "type": "string", "maxLength": 128 },
+        "recipientName": { "type": "string", "maxLength": 100 },
+        "recipientRole": { "type": "string", "maxLength": 40 },
+        "participants": { "type": "array", "description": "Strictly 2 participant UIDs" },
+        "body": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "isRead": { "type": "boolean" },
+        "readAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["senderUid", "senderName", "senderRole", "recipientUid", "recipientName", "recipientRole", "participants", "body", "isRead", "createdAt"]
     }
   },
   "firestore": {
@@ -132,6 +170,14 @@
     "/pre_registered_users/{docId}": {
       "schema": "User",
       "description": "Pending user registrations created by admin"
+    },
+    "/announcements/{announcementId}": {
+      "schema": "Announcement",
+      "description": "Timed admin broadcast announcements"
+    },
+    "/direct_messages/{messageId}": {
+      "schema": "DirectMessage",
+      "description": "Private 1-on-1 messages between users"
     }
   }
 }
