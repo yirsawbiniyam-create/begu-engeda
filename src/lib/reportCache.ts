@@ -1,0 +1,247 @@
+const DB_NAME = 'begu_fast_cache_v1';
+const DB_VERSION = 1;
+const STORE_SNAPSHOTS = 'report_snapshots';
+const STORE_PHOTOS = 'report_photos';
+
+export interface CachedReportSnapshot {
+  scopeKey: string;
+  reports: any[];
+  newestCreatedAt: string;
+  lastStaySyncAt: string;
+  fullSyncAt: number;
+  updatedAt: number;
+}
+
+export interface CachedUsersSnapshot {
+  scopeKey: string;
+  users: any[];
+  updatedAt: number;
+}
+
+let dbPromise: Promise<IDBDatabase | null> | null = null;
+
+function openCacheDb(): Promise<IDBDatabase | null> {
+  if (typeof window === 'undefined' || !('indexedDB' in window)) {
+    return Promise.resolve(null);
+  }
+  if (dbPromise) return dbPromise;
+
+  dbPromise = new Promise((resolve) => {
+    try {
+      const req = window.indexedDB.open(DB_NAME, DB_VERSION);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(STORE_SNAPSHOTS)) {
+          db.createObjectStore(STORE_SNAPSHOTS, { keyPath: 'scopeKey' });
+        }
+        if (!db.objectStoreNames.contains(STORE_PHOTOS)) {
+          db.createObjectStore(STORE_PHOTOS, { keyPath: 'id' });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+      req.onblocked = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+
+  return dbPromise;
+}
+
+export function buildReportScopeKey(uid: string | undefined, profile: any): string {
+  if (!profile) return 'anon';
+  const role = String(profile.role || 'unknown');
+  if (role === 'regional_police') {
+    return `${uid || 'regional'}::regional_police`;
+  }
+  if (role === 'receptionist') {
+    return `${uid || 'rec'}::receptionist`;
+  }
+  const jur = profile.policeJurisdiction || {};
+  const jurSig = [jur.region, jur.zone, jur.city, jur.wereda, jur.kebele]
+    .map((v) => String(v || '').trim())
+    .join('|');
+  return `${uid || 'police'}::${role}::${jurSig}`;
+}
+
+export function stripReportForListCache(report: any): {
+  lightReport: any;
+  extractedPhoto?: string;
+} {
+  if (!report || typeof report !== 'object') {
+    return { lightReport: report };
+  }
+  const rawPhoto = typeof report.idCardUrl === 'string' ? report.idCardUrl : '';
+  // Keep remote https URLs in place (~130 bytes), strip inline Base64 blobs (>1.5KB) out of list state
+  if (rawPhoto.length > 1500 && rawPhoto.startsWith('data:')) {
+    const lightReport = {
+      ...report,
+      idCardUrl: '',
+      _hasDeferredPhoto: true,
+    };
+    return { lightReport, extractedPhoto: rawPhoto };
+  }
+  return { lightReport: report };
+}
+
+export function stripUserForListCache(userObj: any): any {
+  if (!userObj || typeof userObj !== 'object') return userObj;
+  const copy = { ...userObj };
+  if (typeof copy.licenseDocUrl === 'string' && copy.licenseDocUrl.length > 2048 && copy.licenseDocUrl.startsWith('data:')) {
+    copy.licenseDocUrl = '';
+    copy._hasDeferredLicense = true;
+  }
+  if (typeof copy.tradeLicenseUrl === 'string' && copy.tradeLicenseUrl.length > 2048 && copy.tradeLicenseUrl.startsWith('data:')) {
+    copy.tradeLicenseUrl = '';
+    copy._hasDeferredTradeLicense = true;
+  }
+  return copy;
+}
+
+export async function getCachedReportSnapshot(
+  scopeKey: string
+): Promise<CachedReportSnapshot | null> {
+  const db = await openCacheDb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_SNAPSHOTS, 'readonly');
+      const store = tx.objectStore(STORE_SNAPSHOTS);
+      const req = store.get(`reports::${scopeKey}`);
+      req.onsuccess = () => resolve((req.result as CachedReportSnapshot) || null);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+export async function saveCachedReportSnapshot(
+  scopeKey: string,
+  payload: Omit<CachedReportSnapshot, 'scopeKey' | 'updatedAt'>
+): Promise<void> {
+  const db = await openCacheDb();
+  if (!db) return;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_SNAPSHOTS, 'readwrite');
+      const store = tx.objectStore(STORE_SNAPSHOTS);
+      store.put({
+        ...payload,
+        scopeKey: `reports::${scopeKey}`,
+        updatedAt: Date.now(),
+      });
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+export async function getCachedUsersSnapshot(
+  scopeKey: string
+): Promise<CachedUsersSnapshot | null> {
+  const db = await openCacheDb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_SNAPSHOTS, 'readonly');
+      const store = tx.objectStore(STORE_SNAPSHOTS);
+      const req = store.get(`users::${scopeKey}`);
+      req.onsuccess = () => resolve((req.result as CachedUsersSnapshot) || null);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+export async function saveCachedUsersSnapshot(
+  scopeKey: string,
+  users: any[]
+): Promise<void> {
+  const db = await openCacheDb();
+  if (!db) return;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_SNAPSHOTS, 'readwrite');
+      const store = tx.objectStore(STORE_SNAPSHOTS);
+      store.put({
+        scopeKey: `users::${scopeKey}`,
+        users: users.map(stripUserForListCache),
+        updatedAt: Date.now(),
+      });
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+export async function getCachedReportPhoto(reportId: string): Promise<string | null> {
+  if (!reportId) return null;
+  const db = await openCacheDb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_PHOTOS, 'readonly');
+      const store = tx.objectStore(STORE_PHOTOS);
+      const req = store.get(reportId);
+      req.onsuccess = () => resolve(req.result?.idCardUrl || null);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+export async function saveCachedReportPhoto(
+  reportId: string,
+  idCardUrl: string
+): Promise<void> {
+  if (!reportId || !idCardUrl) return;
+  const db = await openCacheDb();
+  if (!db) return;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_PHOTOS, 'readwrite');
+      const store = tx.objectStore(STORE_PHOTOS);
+      store.put({
+        id: reportId,
+        idCardUrl,
+        cachedAt: Date.now(),
+      });
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+export async function saveCachedReportPhotosBatch(
+  entries: { id: string; idCardUrl: string }[]
+): Promise<void> {
+  if (!entries.length) return;
+  const db = await openCacheDb();
+  if (!db) return;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_PHOTOS, 'readwrite');
+      const store = tx.objectStore(STORE_PHOTOS);
+      const now = Date.now();
+      for (const entry of entries) {
+        if (entry.id && entry.idCardUrl) {
+          store.put({ id: entry.id, idCardUrl: entry.idCardUrl, cachedAt: now });
+        }
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}

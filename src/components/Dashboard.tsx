@@ -80,6 +80,9 @@ import {
   collection, 
   query, 
   where, 
+  orderBy,
+  limit,
+  startAfter,
   onSnapshot, 
   addDoc, 
   setDoc,
@@ -91,7 +94,8 @@ import {
   writeBatch,
   deleteField,
   type Query,
-  type DocumentData
+  type DocumentData,
+  type QueryDocumentSnapshot
 } from 'firebase/firestore';
 import { createUserWithEmailAndPassword, signInWithEmailAndPassword, signOut as firebaseSignOut } from 'firebase/auth';
 import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
@@ -99,6 +103,17 @@ import imageCompression from 'browser-image-compression';
 import { auth, db, storage, getSecondaryAuth } from '../lib/firebase';
 import { useAuth } from '../lib/AuthContext';
 import { useSystemConfig } from '../lib/useSystemConfig';
+import {
+  buildReportScopeKey,
+  stripReportForListCache,
+  getCachedReportSnapshot,
+  saveCachedReportSnapshot,
+  getCachedUsersSnapshot,
+  saveCachedUsersSnapshot,
+  getCachedReportPhoto,
+  saveCachedReportPhoto,
+  saveCachedReportPhotosBatch,
+} from '../lib/reportCache';
 import { cn, handleFirestoreError, OperationType, isSafeImageSrc, sanitizePhoneHref, playAlertChime } from '../lib/utils';
 import { AddressSelector } from './AddressSelector';
 import { DateRangePicker, DateRangeValue, DateRangePreset } from './DateRangePicker';
@@ -120,7 +135,23 @@ import {
   isWeredaRequiredForAddress,
   canonicalizeKebeleInput
 } from '../lib/locations';
-import { addDays, endOfMonth, format, startOfMonth, subDays } from 'date-fns';
+import {
+  syncServerTimeOffset,
+  getAccurateNowMs,
+  getAccurateNow,
+  getAccurateSubmissionDate,
+  getEthiopiaDayKey,
+  formatEthiopiaDate,
+  formatEthiopiaShortDate,
+  formatEthiopiaTime,
+  formatEthiopiaDateTime,
+  formatEthiopiaCsvDateTime,
+  formatEthiopiaCsvFileStamp,
+  getEthiopiaWeekday,
+  shiftEthiopiaDays,
+  getEthiopiaMonthBounds,
+  getEthiopiaDayEndMs,
+} from '../lib/serverTime';
 
 const SystemDocumentation = React.lazy(() =>
   import('./SystemDocumentation').then((m) => ({ default: m.SystemDocumentation }))
@@ -188,7 +219,7 @@ const getGuestStayInfo = (report: any) => {
   const isExtended = report?.stayStatus === 'extended' || extendedDays > 0;
   const overdueMs =
     !isCheckedOut && expectedCheckOutDate !== null
-      ? Date.now() - expectedCheckOutDate.getTime()
+      ? getAccurateNowMs() - expectedCheckOutDate.getTime()
       : 0;
   const isOverdue = overdueMs > 0;
   const overdueDays = isOverdue ? Math.floor(overdueMs / 86400000) : 0;
@@ -253,38 +284,44 @@ const getGuestStayInfo = (report: any) => {
   };
 };
 
-const toLocalMidnight = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate());
+const parseEthiopiaDayKeyToNoonUtc = (dayKey: string): number => {
+  const [yy, mm, dd] = dayKey.split('-').map(Number);
+  return Date.UTC(yy, mm - 1, dd, 12, 0, 0, 0);
+};
 
 const enumerateCalendarDaysDescending = (
   startCandidate: Date,
   endDate: Date,
   maxDays = 365
 ) => {
-  const endMid = toLocalMidnight(endDate);
-  const minAllowed = subDays(endMid, maxDays - 1);
-  const rawStart = toLocalMidnight(startCandidate);
-  const startMid = rawStart.getTime() < minAllowed.getTime() ? minAllowed : rawStart;
-  const effectiveStart = startMid.getTime() > endMid.getTime() ? endMid : startMid;
+  const endKey = getEthiopiaDayKey(endDate) || getEthiopiaDayKey(getAccurateNow());
+  const startKey = getEthiopiaDayKey(startCandidate) || endKey;
+  const endNoonMs = parseEthiopiaDayKeyToNoonUtc(endKey);
+  const minAllowedMs = endNoonMs - (maxDays - 1) * 86400000;
+  const rawStartMs = parseEthiopiaDayKeyToNoonUtc(startKey);
+  const startNoonMs = rawStartMs < minAllowedMs ? minAllowedMs : rawStartMs;
+  const effectiveStartMs = startNoonMs > endNoonMs ? endNoonMs : startNoonMs;
 
-  const todayKey = format(endMid, 'yyyy-MM-dd');
-  const yesterdayKey = format(subDays(endMid, 1), 'yyyy-MM-dd');
+  const todayKey = endKey;
+  const yesterdayKey = getEthiopiaDayKey(new Date(endNoonMs - 86400000));
 
   const days: { dateKey: string; displayDate: string; relativeLabel: string }[] = [];
-  const cursor = new Date(endMid);
-  while (cursor.getTime() >= effectiveStart.getTime()) {
-    const dateKey = format(cursor, 'yyyy-MM-dd');
+  let cursorMs = endNoonMs;
+  while (cursorMs >= effectiveStartMs) {
+    const cursorDate = new Date(cursorMs);
+    const dateKey = getEthiopiaDayKey(cursorDate);
     const relativeLabel =
       dateKey === todayKey
         ? 'ዛሬ / Today'
         : dateKey === yesterdayKey
           ? 'ትናንት / Yesterday'
-          : format(cursor, 'EEEE');
+          : getEthiopiaWeekday(cursorDate);
     days.push({
       dateKey,
-      displayDate: format(cursor, 'MMM dd, yyyy'),
+      displayDate: formatEthiopiaDate(cursorDate),
       relativeLabel,
     });
-    cursor.setDate(cursor.getDate() - 1);
+    cursorMs -= 86400000;
   }
   return days;
 };
@@ -321,6 +358,17 @@ export const Dashboard: React.FC = () => {
   const [activeTab, setActiveTab] = useState('overview');
   const REPORTS_PAGE_SIZE = 50;
   const [reports, setReports] = useState<any[]>([]);
+  const reportPhotoMapRef = React.useRef<Map<string, string>>(new Map());
+  const reportsMapRef = React.useRef<Map<string, any>>(new Map());
+  const cacheMetaRef = React.useRef<{
+    newestCreatedAt: string;
+    lastStaySyncAt: string;
+    fullSyncAt: number;
+  }>({ newestCreatedAt: '', lastStaySyncAt: '', fullSyncAt: 0 });
+  const activeScopeKeyRef = React.useRef<string>('');
+  const [isSyncingArchive, setIsSyncingArchive] = useState(false);
+  const [archiveSyncTrigger, setArchiveSyncTrigger] = useState(0);
+  const [isLoadingSelectedPhoto, setIsLoadingSelectedPhoto] = useState(false);
   const [reportPage, setReportPage] = useState(1);
   const [folderReportPage, setFolderReportPage] = useState(1);
   const [liveOverviewPage, setLiveOverviewPage] = useState(1);
@@ -365,7 +413,7 @@ export const Dashboard: React.FC = () => {
   const [selectedFolderDayFilter, setSelectedFolderDayFilter] = useState<string>('all');
   const [folderDailyStatusFilter, setFolderDailyStatusFilter] = useState<'all' | 'missed' | 'reported'>('all');
   const [showAllFolderDays, setShowAllFolderDays] = useState(false);
-  const [currentDayKey, setCurrentDayKey] = useState(() => format(new Date(), 'yyyy-MM-dd'));
+  const [currentDayKey, setCurrentDayKey] = useState(() => getEthiopiaDayKey(getAccurateNow()));
   const [dashboardDailyStatusFilter, setDashboardDailyStatusFilter] = useState<'all' | 'missed' | 'reported'>('all');
   const [selectedHotelCredentials, setSelectedHotelCredentials] = useState<any | null>(null);
   const [copiedPassword, setCopiedPassword] = useState(false);
@@ -437,7 +485,8 @@ export const Dashboard: React.FC = () => {
   const [showAnnouncementPopup, setShowAnnouncementPopup] = useState(false);
   const [bannerAnnouncementDismissed, setBannerAnnouncementDismissed] = useState(false);
   const [acknowledgedAnnouncements, setAcknowledgedAnnouncements] = useState<Record<string, string>>({});
-  const [nowTimestampMs, setNowTimestampMs] = useState(() => Date.now());
+  const [nowTimestampMs, setNowTimestampMs] = useState(() => getAccurateNowMs());
+  const [liveModalNowMs, setLiveModalNowMs] = useState(() => getAccurateNowMs());
   const seenDirectMsgIdsRef = React.useRef<Set<string>>(new Set());
   const isFirstMsgLoadRef = React.useRef(true);
   const seenAnnTokensRef = React.useRef<Set<string>>(new Set());
@@ -585,6 +634,117 @@ export const Dashboard: React.FC = () => {
     }
   }, [profile]);
 
+  const resolveReportPhoto = React.useCallback(async (report: any): Promise<string | null> => {
+    if (!report) return null;
+    if (isSafeImageSrc(report.idCardUrl)) return report.idCardUrl;
+    const reportId = report.id;
+    if (!reportId) return null;
+
+    const memPhoto = reportPhotoMapRef.current.get(reportId);
+    if (memPhoto && isSafeImageSrc(memPhoto)) return memPhoto;
+
+    const idbPhoto = await getCachedReportPhoto(reportId);
+    if (idbPhoto && isSafeImageSrc(idbPhoto)) {
+      reportPhotoMapRef.current.set(reportId, idbPhoto);
+      return idbPhoto;
+    }
+
+    try {
+      const snap = await getDoc(doc(db, 'reports', reportId));
+      const fetchedUrl = snap.exists() ? snap.data()?.idCardUrl : null;
+      if (fetchedUrl && isSafeImageSrc(fetchedUrl)) {
+        reportPhotoMapRef.current.set(reportId, fetchedUrl);
+        if (fetchedUrl.startsWith('data:')) {
+          saveCachedReportPhoto(reportId, fetchedUrl);
+        }
+        return fetchedUrl;
+      }
+    } catch {
+      // Offline or unavailable
+    }
+    return null;
+  }, []);
+
+  const upsertLocalReportCache = React.useCallback(
+    (reportId: string, patch: Record<string, any>, removedKeys?: string[]) => {
+      if (!reportId) return;
+      const existing = reportsMapRef.current.get(reportId);
+      if (existing) {
+        const updated = { ...existing, ...patch };
+        if (removedKeys) {
+          removedKeys.forEach((k) => {
+            delete updated[k];
+          });
+        }
+        reportsMapRef.current.set(reportId, updated);
+      }
+
+      setReports((prev) => {
+        const idx = prev.findIndex((r) => r.id === reportId);
+        if (idx === -1) return prev;
+        const copy = [...prev];
+        const updatedItem = { ...copy[idx], ...patch };
+        if (removedKeys) {
+          removedKeys.forEach((k) => {
+            delete updatedItem[k];
+          });
+        }
+        copy[idx] = updatedItem;
+        if (activeScopeKeyRef.current) {
+          const nowIso = new Date().toISOString();
+          if (patch.stayUpdatedAt) {
+            cacheMetaRef.current.lastStaySyncAt = patch.stayUpdatedAt;
+          }
+          saveCachedReportSnapshot(activeScopeKeyRef.current, {
+            reports: copy,
+            newestCreatedAt: cacheMetaRef.current.newestCreatedAt || copy[0]?.createdAt || nowIso,
+            lastStaySyncAt: cacheMetaRef.current.lastStaySyncAt || nowIso,
+            fullSyncAt: cacheMetaRef.current.fullSyncAt || Date.now(),
+          });
+        }
+        return copy;
+      });
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (!selectedReport) {
+      setIsLoadingSelectedPhoto(false);
+      return;
+    }
+    if (isSafeImageSrc(selectedReport.idCardUrl)) {
+      setIsLoadingSelectedPhoto(false);
+      return;
+    }
+    const targetId = selectedReport.id;
+    if (!targetId) return;
+
+    const cachedMem = reportPhotoMapRef.current.get(targetId);
+    if (cachedMem && isSafeImageSrc(cachedMem)) {
+      setSelectedReport((prev: any) =>
+        prev?.id === targetId ? { ...prev, idCardUrl: cachedMem } : prev
+      );
+      setIsLoadingSelectedPhoto(false);
+      return;
+    }
+
+    let cancelled = false;
+    setIsLoadingSelectedPhoto(true);
+    resolveReportPhoto(selectedReport).then((url) => {
+      if (cancelled) return;
+      if (url) {
+        setSelectedReport((prev: any) =>
+          prev?.id === targetId ? { ...prev, idCardUrl: url } : prev
+        );
+      }
+      setIsLoadingSelectedPhoto(false);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedReport?.id, selectedReport?.idCardUrl, resolveReportPhoto]);
+
   useEffect(() => {
     if (selectedReport) {
       document.body.classList.add('report-open');
@@ -596,10 +756,16 @@ export const Dashboard: React.FC = () => {
     };
   }, [selectedReport]);
 
-  const handlePrintSingleReport = (report: any) => {
+  const handlePrintSingleReport = async (report: any) => {
     setStayActionFeedback(null);
+    let resolvedPhoto = isSafeImageSrc(report?.idCardUrl) ? report.idCardUrl : null;
+    if (!resolvedPhoto && report?.id) {
+      resolvedPhoto = await resolveReportPhoto(report);
+    }
+    const hydratedReport = resolvedPhoto ? { ...report, idCardUrl: resolvedPhoto } : report;
+
     flushSync(() => {
-      setSelectedReport(report);
+      setSelectedReport(hydratedReport);
       document.body.classList.add('report-open');
     });
     if (profile?.role !== 'receptionist') {
@@ -610,7 +776,7 @@ export const Dashboard: React.FC = () => {
         window.print();
       });
     };
-    if (isSafeImageSrc(report.idCardUrl)) {
+    if (isSafeImageSrc(hydratedReport.idCardUrl)) {
       const preload = new Image();
       let done = false;
       const finish = () => {
@@ -620,7 +786,7 @@ export const Dashboard: React.FC = () => {
       };
       preload.onload = finish;
       preload.onerror = finish;
-      preload.src = report.idCardUrl;
+      preload.src = hydratedReport.idCardUrl;
       if (preload.complete) {
         finish();
       } else {
@@ -788,21 +954,42 @@ export const Dashboard: React.FC = () => {
   }, [showPoliceContactPopover]);
 
   useEffect(() => {
+    let active = true;
     const syncDayKey = () => {
-      const now = new Date();
-      const next = format(now, 'yyyy-MM-dd');
+      const now = getAccurateNow();
+      const next = getEthiopiaDayKey(now);
       setCurrentDayKey((prev) => (prev === next ? prev : next));
       setNowTimestampMs(now.getTime());
     };
-    const interval = setInterval(syncDayKey, 60000);
+    syncServerTimeOffset(true).then(() => {
+      if (active) syncDayKey();
+    });
+    const interval = setInterval(() => {
+      syncServerTimeOffset(false).then(() => {
+        if (active) syncDayKey();
+      });
+    }, 60000);
     window.addEventListener('focus', syncDayKey);
     document.addEventListener('visibilitychange', syncDayKey);
     return () => {
+      active = false;
       clearInterval(interval);
       window.removeEventListener('focus', syncDayKey);
       document.removeEventListener('visibilitychange', syncDayKey);
     };
   }, []);
+
+  useEffect(() => {
+    if (!showReportModal) return;
+    setLiveModalNowMs(getAccurateNowMs());
+    syncServerTimeOffset(true).then(() => {
+      setLiveModalNowMs(getAccurateNowMs());
+    });
+    const timer = setInterval(() => {
+      setLiveModalNowMs(getAccurateNowMs());
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [showReportModal]);
 
   useEffect(() => {
     setReportPage(1);
@@ -1309,8 +1496,8 @@ export const Dashboard: React.FC = () => {
   ]);
 
   const hotelCompliance = React.useMemo(() => {
-    const todayDate = new Date();
-    const todayKey = currentDayKey || format(todayDate, 'yyyy-MM-dd');
+    const todayDate = getAccurateNow();
+    const todayKey = currentDayKey || getEthiopiaDayKey(todayDate);
     const reportsByUid = new Map<string, any[]>();
     reports.forEach((r) => {
       if (!r.receptionistUid) return;
@@ -1349,7 +1536,7 @@ export const Dashboard: React.FC = () => {
         const parsed = r.createdAt ? new Date(r.createdAt) : null;
         if (!parsed || Number.isNaN(parsed.getTime())) return;
         earliestMs = Math.min(earliestMs, parsed.getTime());
-        const dKey = format(parsed, 'yyyy-MM-dd');
+        const dKey = getEthiopiaDayKey(parsed);
         if (dKey === todayKey) todayCount += 1;
         const existing = dayMap.get(dKey);
         if (existing) {
@@ -1359,17 +1546,19 @@ export const Dashboard: React.FC = () => {
         } else {
           dayMap.set(dKey, {
             dateKey: dKey,
-            displayDate: format(parsed, 'MMM dd, yyyy'),
-            relativeLabel: format(parsed, 'EEEE'),
+            displayDate: formatEthiopiaDate(parsed),
+            relativeLabel: getEthiopiaWeekday(parsed),
             count: 1,
             wantedCount: r.isWantedMatch ? 1 : 0,
             reports: [r],
-            lastSubmittedTime: format(parsed, 'HH:mm'),
+            lastSubmittedTime: formatEthiopiaTime(parsed),
           });
         }
       });
 
-      const startCandidate = Number.isFinite(earliestMs) ? new Date(earliestMs) : subDays(todayDate, 6);
+      const startCandidate = Number.isFinite(earliestMs)
+        ? new Date(earliestMs)
+        : shiftEthiopiaDays(todayDate, -6);
       const calendarDays = enumerateCalendarDaysDescending(startCandidate, todayDate, 365);
 
       const dailyLog = calendarDays.map((calDay) => {
@@ -1454,6 +1643,66 @@ export const Dashboard: React.FC = () => {
       byHotelUid,
     };
   }, [reports]);
+
+  const overviewDailyStats = React.useMemo(() => {
+    const reportsByDay = new Map<string, { total: number; wanted: number }>();
+    const dailyGroupsMap = new Map<
+      string,
+      {
+        total: number;
+        wantedCount: number;
+        unreadCount: number;
+        hotels: Set<string>;
+        hotelUids: Set<string>;
+        latestTime: string;
+      }
+    >();
+
+    let overviewEarliestMs = Infinity;
+    reports.forEach((r) => {
+      if (!r.createdAt) return;
+      const parsed = new Date(r.createdAt);
+      if (Number.isNaN(parsed.getTime())) return;
+      overviewEarliestMs = Math.min(overviewEarliestMs, parsed.getTime());
+      const key = getEthiopiaDayKey(parsed);
+      const timeStr = formatEthiopiaTime(parsed);
+
+      const dayStats = reportsByDay.get(key) || { total: 0, wanted: 0 };
+      dayStats.total += 1;
+      if (r.isWantedMatch) dayStats.wanted += 1;
+      reportsByDay.set(key, dayStats);
+
+      const existing = dailyGroupsMap.get(key);
+      if (existing) {
+        existing.total += 1;
+        if (r.isWantedMatch) existing.wantedCount += 1;
+        if (!r.isReadByPolice) existing.unreadCount += 1;
+        if (r.hotelName) existing.hotels.add(r.hotelName);
+        if (r.receptionistUid) existing.hotelUids.add(r.receptionistUid);
+      } else {
+        dailyGroupsMap.set(key, {
+          total: 1,
+          wantedCount: r.isWantedMatch ? 1 : 0,
+          unreadCount: !r.isReadByPolice ? 1 : 0,
+          hotels: new Set(r.hotelName ? [r.hotelName] : []),
+          hotelUids: new Set(r.receptionistUid ? [r.receptionistUid] : []),
+          latestTime: timeStr,
+        });
+      }
+    });
+
+    scopedRegisteredHotels.forEach((h) => {
+      if (!h.createdAt) return;
+      const ms = new Date(h.createdAt).getTime();
+      if (!Number.isNaN(ms)) overviewEarliestMs = Math.min(overviewEarliestMs, ms);
+    });
+    if (profile?.role === 'receptionist' && profile?.createdAt) {
+      const ms = new Date(profile.createdAt).getTime();
+      if (!Number.isNaN(ms)) overviewEarliestMs = Math.min(overviewEarliestMs, ms);
+    }
+
+    return { reportsByDay, dailyGroupsMap, overviewEarliestMs };
+  }, [reports, scopedRegisteredHotels, profile?.role, profile?.createdAt]);
 
   const myCommUid =
     profile?.role === 'regional_police' ? ADMIN_DESK_UID : user?.uid || '';
@@ -1641,121 +1890,431 @@ export const Dashboard: React.FC = () => {
   useEffect(() => {
     if (!profile) return;
 
-    let reportsQuery: Query<DocumentData>;
-    if (profile.role === 'receptionist') {
-      reportsQuery = query(
-        collection(db, 'reports'),
-        where('receptionistUid', '==', user?.uid)
-      );
-    } else if (profile.role === 'regional_police') {
-      reportsQuery = collection(db, 'reports');
-    } else {
-      // Zone/City/Wereda/Kebele Police - query by primary single-field scope to avoid composite index issues,
-      // then enforce exact hierarchical address match (including wereda & kebele) on snapshot.
-      const jur = profile.policeJurisdiction || {};
-      let jurisdictionKey = '';
-      let jurisdictionValue = '';
-      
-      if (profile.role === 'zone_police') {
-        jurisdictionKey = 'hotelAddress.zone';
-        jurisdictionValue = jur.zone;
-      } else if (profile.role === 'city_police') {
-        jurisdictionKey = 'hotelAddress.city';
-        jurisdictionValue = jur.city;
-      } else if (profile.role === 'kebele_police') {
-        jurisdictionKey = 'hotelAddress.kebele';
-        jurisdictionValue = jur.kebele;
-      } else if (profile.role === 'wereda_police') {
-        if (jur.city) {
-          jurisdictionKey = 'hotelAddress.city';
-          jurisdictionValue = jur.city;
-        } else if (jur.zone) {
-          jurisdictionKey = 'hotelAddress.zone';
-          jurisdictionValue = jur.zone;
-        } else if (jur.wereda) {
-          jurisdictionKey = 'hotelAddress.wereda';
-          jurisdictionValue = jur.wereda;
-        }
-      }
-      
-      if (!jurisdictionKey || !jurisdictionValue) {
-        setReports([]);
-        return;
-      }
-
-      reportsQuery = query(
-        collection(db, 'reports'),
-        where(jurisdictionKey, '==', jurisdictionValue)
-      );
-    }
+    let isEffectCancelled = false;
+    const scopeKey = buildReportScopeKey(user?.uid, profile);
+    activeScopeKeyRef.current = scopeKey;
 
     if (lastAlertUidRef.current !== (user?.uid || null)) {
       lastAlertUidRef.current = user?.uid || null;
       isFirstLoad.current = true;
       seenReportIdsRef.current = new Set();
+      reportsMapRef.current = new Map();
+      cacheMetaRef.current = { newestCreatedAt: '', lastStaySyncAt: '', fullSyncAt: 0 };
       setRealtimeToast(null);
       setLiveAlertReports([]);
     }
 
-    const unsubReports = onSnapshot(reportsQuery, { includeMetadataChanges: true }, (snapshot) => {
-      const rawData = snapshot.docs.map(doc => ({
-        id: doc.id,
-        _hasPendingWrites: doc.metadata.hasPendingWrites,
-        ...doc.data()
-      }));
-      
-      // Enforce exact hierarchical address match for police users
-      const scopedData = profile.role === 'receptionist' || profile.role === 'regional_police'
-        ? rawData
-        : rawData.filter((r: any) =>
-            doesAddressMatchJurisdiction(r.hotelAddress, profile.role, profile.policeJurisdiction)
+    let networkHeadReceived = false;
+    let warmCachedIds = new Set<string>();
+    let warmFullSyncAt = 0;
+    let warmLastStaySyncAt = '';
+
+    // 0ms Instant IndexedDB Hydration (brings previously cached reports & hotel lists immediately on open)
+    const cacheHydrationPromise = Promise.all([
+      getCachedReportSnapshot(scopeKey),
+      getCachedUsersSnapshot(scopeKey),
+    ]).then(([cachedReportsSnap, cachedUsersSnap]) => {
+      if (isEffectCancelled) return;
+      if (cachedUsersSnap?.users?.length) {
+        setAllUsers((prev) => (prev.length === 0 ? cachedUsersSnap.users : prev));
+        if (profile.role === 'regional_police') {
+          setPoliceUsers((prev) =>
+            prev.length === 0
+              ? cachedUsersSnap.users.filter((u: any) =>
+                  ['zone_police', 'city_police', 'wereda_police', 'kebele_police'].includes(u.role)
+                )
+              : prev
           );
-
-      // Sort client-side in deterministic chronological sequence
-      const sortedData = scopedData.sort((a: any, b: any) =>
-        compareReportsChronological(a, b, 'desc')
-      );
-
-      // Detect newly registered guest entries in real-time
-      const newlyAdded = isFirstLoad.current
-        ? []
-        : sortedData.filter((r: any) => !seenReportIdsRef.current.has(r.id));
-
-      seenReportIdsRef.current = new Set(sortedData.map((r: any) => r.id));
-
-      if (!isFirstLoad.current && newlyAdded.length > 0) {
-        playAlertChime();
-
-        if (profile.role !== 'receptionist') {
-          const latestReport = newlyAdded[0];
-          setRealtimeToast({ report: latestReport, count: newlyAdded.length });
-          if (toastTimerRef.current) {
-            clearTimeout(toastTimerRef.current);
-          }
-          toastTimerRef.current = setTimeout(() => {
-            setRealtimeToast(null);
-          }, 10000);
-
-          setLiveAlertReports((prev) => {
-            const existingIds = new Set(newlyAdded.map((n: any) => n.id));
-            return [...newlyAdded, ...prev.filter((p) => !existingIds.has(p.id))].slice(0, 10);
-          });
         }
       }
-      
-      reportsCountRef.current = sortedData.length;
-      isFirstLoad.current = false;
 
-      setReports(sortedData);
-      
-      // Real-time notifications for police (only for wanted matches)
-      if (profile.role !== 'receptionist') {
-        const unreadWanted = sortedData.filter((r: any) => !r.isReadByPolice && r.isWantedMatch);
-        setNotifications(unreadWanted);
+      if (cachedReportsSnap?.reports?.length && !networkHeadReceived) {
+        warmFullSyncAt = cachedReportsSnap.fullSyncAt || 0;
+        warmLastStaySyncAt = cachedReportsSnap.lastStaySyncAt || '';
+        cacheMetaRef.current = {
+          newestCreatedAt: cachedReportsSnap.newestCreatedAt || '',
+          lastStaySyncAt: warmLastStaySyncAt,
+          fullSyncAt: warmFullSyncAt,
+        };
+        const map = new Map<string, any>();
+        cachedReportsSnap.reports.forEach((r: any) => {
+          if (r?.id) map.set(r.id, r);
+        });
+        reportsMapRef.current = map;
+        warmCachedIds = new Set(map.keys());
+        seenReportIdsRef.current = new Set(map.keys());
+        const sortedCached = Array.from(map.values()).sort((a: any, b: any) =>
+          compareReportsChronological(a, b, 'desc')
+        );
+        reportsCountRef.current = sortedCached.length;
+        isFirstLoad.current = false;
+        setReports(sortedCached);
+        if (profile.role !== 'receptionist') {
+          setNotifications(sortedCached.filter((r: any) => !r.isReadByPolice && r.isWantedMatch));
+        }
       }
-    }, (error) => {
-      handleFirestoreError(error, OperationType.LIST, 'reports');
     });
+
+    const ingestLightReports = (docsData: any[]) => {
+      const photoBatch: { id: string; idCardUrl: string }[] = [];
+      const lightDocs = docsData.map((raw) => {
+        const { lightReport, extractedPhoto } = stripReportForListCache(raw);
+        if (extractedPhoto && raw.id) {
+          reportPhotoMapRef.current.set(raw.id, extractedPhoto);
+          photoBatch.push({ id: raw.id, idCardUrl: extractedPhoto });
+        }
+        return lightReport;
+      });
+      if (photoBatch.length > 0) {
+        saveCachedReportPhotosBatch(photoBatch);
+      }
+      return lightDocs;
+    };
+
+    const commitSortedReportsToStateAndCache = (
+      sortedData: any[],
+      opts?: { fullSyncAt?: number; lastStaySyncAt?: string }
+    ) => {
+      if (isEffectCancelled) return;
+      reportsCountRef.current = sortedData.length;
+      setReports(sortedData);
+      if (profile.role !== 'receptionist') {
+        setNotifications(sortedData.filter((r: any) => !r.isReadByPolice && r.isWantedMatch));
+      }
+      const newestCreatedAt =
+        sortedData[0]?.createdAt || cacheMetaRef.current.newestCreatedAt || new Date().toISOString();
+      const nextStaySync =
+        opts?.lastStaySyncAt || cacheMetaRef.current.lastStaySyncAt || new Date().toISOString();
+      const nextFullSync = opts?.fullSyncAt ?? cacheMetaRef.current.fullSyncAt;
+      cacheMetaRef.current = {
+        newestCreatedAt,
+        lastStaySyncAt: nextStaySync,
+        fullSyncAt: nextFullSync,
+      };
+      saveCachedReportSnapshot(scopeKey, {
+        reports: sortedData,
+        newestCreatedAt,
+        lastStaySyncAt: nextStaySync,
+        fullSyncAt: nextFullSync,
+      });
+    };
+
+    let unsubReports = () => {};
+    const isManualResync = archiveSyncTrigger > 0;
+
+    if (profile.role === 'regional_police') {
+      const HEAD_LIMIT = 40;
+      const BACKFILL_CHUNK = 60;
+      const headQuery = query(
+        collection(db, 'reports'),
+        orderBy('createdAt', 'desc'),
+        limit(HEAD_LIMIT)
+      );
+      let headFirstSnapshotHandled = false;
+      let backfillStarted = false;
+
+      const runProgressiveBackfill = async (
+        startCursor: QueryDocumentSnapshot<DocumentData>,
+        reconcileDeletions: boolean,
+        headIds: Set<string>
+      ) => {
+        if (backfillStarted || isEffectCancelled) return;
+        backfillStarted = true;
+        setIsSyncingArchive(true);
+        const authoritativeIds = new Set<string>(headIds);
+
+        try {
+          let cursor: QueryDocumentSnapshot<DocumentData> | null = startCursor;
+          while (cursor && !isEffectCancelled) {
+            const chunkQuery = query(
+              collection(db, 'reports'),
+              orderBy('createdAt', 'desc'),
+              startAfter(cursor),
+              limit(BACKFILL_CHUNK)
+            );
+            const chunkSnap = await getDocs(chunkQuery);
+            if (isEffectCancelled) break;
+
+            const rawChunk = chunkSnap.docs.map((d) => ({
+              id: d.id,
+              ...d.data(),
+            }));
+            const lightChunk = ingestLightReports(rawChunk);
+            lightChunk.forEach((r) => {
+              if (r?.id) {
+                authoritativeIds.add(r.id);
+                reportsMapRef.current.set(r.id, r);
+                seenReportIdsRef.current.add(r.id);
+              }
+            });
+
+            const reachedEnd = chunkSnap.docs.length < BACKFILL_CHUNK;
+            if (reachedEnd && reconcileDeletions) {
+              for (const existingId of Array.from(reportsMapRef.current.keys())) {
+                if (!authoritativeIds.has(existingId)) {
+                  reportsMapRef.current.delete(existingId);
+                }
+              }
+            }
+
+            const sortedAll = Array.from(reportsMapRef.current.values()).sort((a: any, b: any) =>
+              compareReportsChronological(a, b, 'desc')
+            );
+            commitSortedReportsToStateAndCache(
+              sortedAll,
+              reachedEnd
+                ? { fullSyncAt: Date.now(), lastStaySyncAt: new Date().toISOString() }
+                : undefined
+            );
+
+            if (reachedEnd) break;
+            cursor = chunkSnap.docs[chunkSnap.docs.length - 1];
+            // Yield brief tick to keep mobile touch/scrolling responsive
+            await new Promise((r) => setTimeout(r, 15));
+          }
+        } catch (err) {
+          console.warn('Progressive report archive sync warning:', err);
+        } finally {
+          if (!isEffectCancelled) {
+            setIsSyncingArchive(false);
+          }
+        }
+      };
+
+      const runStayUpdateDelta = async (sinceIso: string) => {
+        if (!sinceIso || isEffectCancelled) return;
+        try {
+          const deltaSnap = await getDocs(
+            query(collection(db, 'reports'), where('stayUpdatedAt', '>', sinceIso))
+          );
+          if (isEffectCancelled || deltaSnap.empty) {
+            cacheMetaRef.current.lastStaySyncAt = new Date().toISOString();
+            return;
+          }
+          const lightDeltas = ingestLightReports(
+            deltaSnap.docs.map((d) => ({ id: d.id, ...d.data() }))
+          );
+          lightDeltas.forEach((r) => {
+            if (r?.id) {
+              reportsMapRef.current.set(r.id, r);
+              seenReportIdsRef.current.add(r.id);
+            }
+          });
+          const sortedAll = Array.from(reportsMapRef.current.values()).sort((a: any, b: any) =>
+            compareReportsChronological(a, b, 'desc')
+          );
+          commitSortedReportsToStateAndCache(sortedAll, {
+            lastStaySyncAt: new Date().toISOString(),
+          });
+        } catch (err) {
+          console.warn('Stay delta sync warning:', err);
+        }
+      };
+
+      unsubReports = onSnapshot(
+        headQuery,
+        async (snapshot) => {
+          await cacheHydrationPromise;
+          if (isEffectCancelled) return;
+          networkHeadReceived = true;
+
+          const rawHead = snapshot.docs.map((d) => ({
+            id: d.id,
+            ...d.data(),
+          }));
+          const lightHead = ingestLightReports(rawHead);
+          const headIds = new Set<string>();
+
+          const newlyAdded = !headFirstSnapshotHandled || isFirstLoad.current
+            ? []
+            : lightHead.filter((r: any) => !seenReportIdsRef.current.has(r.id));
+
+          lightHead.forEach((r: any) => {
+            if (r?.id) {
+              headIds.add(r.id);
+              reportsMapRef.current.set(r.id, r);
+              seenReportIdsRef.current.add(r.id);
+            }
+          });
+
+          if (!headFirstSnapshotHandled && snapshot.docs.length < HEAD_LIMIT) {
+            // Fewer than HEAD_LIMIT total reports exist -> head IS the full authoritative dataset
+            for (const existingId of Array.from(reportsMapRef.current.keys())) {
+              if (!headIds.has(existingId)) {
+                reportsMapRef.current.delete(existingId);
+              }
+            }
+          }
+
+          const sortedAll = Array.from(reportsMapRef.current.values()).sort((a: any, b: any) =>
+            compareReportsChronological(a, b, 'desc')
+          );
+
+          if (headFirstSnapshotHandled && newlyAdded.length > 0) {
+            playAlertChime();
+            const latestReport = newlyAdded[0];
+            setRealtimeToast({ report: latestReport, count: newlyAdded.length });
+            if (toastTimerRef.current) {
+              clearTimeout(toastTimerRef.current);
+            }
+            toastTimerRef.current = setTimeout(() => {
+              setRealtimeToast(null);
+            }, 10000);
+
+            setLiveAlertReports((prev) => {
+              const existingIds = new Set(newlyAdded.map((n: any) => n.id));
+              return [...newlyAdded, ...prev.filter((p) => !existingIds.has(p.id))].slice(0, 10);
+            });
+          }
+
+          const isCompleteInHead = snapshot.docs.length < HEAD_LIMIT;
+          commitSortedReportsToStateAndCache(
+            sortedAll,
+            isCompleteInHead
+              ? { fullSyncAt: Date.now(), lastStaySyncAt: new Date().toISOString() }
+              : undefined
+          );
+
+          if (!headFirstSnapshotHandled) {
+            headFirstSnapshotHandled = true;
+            isFirstLoad.current = false;
+
+            if (!isCompleteInHead && snapshot.docs.length > 0) {
+              const lastHeadDoc = snapshot.docs[snapshot.docs.length - 1];
+              const headOverlapsWarmCache =
+                warmCachedIds.size > HEAD_LIMIT &&
+                lightHead.some((r: any) => warmCachedIds.has(r.id));
+              const isWarmCacheFresh =
+                warmFullSyncAt > 0 && Date.now() - warmFullSyncAt < 2 * 60 * 60 * 1000;
+
+              if (!headOverlapsWarmCache || !isWarmCacheFresh || isManualResync) {
+                runProgressiveBackfill(lastHeadDoc, true, headIds);
+              } else if (warmLastStaySyncAt) {
+                runStayUpdateDelta(warmLastStaySyncAt);
+              }
+            }
+          }
+        },
+        (error) => {
+          handleFirestoreError(error, OperationType.LIST, 'reports');
+        }
+      );
+    } else {
+      let reportsQuery: Query<DocumentData>;
+      if (profile.role === 'receptionist') {
+        reportsQuery = query(
+          collection(db, 'reports'),
+          where('receptionistUid', '==', user?.uid)
+        );
+      } else {
+        // Zone/City/Wereda/Kebele Police - single-field scope to avoid composite index requirements
+        const jur = profile.policeJurisdiction || {};
+        let jurisdictionKey = '';
+        let jurisdictionValue = '';
+
+        if (profile.role === 'zone_police') {
+          jurisdictionKey = 'hotelAddress.zone';
+          jurisdictionValue = jur.zone;
+        } else if (profile.role === 'city_police') {
+          jurisdictionKey = 'hotelAddress.city';
+          jurisdictionValue = jur.city;
+        } else if (profile.role === 'kebele_police') {
+          jurisdictionKey = 'hotelAddress.kebele';
+          jurisdictionValue = jur.kebele;
+        } else if (profile.role === 'wereda_police') {
+          if (jur.city) {
+            jurisdictionKey = 'hotelAddress.city';
+            jurisdictionValue = jur.city;
+          } else if (jur.zone) {
+            jurisdictionKey = 'hotelAddress.zone';
+            jurisdictionValue = jur.zone;
+          } else if (jur.wereda) {
+            jurisdictionKey = 'hotelAddress.wereda';
+            jurisdictionValue = jur.wereda;
+          }
+        }
+
+        if (!jurisdictionKey || !jurisdictionValue) {
+          setReports([]);
+          return;
+        }
+
+        reportsQuery = query(
+          collection(db, 'reports'),
+          where(jurisdictionKey, '==', jurisdictionValue)
+        );
+      }
+
+      const handleScopedSnapshot = async (snapshot: any) => {
+        await cacheHydrationPromise;
+        if (isEffectCancelled) return;
+        networkHeadReceived = true;
+
+        const rawData = snapshot.docs.map((d: any) => ({
+          id: d.id,
+          _hasPendingWrites: profile.role === 'receptionist' ? d.metadata.hasPendingWrites : false,
+          ...d.data(),
+        }));
+
+        const scopedData =
+          profile.role === 'receptionist'
+            ? rawData
+            : rawData.filter((r: any) =>
+                doesAddressMatchJurisdiction(r.hotelAddress, profile.role, profile.policeJurisdiction)
+              );
+
+        const lightData = ingestLightReports(scopedData);
+        const sortedData = lightData.sort((a: any, b: any) =>
+          compareReportsChronological(a, b, 'desc')
+        );
+
+        const nextMap = new Map<string, any>();
+        sortedData.forEach((r: any) => {
+          if (r?.id) nextMap.set(r.id, r);
+        });
+        reportsMapRef.current = nextMap;
+
+        const newlyAdded = isFirstLoad.current
+          ? []
+          : sortedData.filter((r: any) => !seenReportIdsRef.current.has(r.id));
+
+        seenReportIdsRef.current = new Set(sortedData.map((r: any) => r.id));
+
+        if (!isFirstLoad.current && newlyAdded.length > 0) {
+          playAlertChime();
+          if (profile.role !== 'receptionist') {
+            const latestReport = newlyAdded[0];
+            setRealtimeToast({ report: latestReport, count: newlyAdded.length });
+            if (toastTimerRef.current) {
+              clearTimeout(toastTimerRef.current);
+            }
+            toastTimerRef.current = setTimeout(() => {
+              setRealtimeToast(null);
+            }, 10000);
+
+            setLiveAlertReports((prev) => {
+              const existingIds = new Set(newlyAdded.map((n: any) => n.id));
+              return [...newlyAdded, ...prev.filter((p) => !existingIds.has(p.id))].slice(0, 10);
+            });
+          }
+        }
+
+        isFirstLoad.current = false;
+        commitSortedReportsToStateAndCache(sortedData, {
+          fullSyncAt: Date.now(),
+          lastStaySyncAt: new Date().toISOString(),
+        });
+      };
+
+      unsubReports =
+        profile.role === 'receptionist'
+          ? onSnapshot(reportsQuery, { includeMetadataChanges: true }, handleScopedSnapshot, (error) => {
+              handleFirestoreError(error, OperationType.LIST, 'reports');
+            })
+          : onSnapshot(reportsQuery, handleScopedSnapshot, (error) => {
+              handleFirestoreError(error, OperationType.LIST, 'reports');
+            });
+    }
 
     const unsubWanted = onSnapshot(collection(db, 'wanted_persons'), (snapshot) => {
       setWantedPersons(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })));
@@ -1813,6 +2372,7 @@ export const Dashboard: React.FC = () => {
       unsubUsers = onSnapshot(query(collection(db, 'users')), (snapshot) => {
         const usersData = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
         setAllUsers(usersData);
+        saveCachedUsersSnapshot(scopeKey, usersData);
         const officers = usersData.filter((u: any) =>
           ['zone_police', 'city_police', 'wereda_police', 'kebele_police'].includes(u.role)
         );
@@ -1863,6 +2423,7 @@ export const Dashboard: React.FC = () => {
                   doesAddressMatchJurisdiction(u.hotelAddress, profile.role, profile.policeJurisdiction)
               );
             setAllUsers(usersData);
+            saveCachedUsersSnapshot(scopeKey, usersData);
           },
           (error) => {
             handleFirestoreError(error, OperationType.LIST, 'users');
@@ -1957,7 +2518,7 @@ export const Dashboard: React.FC = () => {
           new Date(b.createdAt || 0).getTime() -
           new Date(a.createdAt || 0).getTime()
       );
-      const nowMs = Date.now();
+      const nowMs = getAccurateNowMs();
       const activeTokens = sorted
         .filter((a) => {
           const expMs = new Date(a.expiresAt).getTime();
@@ -2064,6 +2625,8 @@ export const Dashboard: React.FC = () => {
     }
 
     return () => {
+      isEffectCancelled = true;
+      setIsSyncingArchive(false);
       unsubReports();
       unsubWanted();
       unsubPoliceContacts();
@@ -2078,7 +2641,7 @@ export const Dashboard: React.FC = () => {
         clearTimeout(msgToastTimerRef.current);
       }
     };
-  }, [profile, user]);
+  }, [profile, user, archiveSyncTrigger]);
 
   const handleSendDirectMessage = async (recipient: MessagingContact, body: string) => {
     if (!user || !profile || !myCommUid) {
@@ -2096,7 +2659,7 @@ export const Dashboard: React.FC = () => {
     const recipientDisplayName = (String(recipient.name || '').trim() || 'User').slice(0, 100);
     const senderRoleStr = (String(profile.role || '').trim() || 'user').slice(0, 40);
     const recipientRoleStr = (String(recipient.role || '').trim() || 'user').slice(0, 40);
-    const nowIso = new Date().toISOString();
+    const nowIso = getAccurateNow().toISOString();
     try {
       await addDoc(collection(db, 'direct_messages'), {
         senderUid: myCommUid,
@@ -2126,7 +2689,7 @@ export const Dashboard: React.FC = () => {
     const cleanBody = body.trim().slice(0, 2000);
     if (!cleanBody || recipients.length === 0) return 0;
 
-    const nowIso = new Date().toISOString();
+    const nowIso = getAccurateNow().toISOString();
     const senderName = 'የክልል ፖሊስ አድሚን / Regional Admin';
     let sent = 0;
     const chunkSize = 400;
@@ -2157,7 +2720,7 @@ export const Dashboard: React.FC = () => {
 
   const handleMarkMessagesRead = async (messageIds: string[]) => {
     if (!user || messageIds.length === 0) return;
-    const nowIso = new Date().toISOString();
+    const nowIso = getAccurateNow().toISOString();
     const chunkSize = 400;
     for (let i = 0; i < messageIds.length; i += chunkSize) {
       const chunk = messageIds.slice(i, i + chunkSize);
@@ -2192,9 +2755,9 @@ export const Dashboard: React.FC = () => {
       throw new Error('Only Regional Police Admin can post announcements');
     }
     const cleanDays = Math.max(1, Math.min(365, Math.floor(payload.durationDays || 1)));
-    const nowDate = new Date();
+    const nowDate = getAccurateNow();
     const nowIso = nowDate.toISOString();
-    const expiresAt = addDays(nowDate, cleanDays).toISOString();
+    const expiresAt = new Date(nowDate.getTime() + cleanDays * 86400000).toISOString();
     try {
       await addDoc(collection(db, 'announcements'), {
         title: payload.title.trim().slice(0, 140),
@@ -2219,7 +2782,7 @@ export const Dashboard: React.FC = () => {
     try {
       await updateDoc(doc(db, 'announcements', ann.id), {
         isActive: !ann.isActive,
-        updatedAt: new Date().toISOString(),
+        updatedAt: getAccurateNow().toISOString(),
       });
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `announcements/${ann.id}`);
@@ -2232,11 +2795,11 @@ export const Dashboard: React.FC = () => {
   ) => {
     if (!user || profile?.role !== 'regional_police') return;
     const cleanDays = Math.max(1, Math.min(365, Math.floor(newDays || 1)));
-    const nowDate = new Date();
+    const nowDate = getAccurateNow();
     try {
       await updateDoc(doc(db, 'announcements', ann.id), {
         durationDays: cleanDays,
-        expiresAt: addDays(nowDate, cleanDays).toISOString(),
+        expiresAt: new Date(nowDate.getTime() + cleanDays * 86400000).toISOString(),
         isActive: true,
         updatedAt: nowDate.toISOString(),
       });
@@ -2266,16 +2829,16 @@ export const Dashboard: React.FC = () => {
       setReportFormError(null);
       setIsUploading(true);
       
-      // Lightweight mobile-friendly compression (< 160KB) to save bandwidth & speed up sync
+      // Lightweight mobile-friendly compression (< 80KB) to save bandwidth & speed up sync
       const options = {
-        maxSizeMB: 0.16,
-        maxWidthOrHeight: 720,
-        initialQuality: 0.78,
+        maxSizeMB: 0.08,
+        maxWidthOrHeight: 680,
+        initialQuality: 0.75,
         useWebWorker: true
       };
       const compressedFile = await imageCompression(file, options);
 
-      // Convert to Base64 string
+      // Convert to Base64 string for instant preview & offline fallback
       const reader = new FileReader();
       reader.readAsDataURL(compressedFile);
       reader.onloadend = () => {
@@ -2334,10 +2897,42 @@ export const Dashboard: React.FC = () => {
         p.fullName.toLowerCase().includes(formData.guestName.toLowerCase())
       );
 
-      const now = new Date();
-      const checkInIso = now.toISOString();
+      const isCurrentlyOffline = typeof navigator !== 'undefined' && !navigator.onLine;
+      const newReportRef = doc(collection(db, 'reports'));
+
+      // Keep local photo cached immediately & try fast Storage upload (300x smaller Firestore doc), falling back to Base64 seamlessly
+      let finalIdCardUrl = formData.idCardUrl;
+      if (finalIdCardUrl.startsWith('data:image/')) {
+        reportPhotoMapRef.current.set(newReportRef.id, finalIdCardUrl);
+        saveCachedReportPhoto(newReportRef.id, finalIdCardUrl);
+        if (!isCurrentlyOffline) {
+          try {
+            const res = await fetch(finalIdCardUrl);
+            const blob = await res.blob();
+            const storageRef = ref(storage, `report_id_cards/${resolvedReceptionistUid}_${newReportRef.id}.jpg`);
+            const uploadTask = uploadBytes(storageRef, blob, { contentType: blob.type || 'image/jpeg' }).then((snap) =>
+              getDownloadURL(snap.ref)
+            );
+            const uploadedUrl = await Promise.race([
+              uploadTask,
+              new Promise<null>((resolve) => setTimeout(() => resolve(null), 3500))
+            ]);
+            if (uploadedUrl) {
+              finalIdCardUrl = uploadedUrl;
+            }
+          } catch {
+            // Fall back to compact Base64 automatically
+          }
+        }
+      }
+
+      // Stamp exact server-calibrated UTC/Ethiopia timestamp right at report dispatch
+      const submissionTime = await getAccurateSubmissionDate();
+      const checkInIso = submissionTime.toISOString();
       const plannedDays = Math.max(1, Math.min(365, Math.floor(Number(formData.stayDays) || 1)));
-      const expectedCheckOutIso = new Date(now.getTime() + plannedDays * 86400000).toISOString();
+      const expectedCheckOutIso = new Date(
+        submissionTime.getTime() + plannedDays * 86400000
+      ).toISOString();
 
       const reportPayload = {
         guestName: formData.guestName.trim(),
@@ -2347,7 +2942,7 @@ export const Dashboard: React.FC = () => {
         purpose: formData.purpose.trim(),
         nationality: formData.nationality.trim(),
         roomNumber: formData.roomNumber.trim(),
-        idCardUrl: formData.idCardUrl,
+        idCardUrl: finalIdCardUrl,
         receptionistUid: resolvedReceptionistUid,
         hotelName: resolvedHotelName,
         hotelAddress: resolvedHotelAddress,
@@ -2361,9 +2956,7 @@ export const Dashboard: React.FC = () => {
         createdAt: checkInIso
       };
 
-      const newReportRef = doc(collection(db, 'reports'));
       const writePromise = setDoc(newReportRef, reportPayload);
-      const isCurrentlyOffline = typeof navigator !== 'undefined' && !navigator.onLine;
 
       let queuedLocally = isCurrentlyOffline;
       if (!isCurrentlyOffline) {
@@ -2417,7 +3010,7 @@ export const Dashboard: React.FC = () => {
     try {
       setIsUpdatingStay(true);
       setStayActionFeedback(null);
-      const now = new Date();
+      const now = await getAccurateSubmissionDate();
       const checkInMs = new Date(report.checkInAt || report.createdAt).getTime();
       const prevDays = typeof report.stayDays === 'number' && report.stayDays >= 1 ? report.stayDays : 1;
       const prevExpectedMs = report.expectedCheckOutAt
@@ -2454,6 +3047,7 @@ export const Dashboard: React.FC = () => {
         updatePromise.catch((e) => console.error('Offline stay extend sync error:', e));
       }
 
+      upsertLocalReportCache(report.id, updateFields);
       setSelectedReport((prev: any) => (prev?.id === report.id ? { ...prev, ...updateFields } : prev));
       setExtendDaysInput(1);
       setStayActionFeedback({
@@ -2486,7 +3080,7 @@ export const Dashboard: React.FC = () => {
       setIsUpdatingStay(true);
       setUpdatingStayId(report.id);
       setStayActionFeedback(null);
-      const now = new Date();
+      const now = await getAccurateSubmissionDate();
       const nowIso = now.toISOString();
       const checkInMs = new Date(report.checkInAt || report.createdAt).getTime();
       const prevDays = typeof report.stayDays === 'number' && report.stayDays >= 1 ? report.stayDays : null;
@@ -2526,6 +3120,7 @@ export const Dashboard: React.FC = () => {
         updatePromise.catch((e) => console.error('Offline checkout sync error:', e));
       }
 
+      upsertLocalReportCache(report.id, updateFields);
       setSelectedReport((prev: any) => (prev?.id === report.id ? { ...prev, ...updateFields } : prev));
       setStayActionFeedback({
         type: 'success',
@@ -2555,7 +3150,7 @@ export const Dashboard: React.FC = () => {
       setIsUpdatingStay(true);
       setUpdatingStayId(report.id);
       setStayActionFeedback(null);
-      const nowIso = new Date().toISOString();
+      const nowIso = (await getAccurateSubmissionDate()).toISOString();
       const updatePromise = updateDoc(doc(db, 'reports', report.id), {
         stayStatus: 'active',
         actualCheckOutAt: deleteField(),
@@ -2577,6 +3172,11 @@ export const Dashboard: React.FC = () => {
         updatePromise.catch((e) => console.error('Offline reactivate sync error:', e));
       }
 
+      upsertLocalReportCache(
+        report.id,
+        { stayStatus: 'active', stayUpdatedAt: nowIso },
+        ['actualCheckOutAt', 'checkOutType']
+      );
       setSelectedReport((prev: any) => {
         if (prev?.id !== report.id) return prev;
         const copy = { ...prev, stayStatus: 'active', stayUpdatedAt: nowIso };
@@ -2611,7 +3211,7 @@ export const Dashboard: React.FC = () => {
 
     try {
       setIsBulkCheckingOutOverdue(true);
-      const nowIso = new Date().toISOString();
+      const nowIso = (await getAccurateSubmissionDate()).toISOString();
       const chunks: any[][] = [];
       for (let i = 0; i < overdueList.length; i += 400) {
         chunks.push(overdueList.slice(i, i + 400));
@@ -2643,6 +3243,15 @@ export const Dashboard: React.FC = () => {
         }
       }
 
+      overdueList.forEach((r) => {
+        upsertLocalReportCache(r.id, {
+          stayStatus: 'checked_out',
+          actualCheckOutAt: nowIso,
+          checkOutType: 'overdue',
+          stayUpdatedAt: nowIso,
+        });
+      });
+
       setConfirmBulkOverdueScope('none');
       setStayActionFeedback({
         type: 'success',
@@ -2664,6 +3273,7 @@ export const Dashboard: React.FC = () => {
   const markAsRead = async (reportId: string) => {
     setLiveAlertReports((prev) => prev.filter((r) => r.id !== reportId));
     setRealtimeToast((prev) => (prev?.report?.id === reportId ? null : prev));
+    upsertLocalReportCache(reportId, { isReadByPolice: true });
     try {
       await updateDoc(doc(db, 'reports', reportId), { isReadByPolice: true });
     } catch (err) {
@@ -2673,27 +3283,18 @@ export const Dashboard: React.FC = () => {
 
   const renderOverview = () => {
     const daysCount = chartRange === '7d' ? 7 : chartRange === '14d' ? 14 : 30;
+    const todayDate = getAccurateNow();
     const dayBuckets = Array.from({ length: daysCount }, (_, i) => {
-      const d = new Date();
-      d.setDate(d.getDate() - (daysCount - 1 - i));
+      const d = shiftEthiopiaDays(todayDate, -(daysCount - 1 - i));
       return {
-        isoKey: format(d, 'yyyy-MM-dd'),
-        label: format(d, 'MMM dd'),
-        fullDate: format(d, 'MMM dd, yyyy'),
+        isoKey: getEthiopiaDayKey(d),
+        label: formatEthiopiaShortDate(d),
+        fullDate: formatEthiopiaDate(d),
       };
     });
 
-    const reportsByDay = new Map<string, { total: number; wanted: number }>();
-    reports.forEach((r) => {
-      if (!r.createdAt) return;
-      const parsed = new Date(r.createdAt);
-      if (Number.isNaN(parsed.getTime())) return;
-      const key = format(parsed, 'yyyy-MM-dd');
-      const current = reportsByDay.get(key) || { total: 0, wanted: 0 };
-      current.total += 1;
-      if (r.isWantedMatch) current.wanted += 1;
-      reportsByDay.set(key, current);
-    });
+    const { reportsByDay, dailyGroupsMap, overviewEarliestMs: memoEarliestMs } = overviewDailyStats;
+    let overviewEarliestMs = memoEarliestMs;
 
     const chartData = dayBuckets.map((bucket) => {
       const stats = reportsByDay.get(bucket.isoKey) || { total: 0, wanted: 0 };
@@ -2707,67 +3308,16 @@ export const Dashboard: React.FC = () => {
 
     const periodTotalEntries = chartData.reduce((sum, d) => sum + d.entries, 0);
     const dailyAverage = (periodTotalEntries / daysCount).toFixed(1);
-    const todayDate = new Date();
-    const todayKey = currentDayKey || format(todayDate, 'yyyy-MM-dd');
+    const todayKey = currentDayKey || getEthiopiaDayKey(todayDate);
     const todayEntries = reportsByDay.get(todayKey)?.total || 0;
     const peakDay = chartData.reduce(
       (max, curr) => (curr.entries > max.entries ? curr : max),
       chartData[0] || { name: '-', entries: 0, fullDate: '-' }
     );
 
-    // Collect & group all submitted reports day-by-day, then enumerate EVERY continuous calendar day
-    const dailyGroupsMap = new Map<
-      string,
-      {
-        total: number;
-        wantedCount: number;
-        unreadCount: number;
-        hotels: Set<string>;
-        hotelUids: Set<string>;
-        latestTime: string;
-      }
-    >();
-
-    let overviewEarliestMs = Infinity;
-    reports.forEach((r) => {
-      if (!r.createdAt) return;
-      const parsed = new Date(r.createdAt);
-      if (Number.isNaN(parsed.getTime())) return;
-      overviewEarliestMs = Math.min(overviewEarliestMs, parsed.getTime());
-      const key = format(parsed, 'yyyy-MM-dd');
-      const timeStr = format(parsed, 'HH:mm');
-      const existing = dailyGroupsMap.get(key);
-      if (existing) {
-        existing.total += 1;
-        if (r.isWantedMatch) existing.wantedCount += 1;
-        if (!r.isReadByPolice) existing.unreadCount += 1;
-        if (r.hotelName) existing.hotels.add(r.hotelName);
-        if (r.receptionistUid) existing.hotelUids.add(r.receptionistUid);
-      } else {
-        dailyGroupsMap.set(key, {
-          total: 1,
-          wantedCount: r.isWantedMatch ? 1 : 0,
-          unreadCount: !r.isReadByPolice ? 1 : 0,
-          hotels: new Set(r.hotelName ? [r.hotelName] : []),
-          hotelUids: new Set(r.receptionistUid ? [r.receptionistUid] : []),
-          latestTime: timeStr,
-        });
-      }
-    });
-
-    scopedRegisteredHotels.forEach((h) => {
-      if (!h.createdAt) return;
-      const ms = new Date(h.createdAt).getTime();
-      if (!Number.isNaN(ms)) overviewEarliestMs = Math.min(overviewEarliestMs, ms);
-    });
-    if (profile?.role === 'receptionist' && profile?.createdAt) {
-      const ms = new Date(profile.createdAt).getTime();
-      if (!Number.isNaN(ms)) overviewEarliestMs = Math.min(overviewEarliestMs, ms);
-    }
-
     const overviewStartDate = Number.isFinite(overviewEarliestMs)
       ? new Date(overviewEarliestMs)
-      : subDays(todayDate, 6);
+      : shiftEthiopiaDays(todayDate, -6);
     const allCalendarDays = enumerateCalendarDaysDescending(overviewStartDate, todayDate, 365);
 
     const dailyCollectedList = allCalendarDays.map((calDay) => {
@@ -2783,8 +3333,7 @@ export const Dashboard: React.FC = () => {
       let expectedHotelsCount = 1;
 
       if (profile?.role !== 'receptionist') {
-        const [yy, mm, dd] = calDay.dateKey.split('-').map(Number);
-        const dayEndMs = new Date(yy, mm - 1, dd, 23, 59, 59, 999).getTime();
+        const dayEndMs = getEthiopiaDayEndMs(calDay.dateKey);
         const expectedHotels = scopedRegisteredHotels.filter((h) => {
           if (!h.createdAt) return true;
           const ms = new Date(h.createdAt).getTime();
@@ -2852,9 +3401,7 @@ export const Dashboard: React.FC = () => {
         ? reports
         : reports.filter((r) => {
             if (!r.createdAt) return false;
-            const parsed = new Date(r.createdAt);
-            if (Number.isNaN(parsed.getTime())) return false;
-            return format(parsed, 'yyyy-MM-dd') === activeDayKey;
+            return getEthiopiaDayKey(r.createdAt) === activeDayKey;
           });
 
     const liveTotalPages = Math.max(1, Math.ceil(liveTableReports.length / REPORTS_PAGE_SIZE));
@@ -3106,10 +3653,10 @@ export const Dashboard: React.FC = () => {
                           </p>
                           <p className="text-[11px] text-slate-500 tabular-nums mt-0.5">
                             {stay.actualCheckOutDate
-                              ? `የወጡበት: ${format(stay.actualCheckOutDate, 'MMM dd, HH:mm')}`
+                              ? `የወጡበት: ${formatEthiopiaShortDate(stay.actualCheckOutDate)}, ${formatEthiopiaTime(stay.actualCheckOutDate)}`
                               : stay.expectedCheckOutDate
-                                ? `መውጫ: ${format(stay.expectedCheckOutDate, 'MMM dd, yyyy')}${stay.overdueLabel ? ` (${stay.overdueLabel})` : ''}`
-                                : `ገብቷል: ${format(new Date(report.createdAt), 'MMM dd')}`}
+                                ? `መውጫ: ${formatEthiopiaDate(stay.expectedCheckOutDate)}${stay.overdueLabel ? ` (${stay.overdueLabel})` : ''}`
+                                : `ገብቷል: ${formatEthiopiaShortDate(report.createdAt)}`}
                           </p>
                         </div>
                         <span className={cn('px-2 py-0.5 rounded-md border text-[10px] font-extrabold whitespace-nowrap shrink-0', stay.badgeTone)}>
@@ -3224,8 +3771,8 @@ export const Dashboard: React.FC = () => {
               </div>
             </div>
 
-            <div className="h-64 sm:h-80 w-full min-w-0 min-h-[250px]">
-              <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={250} initialDimension={{ width: 520, height: 260 }}>
+            <div className="h-[260px] sm:h-[300px] w-full min-w-0">
+              <ResponsiveContainer width="100%" height={260} minWidth={0}>
                 {chartType === 'area' ? (
                   <AreaChart data={chartData} margin={{ top: 10, right: 12, left: -12, bottom: 0 }}>
                     <defs>
@@ -3329,8 +3876,8 @@ export const Dashboard: React.FC = () => {
                     <p className="text-xs text-slate-500 font-medium mt-0.5">የሁኔታዎች ስርጭት · Real-time</p>
                   </div>
                 </div>
-                <div className="h-56 w-full min-w-0 min-h-[220px]">
-                  <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={220} initialDimension={{ width: 320, height: 220 }}>
+                <div className="h-[220px] w-full min-w-0">
+                  <ResponsiveContainer width="100%" height={220} minWidth={0}>
                     <PieChart cx="50%" cy="50%">
                       <Pie
                         data={statusData}
@@ -4026,8 +4573,8 @@ export const Dashboard: React.FC = () => {
                           <p className="text-[11px] text-slate-400 truncate">{formatAddressSummary(report.hotelAddress)}</p>
                         </div>
                         <div className="text-right shrink-0 tabular-nums text-[11px] text-slate-500">
-                          <p className="font-semibold">{format(new Date(report.createdAt), 'MMM dd')}</p>
-                          <p>{format(new Date(report.createdAt), 'HH:mm')}</p>
+                          <p className="font-semibold">{formatEthiopiaShortDate(report.createdAt)}</p>
+                          <p>{formatEthiopiaTime(report.createdAt)}</p>
                         </div>
                       </div>
                       <div className="pt-1 flex items-center justify-between gap-2 text-xs font-bold text-amber-700">
@@ -4129,11 +4676,11 @@ export const Dashboard: React.FC = () => {
                           <td className="px-6 py-4 tabular-nums">
                             <div className="flex items-center text-xs font-semibold text-slate-700">
                               <Calendar className="w-3.5 h-3.5 mr-1.5 text-slate-400" />
-                              {format(new Date(report.createdAt), 'MMM dd, yyyy')}
+                              {formatEthiopiaDate(report.createdAt)}
                             </div>
                             <div className="flex items-center text-[11px] text-slate-500 font-medium mt-0.5">
                               <Clock className="w-3 h-3 mr-1 text-slate-400" />
-                              {format(new Date(report.createdAt), 'HH:mm')}
+                              {formatEthiopiaTime(report.createdAt)}
                             </div>
                           </td>
                           <td className="px-6 py-4">
@@ -4897,9 +5444,8 @@ export const Dashboard: React.FC = () => {
         selectedFolderDayFilter === 'all'
           ? hotelReports
           : hotelReports.filter((r) => {
-              const parsed = r.createdAt ? new Date(r.createdAt) : null;
-              if (!parsed || Number.isNaN(parsed.getTime())) return false;
-              return format(parsed, 'yyyy-MM-dd') === selectedFolderDayFilter;
+              if (!r.createdAt) return false;
+              return getEthiopiaDayKey(r.createdAt) === selectedFolderDayFilter;
             });
 
       const visibleFolderReports = dayFilteredReports.filter((r) => {
@@ -5300,7 +5846,7 @@ export const Dashboard: React.FC = () => {
                         >
                           <td className="px-3 py-2 text-slate-400 tabular-nums">{rowNumber}</td>
                           <td className="px-3 py-2 whitespace-nowrap tabular-nums text-slate-600">
-                            {format(new Date(report.createdAt), 'MMM dd, yyyy HH:mm')}
+                            {formatEthiopiaDateTime(report.createdAt)}
                           </td>
                           <td className="px-3 py-2">
                             <div className="flex items-center gap-1.5">
@@ -5329,7 +5875,7 @@ export const Dashboard: React.FC = () => {
                             {departureDisplayDate && (
                               <span className="text-[11px] text-slate-500 block mt-0.5 tabular-nums">
                                 {stay.actualCheckOutDate ? 'የወጡበት: ' : 'መውጫ: '}
-                                {format(departureDisplayDate, 'MMM dd, yyyy')}
+                                {formatEthiopiaDate(departureDisplayDate)}
                               </span>
                             )}
                           </td>
@@ -6005,7 +6551,7 @@ export const Dashboard: React.FC = () => {
               <div className="flex items-center justify-between pt-4 border-t border-slate-100">
                 <div className="flex items-center text-xs font-semibold text-slate-500">
                   <Calendar className="w-3.5 h-3.5 mr-1.5 text-slate-400" />
-                  {format(new Date(person.createdAt), 'MMM dd, yyyy')}
+                  {formatEthiopiaDate(person.createdAt)}
                 </div>
                 <div className="flex items-center space-x-2">
                   {profile?.role === 'regional_police' && (
@@ -6055,33 +6601,36 @@ export const Dashboard: React.FC = () => {
         id: 'today',
         label: 'ዛሬ / Today',
         getRange: () => {
-          const d = format(new Date(), 'yyyy-MM-dd');
+          const d = getEthiopiaDayKey(getAccurateNow());
           return { from: d, to: d };
         },
       },
       {
         id: '7d',
         label: 'Last 7 Days',
-        getRange: () => ({
-          from: format(subDays(new Date(), 6), 'yyyy-MM-dd'),
-          to: format(new Date(), 'yyyy-MM-dd'),
-        }),
+        getRange: () => {
+          const now = getAccurateNow();
+          return {
+            from: getEthiopiaDayKey(shiftEthiopiaDays(now, -6)),
+            to: getEthiopiaDayKey(now),
+          };
+        },
       },
       {
         id: '30d',
         label: 'Last 30 Days',
-        getRange: () => ({
-          from: format(subDays(new Date(), 29), 'yyyy-MM-dd'),
-          to: format(new Date(), 'yyyy-MM-dd'),
-        }),
+        getRange: () => {
+          const now = getAccurateNow();
+          return {
+            from: getEthiopiaDayKey(shiftEthiopiaDays(now, -29)),
+            to: getEthiopiaDayKey(now),
+          };
+        },
       },
       {
         id: 'month',
         label: 'This Month',
-        getRange: () => ({
-          from: format(startOfMonth(new Date()), 'yyyy-MM-dd'),
-          to: format(endOfMonth(new Date()), 'yyyy-MM-dd'),
-        }),
+        getRange: () => getEthiopiaMonthBounds(getAccurateNow()),
       },
     ];
 
@@ -6090,33 +6639,36 @@ export const Dashboard: React.FC = () => {
         id: 'today',
         label: 'ዛሬ / Today',
         getRange: () => {
-          const d = format(new Date(), 'yyyy-MM-dd');
+          const d = getEthiopiaDayKey(getAccurateNow());
           return { from: d, to: d };
         },
       },
       {
         id: 'next7d',
         label: 'Next 7 Days',
-        getRange: () => ({
-          from: format(new Date(), 'yyyy-MM-dd'),
-          to: format(addDays(new Date(), 6), 'yyyy-MM-dd'),
-        }),
+        getRange: () => {
+          const now = getAccurateNow();
+          return {
+            from: getEthiopiaDayKey(now),
+            to: getEthiopiaDayKey(shiftEthiopiaDays(now, 6)),
+          };
+        },
       },
       {
         id: 'next30d',
         label: 'Next 30 Days',
-        getRange: () => ({
-          from: format(new Date(), 'yyyy-MM-dd'),
-          to: format(addDays(new Date(), 29), 'yyyy-MM-dd'),
-        }),
+        getRange: () => {
+          const now = getAccurateNow();
+          return {
+            from: getEthiopiaDayKey(now),
+            to: getEthiopiaDayKey(shiftEthiopiaDays(now, 29)),
+          };
+        },
       },
       {
         id: 'month',
         label: 'This Month',
-        getRange: () => ({
-          from: format(startOfMonth(new Date()), 'yyyy-MM-dd'),
-          to: format(endOfMonth(new Date()), 'yyyy-MM-dd'),
-        }),
+        getRange: () => getEthiopiaMonthBounds(getAccurateNow()),
       },
     ];
 
@@ -6153,11 +6705,11 @@ export const Dashboard: React.FC = () => {
         if (reportPresenceFilter === 'left' && !stayInfo.isCheckedOut) return false;
 
         const arrivalDateStr = stayInfo.checkInDate
-          ? format(stayInfo.checkInDate, 'yyyy-MM-dd')
+          ? getEthiopiaDayKey(stayInfo.checkInDate)
           : '';
         const departureDateObj = stayInfo.actualCheckOutDate || stayInfo.expectedCheckOutDate;
         const departureDateStr = departureDateObj
-          ? format(departureDateObj, 'yyyy-MM-dd')
+          ? getEthiopiaDayKey(departureDateObj)
           : '';
 
         if (arrivalDateRange.from || arrivalDateRange.to) {
@@ -6228,15 +6780,15 @@ export const Dashboard: React.FC = () => {
       const rows = filteredReports.map((report, idx) => {
         const stay = getGuestStayInfo(report);
         const arrivalStr = stay.checkInDate
-          ? format(stay.checkInDate, 'yyyy-MM-dd HH:mm')
+          ? formatEthiopiaCsvDateTime(stay.checkInDate)
           : report.createdAt
-            ? format(new Date(report.createdAt), 'yyyy-MM-dd HH:mm')
+            ? formatEthiopiaCsvDateTime(report.createdAt)
             : '';
         const expectedOutStr = stay.expectedCheckOutDate
-          ? format(stay.expectedCheckOutDate, 'yyyy-MM-dd HH:mm')
+          ? formatEthiopiaCsvDateTime(stay.expectedCheckOutDate)
           : '';
         const actualOutStr = stay.actualCheckOutDate
-          ? format(stay.actualCheckOutDate, 'yyyy-MM-dd HH:mm')
+          ? formatEthiopiaCsvDateTime(stay.actualCheckOutDate)
           : '';
         const addr = report.hotelAddress || {};
 
@@ -6272,7 +6824,7 @@ export const Dashboard: React.FC = () => {
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
-      link.download = `begu-engeda-guest-reports-${format(new Date(), 'yyyy-MM-dd-HHmm')}.csv`;
+      link.download = `begu-engeda-guest-reports-${formatEthiopiaCsvFileStamp(getAccurateNow())}.csv`;
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
@@ -6291,14 +6843,34 @@ export const Dashboard: React.FC = () => {
       <div className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h3 className="text-base sm:text-lg font-bold text-slate-900">
-              የእንግዶች ሪፖርቶች / Guest Reports
-            </h3>
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className="text-base sm:text-lg font-bold text-slate-900">
+                የእንግዶች ሪፖርቶች / Guest Reports
+              </h3>
+              {isSyncingArchive && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 border border-amber-200 text-[11px] font-semibold text-amber-800">
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                  ቀደምት ሪፖርቶች በመጫን ላይ...
+                </span>
+              )}
+            </div>
             <p className="text-[11px] text-slate-500 font-normal">
               በቀን ቅደም ተከተል የተደረደሩ ሪፖርቶች · ለማየት የፈለጉትን ክሊክ ያድርጉ ({filteredReports.length})
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 no-print">
+            {profile?.role === 'regional_police' && (
+              <button
+                type="button"
+                disabled={isSyncingArchive}
+                onClick={() => setArchiveSyncTrigger((n) => n + 1)}
+                className="flex items-center justify-center px-3 py-2 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 hover:border-amber-400 rounded-xl transition font-semibold text-xs shadow-2xs cursor-pointer disabled:opacity-50"
+                title="ሁሉንም ሪፖርቶች አድስ / Refresh full report archive"
+              >
+                <RefreshCw className={cn('w-3.5 h-3.5 mr-1.5 text-amber-600', isSyncingArchive && 'animate-spin')} />
+                አድስ / Sync
+              </button>
+            )}
             {profile?.role !== 'receptionist' && (
               <button
                 type="button"
@@ -6613,8 +7185,8 @@ export const Dashboard: React.FC = () => {
                       <td className="px-3 py-2 text-slate-400 tabular-nums">{rowNumber}</td>
                       <td className="px-3 py-2 whitespace-nowrap tabular-nums text-slate-600">
                         {stay.checkInDate
-                          ? format(stay.checkInDate, 'MMM dd, yyyy HH:mm')
-                          : format(new Date(report.createdAt), 'MMM dd, yyyy HH:mm')}
+                          ? formatEthiopiaDateTime(stay.checkInDate)
+                          : formatEthiopiaDateTime(report.createdAt)}
                       </td>
                       <td className="px-3 py-2">
                         <div className="flex items-center gap-1.5">
@@ -6649,7 +7221,7 @@ export const Dashboard: React.FC = () => {
                         {departureDisplayDate && (
                           <span className="text-[11px] text-slate-500 block mt-0.5 tabular-nums">
                             {stay.actualCheckOutDate ? 'የወጡበት: ' : 'መውጫ: '}
-                            {format(departureDisplayDate, 'MMM dd, yyyy')}
+                            {formatEthiopiaDate(departureDisplayDate)}
                             {stay.isOverdue && stay.overdueLabel ? ` (${stay.overdueLabel})` : ''}
                           </span>
                         )}
@@ -8682,7 +9254,7 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                         <span>{formatAddressSummary(liveAlertReports[0].hotelAddress)}</span>
                         {liveAlertReports[0].createdAt && (
                           <span className="tabular-nums text-slate-500">
-                            · {format(new Date(liveAlertReports[0].createdAt), 'HH:mm:ss')}
+                            · {formatEthiopiaTime(liveAlertReports[0].createdAt, true)}
                           </span>
                         )}
                       </p>
@@ -9017,13 +9589,16 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                     />
                   </div>
                   <div className="space-y-1">
-                    <label className="text-xs font-bold text-slate-500 uppercase">Check-in Date / የገባበት ቀን (Auto)</label>
+                    <label className="text-xs font-bold text-slate-500 uppercase">Check-in Date & Time / የገባበት ቀንና ሰዓት (Auto)</label>
                     <input
                       type="text"
                       readOnly
-                      value={format(new Date(), 'MMM dd, yyyy · HH:mm')}
-                      className="w-full px-4 py-2.5 rounded-xl border border-slate-200 bg-slate-100 text-slate-700 font-semibold text-sm outline-none cursor-not-allowed tabular-nums"
+                      value={formatEthiopiaDateTime(liveModalNowMs, { includeSeconds: true, separator: ' · ' })}
+                      className="w-full px-4 py-2.5 rounded-xl border border-slate-200 bg-slate-100 text-slate-800 font-bold text-sm outline-none cursor-not-allowed tabular-nums"
                     />
+                    <p className="text-[11px] text-emerald-700 font-semibold">
+                      ሲላክ ትክክለኛው የኢትዮጵያ ቀንና ሰዓት በራሱ ይመዘገባል
+                    </p>
                   </div>
                   <div className="space-y-1 md:col-span-2">
                     <label className="text-xs font-bold text-slate-500 uppercase">
@@ -9064,9 +9639,8 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                       <span className="text-xs text-slate-500 font-medium sm:ml-auto tabular-nums">
                         መውጫ ቀን:{' '}
                         <strong className="text-slate-800">
-                          {format(
-                            new Date(Date.now() + Math.max(1, Number(formData.stayDays) || 1) * 86400000),
-                            'MMM dd, yyyy'
+                          {formatEthiopiaDate(
+                            liveModalNowMs + Math.max(1, Number(formData.stayDays) || 1) * 86400000
                           )}
                         </strong>
                       </span>
@@ -9602,7 +10176,7 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                 </div>
                 <div className="hidden print:block text-right text-[9px] text-slate-500 shrink-0 tabular-nums leading-tight">
                   <p className="font-bold text-slate-700">የታተመበት / Printed</p>
-                  <p>{format(new Date(), 'MMM dd, yyyy HH:mm')}</p>
+                  <p>{formatEthiopiaDateTime(getAccurateNow())}</p>
                 </div>
                 <div className="flex items-center space-x-2 no-print shrink-0">
                   <button 
@@ -9626,16 +10200,17 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
               {(() => {
                 const stay = getGuestStayInfo(selectedReport);
                 const canManageStay = canManageReportStay(selectedReport);
+                const currentAccMs = getAccurateNowMs();
                 const previewBaseMs = Math.max(
-                  stay.expectedCheckOutDate?.getTime() || Date.now(),
-                  Date.now()
+                  stay.expectedCheckOutDate?.getTime() || currentAccMs,
+                  currentAccMs
                 );
                 const previewNewExpected = new Date(
                   previewBaseMs + Math.max(1, extendDaysInput) * 86400000
                 );
                 const isLeavingEarlyNow =
                   stay.expectedCheckOutDate !== null &&
-                  Date.now() < stay.expectedCheckOutDate.getTime();
+                  currentAccMs < stay.expectedCheckOutDate.getTime();
 
                 return (
                   <div className="report-modal-body p-4 md:p-8 print:p-0 print:pt-2.5 space-y-5 print:space-y-2.5 overflow-y-auto flex-1 touch-pan-y">
@@ -9670,11 +10245,11 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                           </p>
                           {stay.actualCheckOutDate ? (
                             <p className="text-[11px] print:text-[10px] opacity-80 tabular-nums">
-                              የወጡበት ቀንና ሰዓት: {format(stay.actualCheckOutDate, 'MMM dd, yyyy HH:mm')}
+                              የወጡበት ቀንና ሰዓት: {formatEthiopiaDateTime(stay.actualCheckOutDate)}
                             </p>
                           ) : stay.expectedCheckOutDate ? (
                             <p className="text-[11px] print:text-[10px] opacity-80 tabular-nums">
-                              የታቀደ መውጫ ቀን: {format(stay.expectedCheckOutDate, 'MMM dd, yyyy HH:mm')}
+                              የታቀደ መውጫ ቀን: {formatEthiopiaDateTime(stay.expectedCheckOutDate)}
                             </p>
                           ) : null}
                         </div>
@@ -9704,7 +10279,7 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                           {stay.checkInDate && (
                             <DetailRow
                               label="Check-in / የገባበት ቀን"
-                              value={format(stay.checkInDate, 'MMM dd, yyyy HH:mm')}
+                              value={formatEthiopiaDateTime(stay.checkInDate)}
                             />
                           )}
                           {stay.stayDays !== null && (
@@ -9716,13 +10291,13 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                           {stay.expectedCheckOutDate && (
                             <DetailRow
                               label="Expected Out / የሚወጣበት"
-                              value={format(stay.expectedCheckOutDate, 'MMM dd, yyyy HH:mm')}
+                              value={formatEthiopiaDateTime(stay.expectedCheckOutDate)}
                             />
                           )}
                           {stay.actualCheckOutDate && (
                             <DetailRow
                               label="Checked Out / የወጣበት ቀን"
-                              value={format(stay.actualCheckOutDate, 'MMM dd, yyyy HH:mm')}
+                              value={formatEthiopiaDateTime(stay.actualCheckOutDate)}
                             />
                           )}
                           <div className="flex justify-between items-center gap-2">
@@ -9797,6 +10372,11 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                               className="w-full h-full object-cover print:object-contain"
                               referrerPolicy="no-referrer"
                             />
+                          ) : isLoadingSelectedPhoto ? (
+                            <div className="text-center p-6 print:p-3">
+                              <Loader2 className="w-8 h-8 text-amber-600 animate-spin mx-auto mb-2" />
+                              <p className="text-xs text-slate-500 font-semibold">ፎቶ በመጫን ላይ... / Loading ID photo...</p>
+                            </div>
                           ) : (
                             <div className="text-center p-6 print:p-3">
                               <FileText className="w-12 h-12 print:w-8 print:h-8 text-slate-300 mx-auto mb-2" />
@@ -9879,7 +10459,7 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                               </button>
                             </div>
                             <p className="text-[11px] text-slate-500 tabular-nums">
-                              አዲሱ መውጫ ቀን: {format(previewNewExpected, 'MMM dd, yyyy')}
+                              አዲሱ መውጫ ቀን: {formatEthiopiaDate(previewNewExpected)}
                             </p>
                           </div>
 
@@ -10542,8 +11122,8 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                           {ann.body}
                         </p>
                         <p className="text-[10px] text-slate-500 tabular-nums">
-                          የተለቀቀበት: {format(new Date(ann.createdAt), 'MMM dd, yyyy HH:mm')} · የሚያበቃበት:{' '}
-                          {format(new Date(ann.expiresAt), 'MMM dd, yyyy')}
+                          የተለቀቀበት: {formatEthiopiaDateTime(ann.createdAt)} · የሚያበቃበት:{' '}
+                          {formatEthiopiaDate(ann.expiresAt)}
                         </p>
                       </div>
                     );

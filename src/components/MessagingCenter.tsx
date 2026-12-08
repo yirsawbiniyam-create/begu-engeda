@@ -22,8 +22,14 @@ import {
   Calendar,
   X,
 } from 'lucide-react';
-import { addDays, format } from 'date-fns';
 import { cn } from '../lib/utils';
+import {
+  getAccurateNowMs,
+  formatEthiopiaTime,
+  formatEthiopiaShortDate,
+  formatEthiopiaDate,
+  formatEthiopiaDateTime,
+} from '../lib/serverTime';
 
 export const ADMIN_DESK_UID = 'regional_admin_desk';
 
@@ -129,7 +135,7 @@ const getAudienceLabel = (audience: 'all' | 'hotels' | 'police') => {
   return 'ለሁሉም ተጠቃሚዎች / All Users';
 };
 
-export const getAnnouncementRemainingInfo = (expiresAt: string, nowMs = Date.now()) => {
+export const getAnnouncementRemainingInfo = (expiresAt: string, nowMs = getAccurateNowMs()) => {
   const expMs = new Date(expiresAt).getTime();
   if (Number.isNaN(expMs)) {
     return { isExpired: true, label: 'ጊዜው አልፏል / Expired', hoursLeft: 0 };
@@ -740,7 +746,7 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
                           </p>
                           {lastMsg && (
                             <span className="text-[10px] text-slate-400 tabular-nums shrink-0">
-                              {format(new Date(lastMsg.createdAt), 'HH:mm')}
+                              {formatEthiopiaTime(lastMsg.createdAt)}
                             </span>
                           )}
                         </div>
@@ -881,7 +887,7 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
                             {msg.body}
                           </div>
                           <div className="flex items-center gap-2 mt-1 px-1 text-[10px] text-slate-400 tabular-nums">
-                            <span>{format(new Date(msg.createdAt), 'MMM dd, HH:mm')}</span>
+                            <span>{formatEthiopiaShortDate(msg.createdAt)}, {formatEthiopiaTime(msg.createdAt)}</span>
                             {isMine && (
                               <span
                                 className={cn(
@@ -1172,9 +1178,9 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
                       </label>
                       <span className="text-[11px] font-bold text-amber-800 tabular-nums">
                         የሚያበቃበት ቀን:{' '}
-                        {format(
-                          addDays(new Date(), Math.max(1, Math.min(365, annDurationDays || 1))),
-                          'MMM dd, yyyy HH:mm'
+                        {formatEthiopiaDateTime(
+                          getAccurateNowMs() +
+                            Math.max(1, Math.min(365, annDurationDays || 1)) * 86400000
                         )}
                       </span>
                     </div>
@@ -1305,8 +1311,8 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
                           {ann.title}
                         </h4>
                         <p className="text-[11px] text-slate-500 tabular-nums">
-                          {ann.createdByName} · {format(new Date(ann.createdAt), 'MMM dd, yyyy HH:mm')} · ለ{ann.durationDays} ቀን (እስከ{' '}
-                          {format(new Date(ann.expiresAt), 'MMM dd, yyyy')})
+                          {ann.createdByName} · {formatEthiopiaDateTime(ann.createdAt)} · ለ{ann.durationDays} ቀን (እስከ{' '}
+                          {formatEthiopiaDate(ann.expiresAt)})
                         </p>
                       </div>
 

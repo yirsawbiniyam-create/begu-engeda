@@ -18,6 +18,38 @@ const AuthContext = createContext<AuthContextType>({
   isAuthReady: false,
 });
 
+const PROFILE_CACHE_PREFIX = 'begu_user_profile_v1_';
+
+function readCachedUserProfile(uid: string): any | null {
+  if (typeof window === 'undefined' || !uid) return null;
+  try {
+    const raw = window.localStorage.getItem(`${PROFILE_CACHE_PREFIX}${uid}`);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedUserProfile(uid: string, data: any | null) {
+  if (typeof window === 'undefined' || !uid) return;
+  try {
+    if (!data) {
+      window.localStorage.removeItem(`${PROFILE_CACHE_PREFIX}${uid}`);
+      return;
+    }
+    const compact = { ...data };
+    if (typeof compact.licenseDocUrl === 'string' && compact.licenseDocUrl.length > 4096 && compact.licenseDocUrl.startsWith('data:')) {
+      compact.licenseDocUrl = '';
+    }
+    if (typeof compact.tradeLicenseUrl === 'string' && compact.tradeLicenseUrl.length > 4096 && compact.tradeLicenseUrl.startsWith('data:')) {
+      compact.tradeLicenseUrl = '';
+    }
+    window.localStorage.setItem(`${PROFILE_CACHE_PREFIX}${uid}`, JSON.stringify(compact));
+  } catch {
+    // Ignore quota / private browsing errors
+  }
+}
+
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [user, setUser] = useState<User | null>(null);
   const [profile, setProfile] = useState<any | null>(null);
@@ -25,10 +57,17 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [isAuthReady, setIsAuthReady] = useState(false);
 
   useEffect(() => {
-    const unsubscribeAuth = onAuthStateChanged(auth, (user) => {
-      setUser(user);
-      if (user) {
-        setLoading(true);
+    const unsubscribeAuth = onAuthStateChanged(auth, (currentUser) => {
+      setUser(currentUser);
+      if (currentUser) {
+        const cached = readCachedUserProfile(currentUser.uid);
+        if (cached) {
+          setProfile(cached);
+          setLoading(false);
+          setIsAuthReady(true);
+        } else {
+          setLoading(true);
+        }
       } else {
         setProfile(null);
         setLoading(false);
@@ -41,37 +80,51 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   useEffect(() => {
     if (user) {
-      setLoading(true);
       // Special handling for Regional Police who don't register
       const adminEmails = [
         'policeregion551@gmail.com'
       ];
       
       if (user.email && adminEmails.includes(user.email.toLowerCase().trim())) {
-        setProfile({
+        const virtualProfile = {
           fullName: 'Regional Police Admin / የክልል ፖሊስ ተቆጣጣሪ',
           role: 'regional_police',
           email: user.email,
           isVirtual: true
-        });
+        };
+        setProfile(virtualProfile);
+        writeCachedUserProfile(user.uid, virtualProfile);
         setLoading(false);
         setIsAuthReady(true);
         return;
       }
 
+      const cached = readCachedUserProfile(user.uid);
+      if (cached) {
+        setProfile(cached);
+        setLoading(false);
+        setIsAuthReady(true);
+      } else {
+        setLoading(true);
+      }
+
       const path = `users/${user.uid}`;
-      const unsubscribeProfile = onSnapshot(doc(db, 'users', user.uid), (doc) => {
-        const data = doc.data();
+      const unsubscribeProfile = onSnapshot(doc(db, 'users', user.uid), (docSnap) => {
+        const data = docSnap.data();
         if (data) {
           setProfile(data);
+          writeCachedUserProfile(user.uid, data);
         } else {
           setProfile(null);
+          writeCachedUserProfile(user.uid, null);
         }
         setLoading(false);
         setIsAuthReady(true);
       }, (error) => {
         handleFirestoreError(error, OperationType.GET, path);
-        setProfile(null);
+        if (!readCachedUserProfile(user.uid)) {
+          setProfile(null);
+        }
         setLoading(false);
         setIsAuthReady(true);
       });
