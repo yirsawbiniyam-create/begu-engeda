@@ -59,7 +59,9 @@ import {
   ArrowLeft,
   MessageSquare,
   Megaphone,
-  Lock
+  Lock,
+  Maximize2,
+  Minimize2
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { 
@@ -103,6 +105,7 @@ import imageCompression from 'browser-image-compression';
 import { auth, db, storage, getSecondaryAuth } from '../lib/firebase';
 import { useAuth } from '../lib/AuthContext';
 import { useSystemConfig } from '../lib/useSystemConfig';
+import { useFullscreen } from '../lib/useFullscreen';
 import {
   buildReportScopeKey,
   stripReportForListCache,
@@ -381,6 +384,14 @@ export const Dashboard: React.FC = () => {
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
   );
   const [docsFullScreen, setDocsFullScreen] = useState(false);
+  const {
+    isFullscreen,
+    isExpandedFallback,
+    toggleFullscreen,
+    exitFullscreen,
+  } = useFullscreen();
+  const [reportFormFullscreen, setReportFormFullscreen] = useState(false);
+  const [reportDetailFullscreen, setReportDetailFullscreen] = useState(false);
   const [canGoBack, setCanGoBack] = useState(false);
   const selectTab = (tab: string) => {
     setActiveTab(tab);
@@ -1465,6 +1476,20 @@ export const Dashboard: React.FC = () => {
   }, [applyNavSnapshot]);
 
   useEffect(() => {
+    if (isExpandedFallback) {
+      setIsSidebarOpen(false);
+    }
+  }, [isExpandedFallback]);
+
+  useEffect(() => {
+    if (!showReportModal) setReportFormFullscreen(false);
+  }, [showReportModal]);
+
+  useEffect(() => {
+    if (!selectedReport) setReportDetailFullscreen(false);
+  }, [selectedReport]);
+
+  useEffect(() => {
     if (typeof window === 'undefined') return;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return;
@@ -1479,6 +1504,8 @@ export const Dashboard: React.FC = () => {
         (window.innerWidth < 1024 && isSidebarOpen);
       if (hasAnyOverlay) {
         handleGoBack();
+      } else if (isExpandedFallback) {
+        exitFullscreen();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
@@ -1492,6 +1519,8 @@ export const Dashboard: React.FC = () => {
     selectedHotelCredentials,
     docsFullScreen,
     isSidebarOpen,
+    isExpandedFallback,
+    exitFullscreen,
     handleGoBack,
   ]);
 
@@ -8324,7 +8353,12 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
 
   return (
 
-    <div className="min-h-screen print:min-h-0 print:block print:bg-white bg-slate-900/5 flex font-sans antialiased text-slate-900">
+    <div
+      className={cn(
+        'print:min-h-0 print:block print:bg-white bg-slate-900/5 flex font-sans antialiased text-slate-900',
+        isExpandedFallback ? 'fixed inset-0 z-40 h-[100dvh] w-screen overflow-hidden bg-slate-100' : 'min-h-screen'
+      )}
+    >
       {/* Sidebar */}
       <AnimatePresence>
         {isSidebarOpen && (
@@ -8617,6 +8651,31 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
               </div>
             )}
 
+            <button
+              type="button"
+              onClick={toggleFullscreen}
+              className={cn(
+                'flex items-center gap-1.5 px-2.5 py-2 sm:py-2.5 rounded-xl border transition shadow-2xs active:scale-[0.98] no-print cursor-pointer',
+                isFullscreen
+                  ? 'bg-slate-900 border-slate-900 text-amber-300 hover:bg-slate-800'
+                  : 'bg-white hover:bg-slate-50 border-slate-200 text-slate-600 hover:text-slate-900'
+              )}
+              title={
+                isFullscreen
+                  ? 'ከሙሉ ስክሪን ውጣ / Exit Fullscreen'
+                  : 'ሙሉ ስክሪን አድርግ / Fullscreen'
+              }
+              aria-label={isFullscreen ? 'Exit Fullscreen' : 'Enter Fullscreen'}
+            >
+              {isFullscreen ? (
+                <Minimize2 className="w-4 h-4 sm:w-5 sm:h-5 shrink-0" />
+              ) : (
+                <Maximize2 className="w-4 h-4 sm:w-5 sm:h-5 shrink-0" />
+              )}
+              <span className="hidden xl:inline text-xs font-bold whitespace-nowrap">
+                {isFullscreen ? 'ውጣ' : 'ሙሉ ስክሪን'}
+              </span>
+            </button>
             <button 
               onClick={() => window.print()}
               className="p-2.5 text-slate-600 hover:text-slate-900 bg-white hover:bg-slate-50 border border-slate-200 rounded-xl transition shadow-2xs active:scale-[0.98] no-print"
@@ -9418,22 +9477,41 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
               initial={{ opacity: 0, scale: 0.95, y: 20 }}
               animate={{ opacity: 1, scale: 1, y: 0 }}
               exit={{ opacity: 0, scale: 0.95, y: 20 }}
-              className="relative w-full max-w-2xl bg-white rounded-2xl shadow-2xl overflow-hidden max-h-[90vh] flex flex-col"
+              className={cn(
+                'relative w-full bg-white shadow-2xl overflow-hidden flex flex-col transition-all',
+                reportFormFullscreen
+                  ? 'fixed inset-0 z-10 h-[100dvh] max-w-none max-h-none rounded-none'
+                  : 'max-w-2xl rounded-2xl max-h-[90vh]'
+              )}
             >
               <div className="p-4 sm:p-6 border-b border-slate-100 flex items-center justify-between shrink-0 gap-2">
                 <h3 className="text-base sm:text-xl font-bold text-slate-800 truncate">New Guest Registration / አዲስ እንግዳ መመዝገቢያ</h3>
-                <button
-                  type="button"
-                  onClick={() =>
-                    closeTopOverlay('showReportModal', () => {
-                      setShowReportModal(false);
-                      setReportFormError(null);
-                    })
-                  }
-                  className="p-2 hover:bg-slate-50 rounded-lg shrink-0"
-                >
-                  <X className="w-5 h-5 sm:w-6 sm:h-6 text-slate-400" />
-                </button>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setReportFormFullscreen((prev) => !prev)}
+                    className="p-2 hover:bg-slate-100 text-slate-500 hover:text-slate-800 rounded-lg transition cursor-pointer"
+                    title={reportFormFullscreen ? 'መደበኛ መጠን / Exit Fullscreen' : 'ሙሉ ስክሪን / Fullscreen'}
+                  >
+                    {reportFormFullscreen ? (
+                      <Minimize2 className="w-4 h-4 sm:w-5 sm:h-5" />
+                    ) : (
+                      <Maximize2 className="w-4 h-4 sm:w-5 sm:h-5" />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      closeTopOverlay('showReportModal', () => {
+                        setShowReportModal(false);
+                        setReportFormError(null);
+                      })
+                    }
+                    className="p-2 hover:bg-slate-50 rounded-lg shrink-0 cursor-pointer"
+                  >
+                    <X className="w-5 h-5 sm:w-6 sm:h-6 text-slate-400" />
+                  </button>
+                </div>
               </div>
               <form onSubmit={handleAddReport} className="p-4 sm:p-6 space-y-4 overflow-y-auto flex-1 touch-pan-y">
                 {profile?.role === 'receptionist' && (
@@ -10153,7 +10231,12 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
               initial={{ opacity: 0, scale: 0.95, y: 20 }}
               animate={{ opacity: 1, scale: 1, y: 0 }}
               exit={{ opacity: 0, scale: 0.95, y: 20 }}
-              className="relative w-full max-w-2xl bg-white rounded-2xl shadow-2xl overflow-hidden max-h-[90vh] flex flex-col"
+              className={cn(
+                'relative w-full bg-white shadow-2xl overflow-hidden flex flex-col transition-all print:relative print:inset-auto print:h-auto print:max-h-none print:max-w-2xl print:rounded-2xl',
+                reportDetailFullscreen
+                  ? 'fixed inset-0 z-10 h-[100dvh] max-w-none max-h-none rounded-none'
+                  : 'max-w-2xl rounded-2xl max-h-[90vh]'
+              )}
             >
               <div className="p-4 sm:p-6 print:p-2 print:pb-2 border-b border-slate-100 print:border-slate-300 flex items-center justify-between bg-slate-50 print:bg-white shrink-0 gap-2">
                 <div className="flex items-center space-x-3 min-w-0">
@@ -10179,6 +10262,18 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                   <p>{formatEthiopiaDateTime(getAccurateNow())}</p>
                 </div>
                 <div className="flex items-center space-x-2 no-print shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setReportDetailFullscreen((prev) => !prev)}
+                    className="p-2 hover:bg-slate-200 text-slate-600 hover:text-slate-900 rounded-lg transition cursor-pointer"
+                    title={reportDetailFullscreen ? 'መደበኛ መጠን / Exit Fullscreen' : 'ሙሉ ስክሪን / Fullscreen'}
+                  >
+                    {reportDetailFullscreen ? (
+                      <Minimize2 className="w-4 h-4" />
+                    ) : (
+                      <Maximize2 className="w-4 h-4" />
+                    )}
+                  </button>
                   <button 
                     type="button"
                     onClick={() => window.print()}

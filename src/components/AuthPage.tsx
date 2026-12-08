@@ -19,7 +19,9 @@ import {
   FileText,
   Youtube,
   ExternalLink,
-  ArrowLeft
+  ArrowLeft,
+  Maximize2,
+  Minimize2
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { 
@@ -35,12 +37,14 @@ import { useSystemConfig } from '../lib/useSystemConfig';
 import { cn, isSafeImageSrc } from '../lib/utils';
 import { AddressSelector } from './AddressSelector';
 import { REGION_NAME, StructuredAddress, canonicalizeKebeleInput, isWeredaRequiredForAddress } from '../lib/locations';
+import { useFullscreen } from '../lib/useFullscreen';
 
 type AuthMode = 'login' | 'register';
 
 export const AuthPage: React.FC = () => {
   const { user, profile } = useAuth();
   const { config } = useSystemConfig();
+  const { isFullscreen, toggleFullscreen } = useFullscreen();
   
   // Default directly to Login mode as requested!
   const [mode, setMode] = useState<AuthMode>('login');
@@ -319,6 +323,22 @@ export const AuthPage: React.FC = () => {
     <div className="min-h-screen bg-gradient-to-b from-slate-950 via-slate-900 to-slate-950 flex flex-col items-center justify-center p-3 sm:p-6 relative overflow-x-hidden text-slate-100">
       {/* Top Regional Color Stripes */}
       <div className="fixed top-0 left-0 w-full h-1.5 bg-gradient-to-r from-emerald-600 via-yellow-400 to-red-600 z-50 shadow-md" />
+
+      {/* Top-Right Fullscreen Button */}
+      <button
+        type="button"
+        onClick={toggleFullscreen}
+        className="fixed top-4 right-4 z-50 inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-900/85 hover:bg-slate-800 backdrop-blur-md border border-amber-500/35 text-amber-200 hover:text-white text-xs font-bold shadow-lg transition active:scale-[0.97] cursor-pointer"
+        title={isFullscreen ? 'ከሙሉ ስክሪን ውጣ / Exit Fullscreen' : 'ሙሉ ስክሪን አድርግ / Fullscreen'}
+        aria-label={isFullscreen ? 'Exit Fullscreen' : 'Enter Fullscreen'}
+      >
+        {isFullscreen ? (
+          <Minimize2 className="w-4 h-4 shrink-0" />
+        ) : (
+          <Maximize2 className="w-4 h-4 shrink-0" />
+        )}
+        <span>{isFullscreen ? 'ውጣ / Exit' : 'ሙሉ ስክሪን'}</span>
+      </button>
       
       {/* Subtle Background Glow Elements */}
       <div className="absolute top-10 -left-20 w-80 h-80 bg-amber-500/10 rounded-full blur-3xl pointer-events-none" />
