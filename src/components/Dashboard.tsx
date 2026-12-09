@@ -184,18 +184,48 @@ const SidebarItem = ({ icon: Icon, label, active, onClick, badge }: any) => (
   </button>
 );
 
-const StatCard = ({ label, value, icon: Icon, color, subtext }: any) => (
-  <div className="bg-white p-4 sm:p-5 md:p-6 rounded-2xl sm:rounded-3xl border border-slate-200/90 shadow-sm hover:shadow-md hover:border-amber-400/50 transition-all duration-200 group flex items-center justify-between gap-2">
-    <div className="space-y-0.5 sm:space-y-1 min-w-0">
-      <p className="text-[11px] sm:text-xs font-bold text-slate-500 uppercase tracking-wider line-clamp-2 leading-tight">{label}</p>
-      <p className="text-xl sm:text-2xl md:text-3xl font-extrabold text-slate-900 tracking-tight">{value}</p>
-      {subtext && <p className="text-[11px] text-slate-400 font-medium truncate">{subtext}</p>}
+const StatCard = ({ label, value, icon: Icon, color, subtext, onClick, active }: any) => {
+  const interactiveClasses = onClick
+    ? 'cursor-pointer hover:shadow-md hover:border-amber-400/70 active:scale-[0.99]'
+    : 'hover:shadow-md hover:border-amber-400/50';
+  const activeClasses = active ? 'ring-2 ring-amber-500/70 border-amber-400' : 'border-slate-200/90';
+
+  if (onClick) {
+    return (
+      <button
+        type="button"
+        onClick={onClick}
+        className={cn(
+          'w-full text-left bg-white p-4 sm:p-5 md:p-6 rounded-2xl sm:rounded-3xl border shadow-sm transition-all duration-200 group flex items-center justify-between gap-2',
+          interactiveClasses,
+          activeClasses
+        )}
+      >
+        <div className="space-y-0.5 sm:space-y-1 min-w-0">
+          <p className="text-[11px] sm:text-xs font-bold text-slate-500 uppercase tracking-wider line-clamp-2 leading-tight">{label}</p>
+          <p className="text-xl sm:text-2xl md:text-3xl font-extrabold text-slate-900 tracking-tight">{value}</p>
+          {subtext && <p className="text-[11px] text-slate-400 font-medium truncate">{subtext}</p>}
+        </div>
+        <div className={cn("w-11 h-11 sm:w-14 sm:h-14 rounded-xl sm:rounded-2xl flex items-center justify-center shrink-0 shadow-md group-hover:scale-105 transition-transform", color)}>
+          <Icon className="w-5 h-5 sm:w-7 sm:h-7 text-white" />
+        </div>
+      </button>
+    );
+  }
+
+  return (
+    <div className={cn('bg-white p-4 sm:p-5 md:p-6 rounded-2xl sm:rounded-3xl border shadow-sm transition-all duration-200 group flex items-center justify-between gap-2', interactiveClasses, activeClasses)}>
+      <div className="space-y-0.5 sm:space-y-1 min-w-0">
+        <p className="text-[11px] sm:text-xs font-bold text-slate-500 uppercase tracking-wider line-clamp-2 leading-tight">{label}</p>
+        <p className="text-xl sm:text-2xl md:text-3xl font-extrabold text-slate-900 tracking-tight">{value}</p>
+        {subtext && <p className="text-[11px] text-slate-400 font-medium truncate">{subtext}</p>}
+      </div>
+      <div className={cn("w-11 h-11 sm:w-14 sm:h-14 rounded-xl sm:rounded-2xl flex items-center justify-center shrink-0 shadow-md group-hover:scale-105 transition-transform", color)}>
+        <Icon className="w-5 h-5 sm:w-7 sm:h-7 text-white" />
+      </div>
     </div>
-    <div className={cn("w-11 h-11 sm:w-14 sm:h-14 rounded-xl sm:rounded-2xl flex items-center justify-center shrink-0 shadow-md group-hover:scale-105 transition-transform", color)}>
-      <Icon className="w-5 h-5 sm:w-7 sm:h-7 text-white" />
-    </div>
-  </div>
-);
+  );
+};
 
 const getGuestStayInfo = (report: any) => {
   const rawCheckIn = report?.checkInAt || report?.createdAt;
@@ -388,13 +418,17 @@ export const Dashboard: React.FC = () => {
     fullSyncAt: number;
   }>({ newestCreatedAt: '', lastStaySyncAt: '', fullSyncAt: 0 });
   const activeScopeKeyRef = React.useRef<string>('');
-  const [reportFeedMode, setReportFeedMode] = useState<'latest' | 'today'>('latest');
+  const [reportFeedMode, setReportFeedMode] = useState<'latest' | 'today' | 'all'>('latest');
   const [hasMoreReports, setHasMoreReports] = useState(false);
   const [isLoadingMoreReports, setIsLoadingMoreReports] = useState(false);
+  const [isLoadingAllReports, setIsLoadingAllReports] = useState(false);
   const [isFetchingDateFilter, setIsFetchingDateFilter] = useState(false);
   const [archiveSyncTrigger, setArchiveSyncTrigger] = useState(0);
   const oldestReportCursorRef = React.useRef<QueryDocumentSnapshot<DocumentData> | null>(null);
   const hasLoadedMorePagesRef = React.useRef(false);
+  const allArchiveMapRef = React.useRef<Map<string, any>>(new Map());
+  const allArchiveLoadedRef = React.useRef(false);
+  const archiveLoadingPromiseRef = React.useRef<Promise<void> | null>(null);
   const [dailyStatsDoc, setDailyStatsDoc] = useState<{
     totalReports: number;
     dailyCounts: Record<string, number>;
@@ -2616,13 +2650,117 @@ export const Dashboard: React.FC = () => {
     }
   }, [profile?.role, currentDayKey]);
 
-  // Bounded Regional Police report feed: fetches ONLY latest 30 (limit(30)) or Today Only (where range) on mount
+  const loadAllReportsArchive = React.useCallback(
+    async (opts?: { forceRefresh?: boolean }) => {
+      if (profile?.role !== 'regional_police') return;
+      const forceRefresh = Boolean(opts?.forceRefresh);
+
+      if (allArchiveLoadedRef.current && !forceRefresh) {
+        allArchiveMapRef.current.forEach((val, key) => {
+          reportsMapRef.current.set(key, val);
+          seenReportIdsRef.current.add(key);
+        });
+        const merged = Array.from(reportsMapRef.current.values()).sort((a: any, b: any) =>
+          compareReportsChronological(a, b, 'desc')
+        );
+        reportsCountRef.current = merged.length;
+        setReports(merged);
+        setNotifications(merged.filter((r: any) => !r.isReadByPolice && r.isWantedMatch));
+        setHasMoreReports(false);
+        return;
+      }
+
+      if (archiveLoadingPromiseRef.current && !forceRefresh) {
+        return archiveLoadingPromiseRef.current;
+      }
+
+      const run = (async () => {
+        setIsLoadingAllReports(true);
+        try {
+          if (forceRefresh) {
+            allArchiveMapRef.current.clear();
+            allArchiveLoadedRef.current = false;
+          }
+
+          const BATCH_SIZE = 250;
+          let cursor: QueryDocumentSnapshot<DocumentData> | null = null;
+          let keepGoing = true;
+
+          while (keepGoing) {
+            const batchQuery: Query<DocumentData> = cursor
+              ? query(
+                  collection(db, 'reports'),
+                  orderBy('createdAt', 'desc'),
+                  startAfter(cursor),
+                  limit(BATCH_SIZE)
+                )
+              : query(
+                  collection(db, 'reports'),
+                  orderBy('createdAt', 'desc'),
+                  limit(BATCH_SIZE)
+                );
+
+            const snap = await getDocs(batchQuery);
+            if (snap.empty) {
+              keepGoing = false;
+              break;
+            }
+
+            const photoBatch: { id: string; idCardUrl: string }[] = [];
+            snap.docs.forEach((d) => {
+              const raw = { id: d.id, ...d.data() };
+              const { lightReport, extractedPhoto } = stripReportForListCache(raw);
+              if (extractedPhoto && raw.id) {
+                reportPhotoMapRef.current.set(raw.id, extractedPhoto);
+                photoBatch.push({ id: raw.id, idCardUrl: extractedPhoto });
+              }
+              allArchiveMapRef.current.set(d.id, lightReport);
+              reportsMapRef.current.set(d.id, lightReport);
+              seenReportIdsRef.current.add(d.id);
+            });
+            if (photoBatch.length > 0) {
+              saveCachedReportPhotosBatch(photoBatch);
+            }
+
+            const sortedBatch = Array.from(reportsMapRef.current.values()).sort((a: any, b: any) =>
+              compareReportsChronological(a, b, 'desc')
+            );
+            reportsCountRef.current = sortedBatch.length;
+            setReports(sortedBatch);
+            setNotifications(sortedBatch.filter((r: any) => !r.isReadByPolice && r.isWantedMatch));
+
+            cursor = snap.docs[snap.docs.length - 1];
+            oldestReportCursorRef.current = cursor;
+            if (snap.docs.length < BATCH_SIZE) {
+              keepGoing = false;
+            }
+          }
+
+          allArchiveLoadedRef.current = true;
+          hasLoadedMorePagesRef.current = true;
+          setHasMoreReports(false);
+        } catch (err) {
+          handleFirestoreError(err, OperationType.LIST, 'reports/allArchive');
+        } finally {
+          setIsLoadingAllReports(false);
+          archiveLoadingPromiseRef.current = null;
+        }
+      })();
+
+      archiveLoadingPromiseRef.current = run;
+      return run;
+    },
+    [profile?.role]
+  );
+
+  // Bounded Regional Police report feed: fetches ONLY latest 30 (limit(30)) or Today Only on initial load;
+  // clicking 'All Reports / ሁሉም ሪፖርቶች' switches to 'all' and loads the full archive on demand.
   useEffect(() => {
     if (!profile || profile.role !== 'regional_police') return;
 
     let cancelled = false;
     const scopeKey = buildReportScopeKey(user?.uid, profile);
-    hasLoadedMorePagesRef.current = false;
+    hasLoadedMorePagesRef.current = reportFeedMode === 'all';
     oldestReportCursorRef.current = null;
 
     const stripAndCacheBatch = (rawDocs: any[]) => {
@@ -2650,7 +2788,7 @@ export const Dashboard: React.FC = () => {
         where('createdAt', '>=', startIso),
         where('createdAt', '<=', endIso),
         orderBy('createdAt', 'desc'),
-        limit(120)
+        limit(200)
       );
     } else {
       boundedQuery = query(
@@ -2658,6 +2796,10 @@ export const Dashboard: React.FC = () => {
         orderBy('createdAt', 'desc'),
         limit(REPORTS_FETCH_LIMIT)
       );
+    }
+
+    if (reportFeedMode === 'all') {
+      void loadAllReportsArchive();
     }
 
     let firstSnapHandled = false;
@@ -2692,10 +2834,12 @@ export const Dashboard: React.FC = () => {
           return;
         }
 
-        if (!hasLoadedMorePagesRef.current) {
+        if (reportFeedMode === 'latest' && !hasLoadedMorePagesRef.current && !allArchiveLoadedRef.current) {
           oldestReportCursorRef.current =
             snapshot.docs.length > 0 ? snapshot.docs[snapshot.docs.length - 1] : null;
           setHasMoreReports(snapshot.docs.length >= REPORTS_FETCH_LIMIT);
+        } else if (reportFeedMode === 'all') {
+          setHasMoreReports(false);
         }
 
         const newlyAdded =
@@ -2703,8 +2847,8 @@ export const Dashboard: React.FC = () => {
             ? []
             : lightDocs.filter((r: any) => !seenReportIdsRef.current.has(r.id));
 
-        if (!hasLoadedMorePagesRef.current) {
-          // On clean latest-30 mode (or switching back from today), keep active feed bounded to latest 30 unless user loaded more
+        if (reportFeedMode === 'latest' && !hasLoadedMorePagesRef.current && !allArchiveLoadedRef.current) {
+          // On clean latest-30 mode, keep active feed bounded to latest 30 unless user loaded more or searched archive
           const nextMap = new Map<string, any>();
           lightDocs.forEach((r) => {
             if (r?.id) {
@@ -2714,9 +2858,18 @@ export const Dashboard: React.FC = () => {
           });
           reportsMapRef.current = nextMap;
         } else {
+          if (allArchiveLoadedRef.current) {
+            allArchiveMapRef.current.forEach((val, key) => {
+              reportsMapRef.current.set(key, val);
+              seenReportIdsRef.current.add(key);
+            });
+          }
           lightDocs.forEach((r) => {
             if (r?.id) {
               reportsMapRef.current.set(r.id, r);
+              if (allArchiveLoadedRef.current) {
+                allArchiveMapRef.current.set(r.id, r);
+              }
               seenReportIdsRef.current.add(r.id);
             }
           });
@@ -2763,7 +2916,34 @@ export const Dashboard: React.FC = () => {
       cancelled = true;
       unsubBounded();
     };
-  }, [profile?.role, user?.uid, reportFeedMode, archiveSyncTrigger, currentDayKey]);
+  }, [profile?.role, user?.uid, reportFeedMode, archiveSyncTrigger, currentDayKey, loadAllReportsArchive]);
+
+  // Automatic full-archive search when an officer searches for an individual guest/ID/phone/hotel
+  useEffect(() => {
+    if (profile?.role !== 'regional_police') return;
+    if (reportSearchQuery.trim().length < 2) return;
+    if (allArchiveLoadedRef.current) {
+      // Ensure cached archive items are merged into active state even if currently in 'today' or 'latest'
+      if (allArchiveMapRef.current.size > reportsMapRef.current.size) {
+        allArchiveMapRef.current.forEach((val, key) => {
+          reportsMapRef.current.set(key, val);
+          seenReportIdsRef.current.add(key);
+        });
+        const merged = Array.from(reportsMapRef.current.values()).sort((a: any, b: any) =>
+          compareReportsChronological(a, b, 'desc')
+        );
+        reportsCountRef.current = merged.length;
+        setReports(merged);
+      }
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      void loadAllReportsArchive();
+    }, 350);
+
+    return () => clearTimeout(timer);
+  }, [reportSearchQuery, profile?.role, loadAllReportsArchive]);
 
   const handleLoadMoreReports = React.useCallback(async () => {
     if (profile?.role !== 'regional_police' || isLoadingMoreReports || !hasMoreReports) return;
@@ -3651,18 +3831,38 @@ export const Dashboard: React.FC = () => {
     const activeDayKey =
       selectedDashboardDay === 'today' ? todayKey : selectedDashboardDay;
 
-    const liveTableReports =
-      activeDayKey === 'all'
-        ? reports
-        : reports.filter((r) => {
-            if (!r.createdAt) return false;
-            return getEthiopiaDayKey(r.createdAt) === activeDayKey;
-          });
+    const overviewSearchTrimmed = reportSearchQuery.toLowerCase().trim();
+    const liveTableReports = reports.filter((r) => {
+      // When searching by text without an explicit day lock (or while searching across archive), match everywhere unless day is explicitly locked
+      if (activeDayKey !== 'all' && !overviewSearchTrimmed) {
+        if (!r.createdAt) return false;
+        if (getEthiopiaDayKey(r.createdAt) !== activeDayKey) return false;
+      }
+      if (overviewSearchTrimmed) {
+        const haystack = [
+          r.guestName,
+          r.idNumber,
+          r.phoneNumber,
+          r.hotelName,
+          r.roomNumber,
+          r.origin,
+          r.id,
+          formatAddressSummary(r.hotelAddress),
+        ]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase();
+        if (!haystack.includes(overviewSearchTrimmed)) return false;
+      }
+      return true;
+    });
 
+    const isExpandedLiveList =
+      showAllLiveRows || reportFeedMode === 'all' || Boolean(overviewSearchTrimmed);
     const liveTotalPages = Math.max(1, Math.ceil(liveTableReports.length / REPORTS_PAGE_SIZE));
     const safeLivePage = Math.min(Math.max(1, liveOverviewPage), liveTotalPages);
     const liveStartIdx = (safeLivePage - 1) * REPORTS_PAGE_SIZE;
-    const visibleLiveReports = showAllLiveRows
+    const visibleLiveReports = isExpandedLiveList
       ? liveTableReports.slice(liveStartIdx, liveStartIdx + REPORTS_PAGE_SIZE)
       : liveTableReports.slice(0, 15);
 
@@ -3685,11 +3885,23 @@ export const Dashboard: React.FC = () => {
             }
             subtext={
               profile?.role === 'regional_police'
-                ? `የተጫኑ / Loaded: ${reports.length}`
-                : undefined
+                ? `ሁሉንም ለማየት ይጫኑ · የተጫኑ: ${reports.length}`
+                : 'ሁሉንም ለማየት ይጫኑ'
             }
             icon={FileText} 
-            color="bg-blue-600" 
+            color="bg-blue-600"
+            active={profile?.role === 'regional_police' && reportFeedMode === 'all' && selectedDashboardDay === 'all'}
+            onClick={() => {
+              if (profile?.role === 'regional_police') {
+                setReportFeedMode('all');
+              }
+              setSelectedDashboardDay('all');
+              setShowAllLiveRows(true);
+              setLiveOverviewPage(1);
+              setTimeout(() => {
+                liveReportsTopRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+              }, 80);
+            }}
           />
           <StatCard 
             label="Today's Reports / የዛሬ ሪፖርቶች" 
@@ -3700,9 +3912,21 @@ export const Dashboard: React.FC = () => {
                   : todayEntries.toLocaleString()}
               </span>
             }
-            subtext={todayKey}
+            subtext={`${todayKey} · የዛሬን ለማየት ይጫኑ`}
             icon={Calendar} 
-            color="bg-amber-600" 
+            color="bg-amber-600"
+            active={selectedDashboardDay === 'today' || reportFeedMode === 'today'}
+            onClick={() => {
+              if (profile?.role === 'regional_police') {
+                setReportFeedMode('today');
+              }
+              setSelectedDashboardDay('today');
+              setShowAllLiveRows(false);
+              setLiveOverviewPage(1);
+              setTimeout(() => {
+                liveReportsTopRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+              }, 80);
+            }}
           />
           <StatCard 
             label="In Hotel Now / ሆቴሉ ውስጥ ያሉ" 
@@ -4696,116 +4920,181 @@ export const Dashboard: React.FC = () => {
         </div>
 
         {/* Clickable Live Reports Table on Dashboard */}
-        <div className="bg-white rounded-3xl border border-slate-200/90 shadow-sm overflow-hidden">
-          <div className="p-4 sm:p-6 border-b border-slate-100 flex flex-col lg:flex-row lg:items-center justify-between gap-4 bg-slate-50/40">
-            <div>
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 bg-emerald-100 text-emerald-800 text-[11px] font-black rounded-md uppercase tracking-wider">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-600 animate-pulse" />
-                  Live
-                </span>
-                <h3 className="text-base sm:text-lg font-black text-slate-900 tracking-tight">
-                  ላይቭ ሪፖርቶች ሰንጠረዥ / Live Reports Table
-                </h3>
-                <span className="px-2.5 py-0.5 bg-slate-900 text-white text-xs font-black rounded-md tabular-nums">
-                  {liveTableReports.length}
-                </span>
+        <div ref={liveReportsTopRef} className="bg-white rounded-3xl border border-slate-200/90 shadow-sm overflow-hidden">
+          <div className="p-4 sm:p-6 border-b border-slate-100 space-y-3 bg-slate-50/40">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 bg-emerald-100 text-emerald-800 text-[11px] font-black rounded-md uppercase tracking-wider">
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-600 animate-pulse" />
+                    Live
+                  </span>
+                  <h3 className="text-base sm:text-lg font-black text-slate-900 tracking-tight">
+                    ላይቭ ሪፖርቶች ሰንጠረዥ / Live Reports Table
+                  </h3>
+                  <span className="px-2.5 py-0.5 bg-slate-900 text-white text-xs font-black rounded-md tabular-nums">
+                    {liveTableReports.length.toLocaleString()}
+                  </span>
+                  {isLoadingAllReports && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 border border-amber-200 text-[11px] font-semibold text-amber-800">
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                      {overviewSearchTrimmed ? 'በሁሉም ሪፖርቶች ውስጥ በመፈለግ ላይ...' : 'ሁሉንም ሪፖርቶች በመጫን ላይ...'}
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs text-slate-500 font-medium mt-1">
+                  {overviewSearchTrimmed
+                    ? `የፍለጋ ውጤት (${liveTableReports.length}) · ለማየት የፈለጉትን ክሊክ ያድርጉ`
+                    : activeDayKey === 'all'
+                      ? 'ሁሉንም በቀጥታ የሚገቡ ሪፖርቶች ከታች ባለው ሰንጠረዥ ክሊክ በማድረግ ዝርዝሩን ይመልከቱ (Click any row to inspect)'
+                      : `የተመረጠው ቀን (${activeDayKey}) የተሰበሰቡ ሪፖርቶች · Click any row to inspect details`}
+                </p>
               </div>
-              <p className="text-xs text-slate-500 font-medium mt-1">
-                {activeDayKey === 'all'
-                  ? 'ሁሉንም በቀጥታ የሚገቡ ሪፖርቶች ከታች ባለው ሰንጠረዥ ክሊክ በማድረግ ዝርዝሩን ይመልከቱ (Click any row to inspect)'
-                  : `የተመረጠው ቀን (${activeDayKey}) የተሰበሰቡ ሪፖርቶች · Click any row to inspect details`}
-              </p>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {profile?.role === 'regional_police' ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setReportSearchQuery('');
+                        setReportFeedMode('latest');
+                        setSelectedDashboardDay('all');
+                        setShowAllLiveRows(false);
+                        setLiveOverviewPage(1);
+                      }}
+                      className={cn(
+                        "px-3 py-2 rounded-xl text-xs font-bold border transition whitespace-nowrap shrink-0 cursor-pointer",
+                        reportFeedMode === 'latest' && selectedDashboardDay === 'all' && !overviewSearchTrimmed
+                          ? "bg-slate-900 text-white border-slate-900"
+                          : "bg-white text-slate-700 border-slate-200 hover:bg-slate-50"
+                      )}
+                    >
+                      የቅርብ 30 / Latest 30
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setReportSearchQuery('');
+                        setReportFeedMode('today');
+                        setSelectedDashboardDay('today');
+                        setShowAllLiveRows(false);
+                        setLiveOverviewPage(1);
+                      }}
+                      className={cn(
+                        "px-3 py-2 rounded-xl text-xs font-bold border transition whitespace-nowrap shrink-0 cursor-pointer",
+                        (reportFeedMode === 'today' || selectedDashboardDay === 'today' || selectedDashboardDay === todayKey) && !overviewSearchTrimmed
+                          ? "bg-amber-600 text-white border-amber-600"
+                          : "bg-white text-slate-700 border-slate-200 hover:bg-amber-50"
+                      )}
+                    >
+                      የዛሬ / Today (
+                      {dailyStatsDoc.loaded
+                        ? Number(dailyStatsDoc.dailyCounts?.[todayKey] || 0)
+                        : todayEntries}
+                      )
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isLoadingAllReports}
+                      onClick={() => {
+                        setReportSearchQuery('');
+                        setReportFeedMode('all');
+                        setSelectedDashboardDay('all');
+                        setShowAllLiveRows(true);
+                        setLiveOverviewPage(1);
+                      }}
+                      className={cn(
+                        "inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold border transition whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60",
+                        reportFeedMode === 'all' && selectedDashboardDay === 'all'
+                          ? "bg-blue-700 text-white border-blue-700 shadow-xs"
+                          : "bg-white text-blue-700 border-blue-200 hover:bg-blue-50"
+                      )}
+                    >
+                      {isLoadingAllReports && reportFeedMode === 'all' && (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      )}
+                      ሁሉም ሪፖርቶች / All Reports
+                      {dailyStatsDoc.loaded ? ` (${dailyStatsDoc.totalReports.toLocaleString()})` : ''}
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedDashboardDay('all');
+                        setShowAllLiveRows(false);
+                      }}
+                      className={cn(
+                        "px-3 py-2 rounded-xl text-xs font-bold border transition whitespace-nowrap shrink-0 cursor-pointer",
+                        selectedDashboardDay === 'all'
+                          ? "bg-slate-900 text-white border-slate-900"
+                          : "bg-white text-slate-700 border-slate-200 hover:bg-slate-50"
+                      )}
+                    >
+                      ሁሉም ሪፖርቶች / All Reports ({reports.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedDashboardDay('today');
+                        setShowAllLiveRows(false);
+                      }}
+                      className={cn(
+                        "px-3 py-2 rounded-xl text-xs font-bold border transition whitespace-nowrap shrink-0 cursor-pointer",
+                        selectedDashboardDay === 'today' || selectedDashboardDay === todayKey
+                          ? "bg-amber-600 text-white border-amber-600"
+                          : "bg-white text-slate-700 border-slate-200 hover:bg-amber-50"
+                      )}
+                    >
+                      ዛሬ / Today ({todayEntries})
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('reports')}
+                  className="px-3 py-2 rounded-xl text-xs font-bold bg-white hover:bg-slate-100 text-slate-800 border border-slate-200 transition whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Search & Filter / ሙሉ ዝርዝር
+                </button>
+                {profile?.role === 'receptionist' && (
+                  <button 
+                    onClick={() => setShowReportModal(true)}
+                    className="flex items-center justify-center px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-xl transition font-bold text-xs shadow-md shadow-amber-500/20 active:scale-[0.98] whitespace-nowrap shrink-0"
+                  >
+                    <Plus className="w-4 h-4 mr-1.5" />
+                    New Report / አዲስ ሪፖርት
+                  </button>
+                )}
+              </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
-              {profile?.role === 'regional_police' ? (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setReportFeedMode('latest');
-                      setSelectedDashboardDay('all');
-                      setShowAllLiveRows(false);
-                    }}
-                    className={cn(
-                      "px-3 py-2 rounded-xl text-xs font-bold border transition whitespace-nowrap shrink-0 cursor-pointer",
-                      reportFeedMode === 'latest' && selectedDashboardDay === 'all'
-                        ? "bg-slate-900 text-white border-slate-900"
-                        : "bg-white text-slate-700 border-slate-200 hover:bg-slate-50"
-                    )}
-                  >
-                    የቅርብ 30 / Latest 30
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setReportFeedMode('today');
-                      setSelectedDashboardDay('today');
-                      setShowAllLiveRows(false);
-                    }}
-                    className={cn(
-                      "px-3 py-2 rounded-xl text-xs font-bold border transition whitespace-nowrap shrink-0 cursor-pointer",
-                      reportFeedMode === 'today' || selectedDashboardDay === 'today' || selectedDashboardDay === todayKey
-                        ? "bg-amber-600 text-white border-amber-600"
-                        : "bg-white text-slate-700 border-slate-200 hover:bg-amber-50"
-                    )}
-                  >
-                    የዛሬ ብቻ / Today Only (
-                    {dailyStatsDoc.loaded
-                      ? Number(dailyStatsDoc.dailyCounts?.[todayKey] || 0)
-                      : todayEntries}
-                    )
-                  </button>
-                </>
-              ) : (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSelectedDashboardDay('all');
-                      setShowAllLiveRows(false);
-                    }}
-                    className={cn(
-                      "px-3 py-2 rounded-xl text-xs font-bold border transition whitespace-nowrap shrink-0",
-                      selectedDashboardDay === 'all'
-                        ? "bg-slate-900 text-white border-slate-900"
-                        : "bg-white text-slate-700 border-slate-200 hover:bg-slate-50"
-                    )}
-                  >
-                    ሁሉም / All Live
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSelectedDashboardDay('today');
-                      setShowAllLiveRows(false);
-                    }}
-                    className={cn(
-                      "px-3 py-2 rounded-xl text-xs font-bold border transition whitespace-nowrap shrink-0",
-                      selectedDashboardDay === 'today' || selectedDashboardDay === todayKey
-                        ? "bg-amber-600 text-white border-amber-600"
-                        : "bg-white text-slate-700 border-slate-200 hover:bg-amber-50"
-                    )}
-                  >
-                    ዛሬ / Today ({todayEntries})
-                  </button>
-                </>
-              )}
-              <button
-                type="button"
-                onClick={() => setActiveTab('reports')}
-                className="px-3 py-2 rounded-xl text-xs font-bold bg-white hover:bg-slate-100 text-slate-800 border border-slate-200 transition whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                Search & Filter / ሙሉ ዝርዝር
-              </button>
-              {profile?.role === 'receptionist' && (
-                <button 
-                  onClick={() => setShowReportModal(true)}
-                  className="flex items-center justify-center px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-xl transition font-bold text-xs shadow-md shadow-amber-500/20 active:scale-[0.98] whitespace-nowrap shrink-0"
+            {/* Individual Guest / Hotel / ID Search Bar directly on Dashboard */}
+            <div className="relative">
+              <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+              <input
+                type="text"
+                value={reportSearchQuery}
+                onChange={(e) => {
+                  setReportSearchQuery(e.target.value);
+                  setLiveOverviewPage(1);
+                }}
+                placeholder="በተናጠል ይፈልጉ: የእንግዳ ስም፣ መታወቂያ ቁጥር፣ ስልክ ወይም ሆቴል (Search individual guest, ID, phone, hotel)..."
+                className="w-full pl-10 pr-24 py-2.5 bg-white border border-slate-200 rounded-xl text-xs font-medium outline-none focus:ring-2 focus:ring-amber-500 transition shadow-2xs"
+              />
+              {reportSearchQuery && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setReportSearchQuery('');
+                    setLiveOverviewPage(1);
+                  }}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-600 text-[11px] font-bold cursor-pointer"
                 >
-                  <Plus className="w-4 h-4 mr-1.5" />
-                  New Report / አዲስ ሪፖርት
+                  <X className="w-3 h-3" />
+                  Clear
                 </button>
               )}
             </div>
@@ -4814,13 +5103,20 @@ export const Dashboard: React.FC = () => {
           {liveTableReports.length === 0 ? (
             <div className="p-8 sm:p-12 text-center space-y-3">
               <p className="text-sm font-bold text-slate-500">
-                በተመረጠው ቀን የተመዘገበ ሪፖርት የለም / No live reports found for this date.
+                {overviewSearchTrimmed
+                  ? isLoadingAllReports
+                    ? 'በሁሉም ሪፖርቶች ውስጥ በመፈለግ ላይ ነው... / Searching all reports...'
+                    : 'በዚህ ፍለጋ የተመዘገበ ሪፖርት አልተገኘም / No matching report found.'
+                  : 'በተመረጠው ቀን የተመዘገበ ሪፖርት የለም / No live reports found for this date.'}
               </p>
-              {selectedDashboardDay !== 'all' && (
+              {(selectedDashboardDay !== 'all' || overviewSearchTrimmed) && (
                 <button
                   type="button"
-                  onClick={() => setSelectedDashboardDay('all')}
-                  className="px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-bold transition"
+                  onClick={() => {
+                    setReportSearchQuery('');
+                    setSelectedDashboardDay('all');
+                  }}
+                  className="px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-bold transition cursor-pointer"
                 >
                   View All Live Reports / ሁሉንም አሳይ
                 </button>
@@ -4828,7 +5124,6 @@ export const Dashboard: React.FC = () => {
             </div>
           ) : (
             <>
-              <div ref={liveReportsTopRef} />
               {/* Mobile Clickable Live Table Rows (< md) */}
               <div className="md:hidden divide-y divide-slate-100">
                 {visibleLiveReports.map((report) => {
@@ -5075,7 +5370,7 @@ export const Dashboard: React.FC = () => {
                 </table>
               </div>
 
-              {showAllLiveRows && liveTableReports.length > REPORTS_PAGE_SIZE &&
+              {isExpandedLiveList && liveTableReports.length > REPORTS_PAGE_SIZE &&
                 renderPaginationBar({
                   currentPage: safeLivePage,
                   totalItems: liveTableReports.length,
@@ -5083,9 +5378,10 @@ export const Dashboard: React.FC = () => {
                   scrollTargetRef: liveReportsTopRef,
                 })}
 
-              {(liveTableReports.length > 15 || (profile?.role === 'regional_police' && reportFeedMode === 'latest' && hasMoreReports)) && (
+              {((liveTableReports.length > 15 && reportFeedMode !== 'all' && !overviewSearchTrimmed) ||
+                (profile?.role === 'regional_police' && reportFeedMode === 'latest' && hasMoreReports && !overviewSearchTrimmed)) && (
                 <div className="p-3.5 bg-slate-50 border-t border-slate-100 flex flex-wrap items-center justify-center gap-2.5">
-                  {liveTableReports.length > 15 && (
+                  {liveTableReports.length > 15 && !overviewSearchTrimmed && (
                     <button
                       type="button"
                       onClick={() => setShowAllLiveRows((prev) => !prev)}
@@ -5096,16 +5392,32 @@ export const Dashboard: React.FC = () => {
                         : `Show All ${liveTableReports.length} Loaded / የተጫኑትን (${liveTableReports.length}) አሳይ`}
                     </button>
                   )}
-                  {profile?.role === 'regional_police' && reportFeedMode === 'latest' && hasMoreReports && (
-                    <button
-                      type="button"
-                      disabled={isLoadingMoreReports}
-                      onClick={() => void handleLoadMoreReports()}
-                      className="inline-flex items-center gap-1.5 px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold transition shadow-xs cursor-pointer disabled:opacity-50"
-                    >
-                      {isLoadingMoreReports && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                      {isLoadingMoreReports ? 'በመጫን ላይ...' : 'Load More (+30) / ተጨማሪ 30 ጫን'}
-                    </button>
+                  {profile?.role === 'regional_police' && reportFeedMode === 'latest' && hasMoreReports && !overviewSearchTrimmed && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={isLoadingMoreReports}
+                        onClick={() => void handleLoadMoreReports()}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold transition shadow-xs cursor-pointer disabled:opacity-50"
+                      >
+                        {isLoadingMoreReports && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                        {isLoadingMoreReports ? 'በመጫን ላይ...' : 'Load More (+30) / ተጨማሪ 30 ጫን'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isLoadingAllReports}
+                        onClick={() => {
+                          setReportFeedMode('all');
+                          setSelectedDashboardDay('all');
+                          setShowAllLiveRows(true);
+                          setLiveOverviewPage(1);
+                        }}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 bg-blue-700 hover:bg-blue-800 text-white rounded-xl text-xs font-bold transition shadow-xs cursor-pointer disabled:opacity-50"
+                      >
+                        {isLoadingAllReports && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                        ሁሉንም ሪፖርቶች አሳይ / View All Reports
+                      </button>
+                    </>
                   )}
                 </div>
               )}
@@ -7182,16 +7494,22 @@ export const Dashboard: React.FC = () => {
               <h3 className="text-base sm:text-lg font-bold text-slate-900">
                 የእንግዶች ሪፖርቶች / Guest Reports
               </h3>
-              {(isFetchingDateFilter || isLoadingMoreReports || isSyncingStatsCounter) && (
+              {(isFetchingDateFilter || isLoadingMoreReports || isSyncingStatsCounter || isLoadingAllReports) && (
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 border border-amber-200 text-[11px] font-semibold text-amber-800">
                   <Loader2 className="w-3 h-3 animate-spin" />
-                  {isFetchingDateFilter ? 'በተመረጠው ቀን በመፈለግ ላይ...' : 'በመጫን ላይ...'}
+                  {isFetchingDateFilter
+                    ? 'በተመረጠው ቀን በመፈለግ ላይ...'
+                    : isLoadingAllReports
+                      ? reportSearchQuery.trim()
+                        ? 'በሁሉም ሪፖርቶች ውስጥ በመፈለግ ላይ...'
+                        : 'ሁሉንም ሪፖርቶች በመጫን ላይ...'
+                      : 'በመጫን ላይ...'}
                 </span>
               )}
             </div>
             <p className="text-[11px] text-slate-500 font-normal">
               {profile?.role === 'regional_police' && dailyStatsDoc.loaded
-                ? `የተጫኑ: ${filteredReports.length} · አጠቃላይ የተላኩ: ${dailyStatsDoc.totalReports.toLocaleString()} · የዛሬ: ${Number(dailyStatsDoc.dailyCounts?.[currentDayKey] || 0).toLocaleString()}`
+                ? `የሚታዩ: ${filteredReports.length.toLocaleString()} · አጠቃላይ የተላኩ: ${dailyStatsDoc.totalReports.toLocaleString()} · የዛሬ: ${Number(dailyStatsDoc.dailyCounts?.[currentDayKey] || 0).toLocaleString()}`
                 : `በቀን ቅደም ተከተል የተደረደሩ ሪፖርቶች · ለማየት የፈለጉትን ክሊክ ያድርጉ (${filteredReports.length})`}
             </p>
           </div>
@@ -7227,20 +7545,37 @@ export const Dashboard: React.FC = () => {
                         : 'text-slate-600 hover:text-slate-900'
                     )}
                   >
-                    የዛሬ ብቻ / Today
+                    የዛሬ / Today
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setReportFeedMode('all');
+                      setReportPage(1);
+                    }}
+                    className={cn(
+                      'px-2.5 py-1.5 rounded-lg text-[11px] font-bold transition cursor-pointer',
+                      reportFeedMode === 'all'
+                        ? 'bg-blue-700 text-white shadow-2xs'
+                        : 'text-blue-700 hover:bg-blue-50'
+                    )}
+                  >
+                    ሁሉም ሪፖርቶች / All Reports
                   </button>
                 </div>
                 <button
                   type="button"
-                  disabled={isFetchingDateFilter || isSyncingStatsCounter || isLoadingMoreReports}
+                  disabled={isFetchingDateFilter || isSyncingStatsCounter || isLoadingMoreReports || isLoadingAllReports}
                   onClick={() => {
+                    allArchiveLoadedRef.current = false;
+                    allArchiveMapRef.current.clear();
                     setArchiveSyncTrigger((n) => n + 1);
                     void syncStatsDailyFromCounts();
                   }}
                   className="flex items-center justify-center px-3 py-2 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 hover:border-amber-400 rounded-xl transition font-semibold text-xs shadow-2xs cursor-pointer disabled:opacity-50"
                   title="ሪፖርቶችን እና ቆጠራውን አድስ / Refresh feed & counters"
                 >
-                  <RefreshCw className={cn('w-3.5 h-3.5 mr-1.5 text-amber-600', (isFetchingDateFilter || isSyncingStatsCounter) && 'animate-spin')} />
+                  <RefreshCw className={cn('w-3.5 h-3.5 mr-1.5 text-amber-600', (isFetchingDateFilter || isSyncingStatsCounter || isLoadingAllReports) && 'animate-spin')} />
                   አድስ / Sync
                 </button>
               </>
@@ -7654,9 +7989,11 @@ export const Dashboard: React.FC = () => {
                 {filteredReports.length === 0 && (
                   <tr>
                     <td colSpan={8} className="px-4 py-10 text-center text-slate-400 text-xs">
-                      {hasActiveReportFilters
-                        ? 'በዚህ መስፈርት የተመዘገበ እንግዳ አልተገኘም / No matching guest records found'
-                        : 'ምንም ሪፖርት አልተገኘም / No reports found'}
+                      {isLoadingAllReports && reportSearchQuery.trim()
+                        ? 'በሁሉም ሪፖርቶች ውስጥ በመፈለግ ላይ ነው... / Searching all reports...'
+                        : hasActiveReportFilters
+                          ? 'በዚህ መስፈርት የተመዘገበ እንግዳ አልተገኘም / No matching guest records found'
+                          : 'ምንም ሪፖርት አልተገኘም / No reports found'}
                     </td>
                   </tr>
                 )}
@@ -7669,20 +8006,34 @@ export const Dashboard: React.FC = () => {
             onPageChange: setReportPage,
             scrollTargetRef: reportsTableTopRef,
           })}
-          {profile?.role === 'regional_police' && reportFeedMode === 'latest' && hasMoreReports && (
+          {profile?.role === 'regional_police' && reportFeedMode === 'latest' && hasMoreReports && !reportSearchQuery.trim() && (
             <div className="px-4 py-3 bg-slate-50 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 no-print">
               <span className="text-[11px] font-medium text-slate-500">
-                የቆዩ ሪፖርቶችን ለማየት «Load More» ይጫኑ ወይም ከላይ በቀን (Arrival Date) ይፈልጉ
+                የቆዩ ሪፖርቶችን ለማየት «Load More» ወይም «ሁሉንም አሳይ» ይጫኑ ወይም ከላይ በስም/በቀን ይፈልጉ
               </span>
-              <button
-                type="button"
-                disabled={isLoadingMoreReports}
-                onClick={() => void handleLoadMoreReports()}
-                className="inline-flex items-center gap-1.5 px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold transition shadow-xs cursor-pointer disabled:opacity-50"
-              >
-                {isLoadingMoreReports && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                {isLoadingMoreReports ? 'በመጫን ላይ...' : 'Load More (+30) / ተጨማሪ 30 ጫን'}
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={isLoadingMoreReports}
+                  onClick={() => void handleLoadMoreReports()}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold transition shadow-xs cursor-pointer disabled:opacity-50"
+                >
+                  {isLoadingMoreReports && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  {isLoadingMoreReports ? 'በመጫን ላይ...' : 'Load More (+30) / ተጨማሪ 30 ጫን'}
+                </button>
+                <button
+                  type="button"
+                  disabled={isLoadingAllReports}
+                  onClick={() => {
+                    setReportFeedMode('all');
+                    setReportPage(1);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 bg-blue-700 hover:bg-blue-800 text-white rounded-xl text-xs font-bold transition shadow-xs cursor-pointer disabled:opacity-50"
+                >
+                  {isLoadingAllReports && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  ሁሉም ሪፖርቶች / All Reports
+                </button>
+              </div>
             </div>
           )}
         </div>
