@@ -76,10 +76,30 @@ export const AuthPage: React.FC = () => {
   modeRef.current = mode;
   const userDismissedAutoRegisterRef = React.useRef(false);
 
+  const safeHistoryReplace = (state: unknown) => {
+    try {
+      if (typeof window !== 'undefined' && window.history?.replaceState) {
+        window.history.replaceState(state, '');
+      }
+    } catch {
+      // Ignore history API restrictions in embedded frames
+    }
+  };
+
+  const safeHistoryPush = (state: unknown) => {
+    try {
+      if (typeof window !== 'undefined' && window.history?.pushState) {
+        window.history.pushState(state, '');
+      }
+    } catch {
+      // Ignore history API restrictions in embedded frames
+    }
+  };
+
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    if (window.history.state?.__beguApp !== 'auth') {
-      window.history.replaceState({ __beguApp: 'auth', __authMode: modeRef.current }, '');
+    if (window.history?.state?.__beguApp !== 'auth') {
+      safeHistoryReplace({ __beguApp: 'auth', __authMode: modeRef.current });
     }
 
     const handlePopState = (event: PopStateEvent) => {
@@ -103,7 +123,7 @@ export const AuthPage: React.FC = () => {
         userDismissedAutoRegisterRef.current = true;
         setMode('login');
         setError('');
-        window.history.replaceState({ __beguApp: 'auth', __authMode: 'login' }, '');
+        safeHistoryReplace({ __beguApp: 'auth', __authMode: 'login' });
       }
     };
 
@@ -119,9 +139,7 @@ export const AuthPage: React.FC = () => {
     userDismissedAutoRegisterRef.current = false;
     setMode('register');
     setError('');
-    if (typeof window !== 'undefined') {
-      window.history.pushState({ __beguApp: 'auth', __authMode: 'register' }, '');
-    }
+    safeHistoryPush({ __beguApp: 'auth', __authMode: 'register' });
   };
 
   const handleBackToLogin = () => {
@@ -131,9 +149,7 @@ export const AuthPage: React.FC = () => {
     if (user && !profile) {
       auth.signOut().catch(() => {});
     }
-    if (typeof window !== 'undefined') {
-      window.history.replaceState({ __beguApp: 'auth', __authMode: 'login' }, '');
-    }
+    safeHistoryReplace({ __beguApp: 'auth', __authMode: 'login' });
   };
 
   // Auto-switch to register mode only if user is authenticated without profile and hasn't pressed Back
@@ -141,9 +157,7 @@ export const AuthPage: React.FC = () => {
     if (user && !profile && mode === 'login' && !userDismissedAutoRegisterRef.current) {
       setMode('register');
       if (user.email) setEmail(user.email);
-      if (typeof window !== 'undefined') {
-        window.history.pushState({ __beguApp: 'auth', __authMode: 'register' }, '');
-      }
+      safeHistoryPush({ __beguApp: 'auth', __authMode: 'register' });
     }
   }, [user, profile, mode]);
 

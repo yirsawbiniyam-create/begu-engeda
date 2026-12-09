@@ -84,6 +84,7 @@ import {
   where, 
   orderBy,
   limit,
+  startAfter,
   onSnapshot, 
   addDoc, 
   setDoc,
@@ -95,7 +96,8 @@ import {
   writeBatch,
   deleteField,
   type Query,
-  type DocumentData
+  type DocumentData,
+  type QueryDocumentSnapshot
 } from 'firebase/firestore';
 import { createUserWithEmailAndPassword, signInWithEmailAndPassword, signOut as firebaseSignOut } from 'firebase/auth';
 import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
@@ -286,7 +288,11 @@ const getGuestStayInfo = (report: any) => {
 };
 
 const parseEthiopiaDayKeyToNoonUtc = (dayKey: string): number => {
-  const [yy, mm, dd] = dayKey.split('-').map(Number);
+  const parts = String(dayKey || '').split('-').map(Number);
+  const [yy, mm, dd] = parts;
+  if (!Number.isInteger(yy) || !Number.isInteger(mm) || !Number.isInteger(dd)) {
+    return Date.now();
+  }
   return Date.UTC(yy, mm - 1, dd, 12, 0, 0, 0);
 };
 
@@ -1263,6 +1269,26 @@ export const Dashboard: React.FC = () => {
     }
   }, []);
 
+  const safeHistoryReplace = React.useCallback((state: unknown) => {
+    try {
+      if (typeof window !== 'undefined' && window.history?.replaceState) {
+        window.history.replaceState(state, '');
+      }
+    } catch {
+      // Ignore history API limits in embedded frames
+    }
+  }, []);
+
+  const safeHistoryPush = React.useCallback((state: unknown) => {
+    try {
+      if (typeof window !== 'undefined' && window.history?.pushState) {
+        window.history.pushState(state, '');
+      }
+    } catch {
+      // Ignore history API limits in embedded frames
+    }
+  }, []);
+
   useEffect(() => {
     if (typeof window === 'undefined') return;
 
@@ -1270,7 +1296,7 @@ export const Dashboard: React.FC = () => {
       hasInitNavRef.current = true;
       navStackRef.current = [currentNavSnapshot];
       navIdxRef.current = 0;
-      window.history.replaceState({ __beguApp: 'dashboard', __beguIdx: 0 }, '');
+      safeHistoryReplace({ __beguApp: 'dashboard', __beguIdx: 0 });
       setCanGoBack(false);
       return;
     }
@@ -1305,7 +1331,7 @@ export const Dashboard: React.FC = () => {
         prevSnap.showReportModal !== currentNavSnapshot.showReportModal)
     ) {
       navStackRef.current[navIdxRef.current] = currentNavSnapshot;
-      window.history.replaceState({ __beguApp: 'dashboard', __beguIdx: navIdxRef.current }, '');
+      safeHistoryReplace({ __beguApp: 'dashboard', __beguIdx: navIdxRef.current });
     } else {
       // Detect if an overlay was closed directly without popping (e.g. direct setter)
       const closedOverlayDirectly =
@@ -1320,12 +1346,12 @@ export const Dashboard: React.FC = () => {
 
       if (closedOverlayDirectly && navIdxRef.current > 0) {
         navStackRef.current[navIdxRef.current] = currentNavSnapshot;
-        window.history.replaceState({ __beguApp: 'dashboard', __beguIdx: navIdxRef.current }, '');
+        safeHistoryReplace({ __beguApp: 'dashboard', __beguIdx: navIdxRef.current });
       } else {
         navStackRef.current = navStackRef.current.slice(0, navIdxRef.current + 1);
         navStackRef.current.push(currentNavSnapshot);
         navIdxRef.current = navStackRef.current.length - 1;
-        window.history.pushState({ __beguApp: 'dashboard', __beguIdx: navIdxRef.current }, '');
+        safeHistoryPush({ __beguApp: 'dashboard', __beguIdx: navIdxRef.current });
       }
     }
 
@@ -1340,7 +1366,7 @@ export const Dashboard: React.FC = () => {
       !!currentNavSnapshot.enlargedImage ||
       currentNavSnapshot.docsFullScreen;
     setCanGoBack(navIdxRef.current > 0 || hasOpenLayer);
-  }, [currentNavKey]);
+  }, [currentNavKey, safeHistoryPush, safeHistoryReplace]);
 
   const handleGoBack = React.useCallback(() => {
     if (navIdxRef.current > 0) {
@@ -1349,9 +1375,7 @@ export const Dashboard: React.FC = () => {
       if (prevSnap) {
         navIdxRef.current = prevIdx;
         applyNavSnapshot(prevSnap);
-        if (typeof window !== 'undefined') {
-          window.history.replaceState({ __beguApp: 'dashboard', __beguIdx: prevIdx }, '');
-        }
+        safeHistoryReplace({ __beguApp: 'dashboard', __beguIdx: prevIdx });
         return;
       }
     }
@@ -1430,15 +1454,13 @@ export const Dashboard: React.FC = () => {
         if (wouldCloseTarget) {
           navIdxRef.current = prevIdx;
           applyNavSnapshot(prevSnap);
-          if (typeof window !== 'undefined') {
-            window.history.replaceState({ __beguApp: 'dashboard', __beguIdx: prevIdx }, '');
-          }
+          safeHistoryReplace({ __beguApp: 'dashboard', __beguIdx: prevIdx });
           return;
         }
       }
       fallbackClose();
     },
-    [applyNavSnapshot]
+    [applyNavSnapshot, safeHistoryReplace]
   );
 
   useEffect(() => {
@@ -1464,14 +1486,14 @@ export const Dashboard: React.FC = () => {
         const fallbackSnap = navStackRef.current[navIdxRef.current];
         if (fallbackSnap) {
           applyNavSnapshot(fallbackSnap);
-          window.history.pushState({ __beguApp: 'dashboard', __beguIdx: navIdxRef.current }, '');
+          safeHistoryPush({ __beguApp: 'dashboard', __beguIdx: navIdxRef.current });
         }
       }
     };
 
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
-  }, [applyNavSnapshot]);
+  }, [applyNavSnapshot, safeHistoryPush]);
 
   useEffect(() => {
     if (isExpandedFallback) {
@@ -1932,7 +1954,6 @@ export const Dashboard: React.FC = () => {
     }
 
     let fullSyncCompleted = false;
-    let atomicFetchFailedOffline = false;
 
     // 0ms Instant IndexedDB Hydration (brings previously cached full reports & totals immediately on open)
     const cacheHydrationPromise = Promise.all([
@@ -2024,11 +2045,8 @@ export const Dashboard: React.FC = () => {
     let unsubReports = () => {};
 
     if (profile.role === 'regional_police') {
-      const HEAD_LIMIT = 40;
-      const fullQuery = query(
-        collection(db, 'reports'),
-        orderBy('createdAt', 'desc')
-      );
+      const HEAD_LIMIT = 50;
+      const ARCHIVE_PAGE_SIZE = 120;
       const headQuery = query(
         collection(db, 'reports'),
         orderBy('createdAt', 'desc'),
@@ -2036,32 +2054,77 @@ export const Dashboard: React.FC = () => {
       );
       let headFirstSnapshotHandled = false;
 
-      // Single atomic full load: loads ALL existing reports & totals together in ONE shot (no chunked jumping)
-      const loadAllReportsAtomically = async () => {
+      // Silent background paged sync: fetches full history off-screen without blocking head display or spiking memory
+      const syncArchiveOffScreen = async () => {
         setIsSyncingArchive(true);
         try {
-          const [fullSnap] = await Promise.all([getDocs(fullQuery), cacheHydrationPromise]);
+          await cacheHydrationPromise;
           if (isEffectCancelled) return;
 
-          const rawAll = fullSnap.docs.map((d) => ({
-            id: d.id,
-            ...d.data(),
-          }));
-          const lightAll = ingestLightReports(rawAll);
-          const nextMap = new Map<string, any>();
-          const nextSeen = new Set<string>();
-          lightAll.forEach((r) => {
-            if (r?.id) {
-              nextMap.set(r.id, r);
-              nextSeen.add(r.id);
+          const archiveMap = new Map<string, any>();
+          let cursorDoc: QueryDocumentSnapshot<DocumentData> | null = null;
+          let hasMore = true;
+          let pageLoops = 0;
+
+          while (hasMore && !isEffectCancelled && pageLoops < 200) {
+            pageLoops += 1;
+            const pageQuery: Query<DocumentData> = cursorDoc
+              ? query(
+                  collection(db, 'reports'),
+                  orderBy('createdAt', 'desc'),
+                  startAfter(cursorDoc),
+                  limit(ARCHIVE_PAGE_SIZE)
+                )
+              : query(
+                  collection(db, 'reports'),
+                  orderBy('createdAt', 'desc'),
+                  limit(ARCHIVE_PAGE_SIZE)
+                );
+
+            const pageSnap = await getDocs(pageQuery);
+            if (isEffectCancelled) return;
+
+            if (!pageSnap.empty) {
+              const rawPage = pageSnap.docs.map((d) => ({
+                id: d.id,
+                ...d.data(),
+              }));
+              const lightPage = ingestLightReports(rawPage);
+              lightPage.forEach((r) => {
+                if (r?.id) archiveMap.set(r.id, r);
+              });
+              cursorDoc = pageSnap.docs[pageSnap.docs.length - 1];
+            }
+
+            hasMore = pageSnap.docs.length === ARCHIVE_PAGE_SIZE;
+            if (hasMore) {
+              await new Promise((resolve) => setTimeout(resolve, 0));
+            }
+          }
+
+          if (isEffectCancelled) return;
+
+          // Merge any live real-time head arrivals/updates on top of the archived dataset, then commit once
+          const mergedMap = new Map<string, any>(archiveMap);
+          reportsMapRef.current.forEach((liveItem, id) => {
+            if (!mergedMap.has(id)) {
+              mergedMap.set(id, liveItem);
+            } else {
+              const archivedItem = mergedMap.get(id);
+              const liveTime = new Date(liveItem?.stayUpdatedAt || liveItem?.createdAt || 0).getTime() || 0;
+              const archTime = new Date(archivedItem?.stayUpdatedAt || archivedItem?.createdAt || 0).getTime() || 0;
+              if (liveTime >= archTime) {
+                mergedMap.set(id, liveItem);
+              }
             }
           });
-          reportsMapRef.current = nextMap;
-          seenReportIdsRef.current = nextSeen;
+
+          reportsMapRef.current = mergedMap;
+          seenReportIdsRef.current = new Set(mergedMap.keys());
           fullSyncCompleted = true;
           isFirstLoad.current = false;
 
-          const sortedAll = Array.from(nextMap.values()).sort((a: any, b: any) =>
+          const sortedAll = Array.from(mergedMap.values()).sort((a: any, b: any) =>
             compareReportsChronological(a, b, 'desc')
           );
           commitSortedReportsToStateAndCache(sortedAll, {
@@ -2069,8 +2132,7 @@ export const Dashboard: React.FC = () => {
             lastStaySyncAt: new Date().toISOString(),
           });
         } catch (err) {
-          atomicFetchFailedOffline = true;
-          console.warn('Atomic full report sync warning:', err);
+          handleFirestoreError(err, OperationType.LIST, 'reports/archive');
         } finally {
           if (!isEffectCancelled) {
             setIsSyncingArchive(false);
@@ -2078,20 +2140,14 @@ export const Dashboard: React.FC = () => {
         }
       };
 
-      const atomicPromise = loadAllReportsAtomically();
+      void syncArchiveOffScreen();
 
-      // Live real-time listener for incoming new guest entries & instant updates
+      // Immediate non-blocking real-time listener for latest reports & incoming check-ins
       unsubReports = onSnapshot(
         headQuery,
         async (snapshot) => {
           await cacheHydrationPromise;
           if (isEffectCancelled) return;
-
-          if (!fullSyncCompleted) {
-            await atomicPromise;
-            if (isEffectCancelled) return;
-            if (!fullSyncCompleted && !atomicFetchFailedOffline) return;
-          }
 
           const rawHead = snapshot.docs.map((d) => ({
             id: d.id,
@@ -2104,7 +2160,7 @@ export const Dashboard: React.FC = () => {
               ? []
               : lightHead.filter((r: any) => !seenReportIdsRef.current.has(r.id));
 
-          let changed = !fullSyncCompleted && reportsMapRef.current.size === 0;
+          let changed = reportsMapRef.current.size === 0 && lightHead.length > 0;
           lightHead.forEach((r: any) => {
             if (!r?.id) return;
             const prev = reportsMapRef.current.get(r.id);
@@ -2431,11 +2487,11 @@ export const Dashboard: React.FC = () => {
               _hasPendingWrites: d.metadata.hasPendingWrites,
               ...(d.data() as any),
             }))
-            .sort(
-              (a, b) =>
-                new Date(a.createdAt || 0).getTime() -
-                new Date(b.createdAt || 0).getTime()
-            );
+            .sort((a, b) => {
+              const ta = new Date(a.createdAt || 0).getTime();
+              const tb = new Date(b.createdAt || 0).getTime();
+              return (Number.isNaN(ta) ? 0 : ta) - (Number.isNaN(tb) ? 0 : tb);
+            });
 
           const newlyArrived = isFirstMsgLoadRef.current
             ? []
@@ -2472,11 +2528,11 @@ export const Dashboard: React.FC = () => {
     }
 
     const handleMergedAnnouncements = (list: AnnouncementRecord[]) => {
-      const sorted = [...list].sort(
-        (a, b) =>
-          new Date(b.createdAt || 0).getTime() -
-          new Date(a.createdAt || 0).getTime()
-      );
+      const sorted = [...list].sort((a, b) => {
+        const ta = new Date(a.createdAt || 0).getTime();
+        const tb = new Date(b.createdAt || 0).getTime();
+        return (Number.isNaN(tb) ? 0 : tb) - (Number.isNaN(ta) ? 0 : ta);
+      });
       const nowMs = getAccurateNowMs();
       const activeTokens = sorted
         .filter((a) => {
@@ -2851,10 +2907,13 @@ export const Dashboard: React.FC = () => {
 
     try {
       setIsSubmittingReport(true);
-      // Check for wanted match
-      const isWanted = wantedPersons.some(p => 
-        p.fullName.toLowerCase().includes(formData.guestName.toLowerCase())
-      );
+      // Check for wanted match safely
+      const normalizedGuestName = String(formData.guestName || '').trim().toLowerCase();
+      const isWanted = normalizedGuestName
+        ? wantedPersons.some((p) =>
+            String(p?.fullName || '').toLowerCase().includes(normalizedGuestName)
+          )
+        : false;
 
       const isCurrentlyOffline = typeof navigator !== 'undefined' && !navigator.onLine;
       const newReportRef = doc(collection(db, 'reports'));
@@ -3377,20 +3436,10 @@ export const Dashboard: React.FC = () => {
 
     return (
       <div className="space-y-6">
-        {isSyncingArchive && reports.length === 0 && (
-          <div className="flex items-center gap-2.5 px-4 py-2.5 rounded-2xl bg-amber-50 border border-amber-200 text-amber-900 text-xs font-bold shadow-2xs">
-            <Loader2 className="w-4 h-4 animate-spin text-amber-600 shrink-0" />
-            <span>ቀደም ብሎ የነበሩት ሪፖርቶችና ጠቅላላ ድምር በሙሉ በአንዴ በመጫን ላይ ናቸው...</span>
-          </div>
-        )}
         <div className="grid grid-cols-2 lg:grid-cols-4 xl:grid-cols-6 gap-3 sm:gap-4">
           <StatCard 
             label="Total Reports / ጠቅላላ ሪፖርቶች" 
-            value={
-              <span className="tabular-nums">
-                {isSyncingArchive && reports.length === 0 ? '...' : reports.length}
-              </span>
-            } 
+            value={<span className="tabular-nums">{reports.length}</span>} 
             icon={FileText} 
             color="bg-blue-600" 
           />
@@ -4511,7 +4560,7 @@ export const Dashboard: React.FC = () => {
                             "w-9 h-9 rounded-xl flex items-center justify-center mr-3 font-black text-white shadow-sm shrink-0 text-sm",
                             (report.isWantedMatch && profile?.role !== 'receptionist') ? "bg-rose-600" : "bg-slate-800"
                           )}>
-                            {report.guestName?.[0] || 'G'}
+                            {String(report.guestName || 'G').trim().charAt(0) || 'G'}
                           </div>
                           <div className="min-w-0">
                             <div className="flex items-center gap-1.5">
@@ -4613,7 +4662,7 @@ export const Dashboard: React.FC = () => {
                                 "w-10 h-10 rounded-2xl flex items-center justify-center mr-3 font-black text-white shadow-sm shrink-0",
                                 (report.isWantedMatch && profile?.role !== 'receptionist') ? "bg-rose-600" : "bg-slate-800"
                               )}>
-                                {report.guestName?.[0] || 'G'}
+                                {String(report.guestName || 'G').trim().charAt(0) || 'G'}
                               </div>
                               <div className="min-w-0">
                                 <div className="flex items-center gap-1.5">

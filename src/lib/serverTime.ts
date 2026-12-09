@@ -9,7 +9,7 @@ if (typeof window !== 'undefined') {
     const saved = window.localStorage.getItem(OFFSET_STORAGE_KEY);
     if (saved !== null) {
       const parsed = Number(saved);
-      if (Number.isFinite(parsed)) {
+      if (Number.isFinite(parsed) && Math.abs(parsed) < 365 * 86400000 * 10) {
         cachedOffsetMs = parsed;
       }
     }
@@ -42,7 +42,7 @@ export async function syncServerTimeOffset(force = false): Promise<number> {
     const dateHeader = res.headers.get('Date') || res.headers.get('date');
     if (dateHeader) {
       const serverMs = new Date(dateHeader).getTime();
-      if (!Number.isNaN(serverMs) && serverMs > 1700000000000) {
+      if (Number.isFinite(serverMs) && serverMs > 1700000000000) {
         const midpointClientMs = Math.round((t0 + t1) / 2);
         const diff = serverMs - midpointClientMs;
         // Preserve sub-second client precision if clock is already accurate within 5s;
@@ -62,7 +62,8 @@ export async function syncServerTimeOffset(force = false): Promise<number> {
 }
 
 export function getAccurateNowMs(): number {
-  return Date.now() + cachedOffsetMs;
+  const ms = Date.now() + (Number.isFinite(cachedOffsetMs) ? cachedOffsetMs : 0);
+  return Number.isFinite(ms) ? ms : Date.now();
 }
 
 export function getAccurateNow(): Date {
@@ -77,15 +78,22 @@ export async function getAccurateSubmissionDate(): Promise<Date> {
 function toValidDate(input: Date | string | number | null | undefined): Date | null {
   if (input === null || input === undefined || input === '') return null;
   if (typeof (input as any)?.toMillis === 'function') {
-    const d = new Date((input as any).toMillis());
+    const ms = Number((input as any).toMillis());
+    if (!Number.isFinite(ms)) return null;
+    const d = new Date(ms);
     return Number.isNaN(d.getTime()) ? null : d;
   }
   if (typeof (input as any)?.seconds === 'number') {
-    const d = new Date((input as any).seconds * 1000);
+    const sec = Number((input as any).seconds);
+    if (!Number.isFinite(sec)) return null;
+    const d = new Date(sec * 1000);
     return Number.isNaN(d.getTime()) ? null : d;
   }
   const d = input instanceof Date ? input : new Date(input);
-  return Number.isNaN(d.getTime()) ? null : d;
+  const t = d.getTime();
+  // Guard against extreme/out-of-range timestamps that would cause Intl.DateTimeFormat to throw RangeError
+  if (!Number.isFinite(t) || Math.abs(t) > 8.64e15) return null;
+  return d;
 }
 
 const etDayKeyFormatter = new Intl.DateTimeFormat('en-CA', {
@@ -128,22 +136,51 @@ const etWeekdayFormatter = new Intl.DateTimeFormat('en-US', {
   weekday: 'long',
 });
 
+function safeFormat(formatter: Intl.DateTimeFormat, d: Date | null, fallback: string): string {
+  if (!d) return fallback;
+  try {
+    return formatter.format(d);
+  } catch {
+    return fallback;
+  }
+}
+
+function parseYmdParts(dayKey: string): { yy: number; mm: number; dd: number } | null {
+  if (typeof dayKey !== 'string') return null;
+  const parts = dayKey.trim().split('-');
+  if (parts.length !== 3) return null;
+  const yy = Number(parts[0]);
+  const mm = Number(parts[1]);
+  const dd = Number(parts[2]);
+  if (
+    !Number.isInteger(yy) ||
+    !Number.isInteger(mm) ||
+    !Number.isInteger(dd) ||
+    yy < 1970 ||
+    yy > 2200 ||
+    mm < 1 ||
+    mm > 12 ||
+    dd < 1 ||
+    dd > 31
+  ) {
+    return null;
+  }
+  return { yy, mm, dd };
+}
+
 export function getEthiopiaDayKey(input: Date | string | number | null | undefined): string {
   const d = toValidDate(input);
-  if (!d) return '';
-  return etDayKeyFormatter.format(d);
+  return safeFormat(etDayKeyFormatter, d, '');
 }
 
 export function formatEthiopiaDate(input: Date | string | number | null | undefined): string {
   const d = toValidDate(input);
-  if (!d) return '—';
-  return etDateFormatter.format(d);
+  return safeFormat(etDateFormatter, d, '—');
 }
 
 export function formatEthiopiaShortDate(input: Date | string | number | null | undefined): string {
   const d = toValidDate(input);
-  if (!d) return '—';
-  return etShortDateFormatter.format(d);
+  return safeFormat(etShortDateFormatter, d, '—');
 }
 
 export function formatEthiopiaTime(
@@ -151,8 +188,7 @@ export function formatEthiopiaTime(
   includeSeconds = false
 ): string {
   const d = toValidDate(input);
-  if (!d) return '--:--';
-  return includeSeconds ? etTimeSecFormatter.format(d) : etTimeFormatter.format(d);
+  return safeFormat(includeSeconds ? etTimeSecFormatter : etTimeFormatter, d, '--:--');
 }
 
 export function formatEthiopiaDateTime(
@@ -162,7 +198,9 @@ export function formatEthiopiaDateTime(
   const d = toValidDate(input);
   if (!d) return '—';
   const sep = opts?.separator ?? ' ';
-  return `${etDateFormatter.format(d)}${sep}${formatEthiopiaTime(d, Boolean(opts?.includeSeconds))}`;
+  const datePart = safeFormat(etDateFormatter, d, '—');
+  const timePart = formatEthiopiaTime(d, Boolean(opts?.includeSeconds));
+  return `${datePart}${sep}${timePart}`;
 }
 
 export function formatEthiopiaCsvDateTime(
@@ -170,51 +208,59 @@ export function formatEthiopiaCsvDateTime(
 ): string {
   const d = toValidDate(input);
   if (!d) return '';
-  return `${etDayKeyFormatter.format(d)} ${etTimeFormatter.format(d)}`;
+  const dayPart = safeFormat(etDayKeyFormatter, d, '');
+  const timePart = safeFormat(etTimeFormatter, d, '');
+  return dayPart && timePart ? `${dayPart} ${timePart}` : dayPart;
 }
 
 export function formatEthiopiaCsvFileStamp(
   input: Date | string | number | null | undefined
 ): string {
   const d = toValidDate(input) ?? getAccurateNow();
-  return `${etDayKeyFormatter.format(d)}-${etTimeFormatter.format(d).replace(':', '')}`;
+  const dayPart = safeFormat(etDayKeyFormatter, d, 'export');
+  const timePart = safeFormat(etTimeFormatter, d, '0000').replace(':', '');
+  return `${dayPart}-${timePart}`;
 }
 
 export function getEthiopiaWeekday(
   input: Date | string | number | null | undefined
 ): string {
   const d = toValidDate(input);
-  if (!d) return '';
-  return etWeekdayFormatter.format(d);
+  return safeFormat(etWeekdayFormatter, d, '');
 }
 
 export function shiftEthiopiaDays(
   input: Date | string | number,
   deltaDays: number
 ): Date {
-  const dayKey = getEthiopiaDayKey(input) || getEthiopiaDayKey(getAccurateNow());
-  const [yy, mm, dd] = dayKey.split('-').map(Number);
-  return new Date(Date.UTC(yy, mm - 1, dd + deltaDays, 12, 0, 0, 0));
+  const safeDelta = Number.isFinite(deltaDays) ? Math.trunc(deltaDays) : 0;
+  const fallbackKey = getEthiopiaDayKey(getAccurateNow()) || '2026-01-01';
+  const dayKey = getEthiopiaDayKey(input) || fallbackKey;
+  const parsed = parseYmdParts(dayKey) || parseYmdParts(fallbackKey)!;
+  return new Date(Date.UTC(parsed.yy, parsed.mm - 1, parsed.dd + safeDelta, 12, 0, 0, 0));
 }
 
 export function getEthiopiaMonthBounds(
   input: Date | string | number = getAccurateNow()
 ): { from: string; to: string } {
-  const dayKey = getEthiopiaDayKey(input) || getEthiopiaDayKey(getAccurateNow());
-  const [yy, mm] = dayKey.split('-').map(Number);
-  const lastDay = new Date(Date.UTC(yy, mm, 0)).getUTCDate();
-  const mmStr = String(mm).padStart(2, '0');
+  const fallbackKey = getEthiopiaDayKey(getAccurateNow()) || '2026-01-01';
+  const dayKey = getEthiopiaDayKey(input) || fallbackKey;
+  const parsed = parseYmdParts(dayKey) || parseYmdParts(fallbackKey)!;
+  const lastDay = new Date(Date.UTC(parsed.yy, parsed.mm, 0)).getUTCDate();
+  const mmStr = String(parsed.mm).padStart(2, '0');
   const ddStr = String(lastDay).padStart(2, '0');
   return {
-    from: `${yy}-${mmStr}-01`,
-    to: `${yy}-${mmStr}-${ddStr}`,
+    from: `${parsed.yy}-${mmStr}-01`,
+    to: `${parsed.yy}-${mmStr}-${ddStr}`,
   };
 }
 
 export function getEthiopiaDayEndMs(dayKey: string): number {
-  const [yy, mm, dd] = dayKey.split('-').map(Number);
+  const parsed = parseYmdParts(dayKey);
+  if (!parsed) {
+    return getAccurateNowMs();
+  }
   // Ethiopia (Africa/Addis_Ababa) is permanently UTC+3 (no DST):
   // 23:59:59.999 EAT equals 20:59:59.999 UTC on that calendar date.
-  return Date.UTC(yy, mm - 1, dd, 20, 59, 59, 999);
+  return Date.UTC(parsed.yy, parsed.mm - 1, parsed.dd, 20, 59, 59, 999);
 }
-

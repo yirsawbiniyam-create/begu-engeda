@@ -1,17 +1,19 @@
 import { initializeApp, getApps, getApp } from 'firebase/app';
 import {
   getAuth,
-  setPersistence,
+  initializeAuth,
   indexedDBLocalPersistence,
-  browserLocalPersistence
+  browserLocalPersistence,
+  inMemoryPersistence,
+  type Auth,
 } from 'firebase/auth';
-import { 
-  initializeFirestore, 
+import {
+  initializeFirestore,
   getFirestore,
   enableIndexedDbPersistence,
-  persistentLocalCache, 
+  persistentLocalCache,
   persistentMultipleTabManager,
-  persistentSingleTabManager
+  persistentSingleTabManager,
 } from 'firebase/firestore';
 import { getStorage } from 'firebase/storage';
 
@@ -57,19 +59,29 @@ try {
   }
 }
 
-export const db = firestoreDb;
-export const isOfflinePersistenceEnabled = () => offlinePersistenceEnabled;
-export const auth = getAuth(app);
-setPersistence(auth, indexedDBLocalPersistence).catch(() => {
-  setPersistence(auth, browserLocalPersistence).catch(() => {});
-});
-export const storage = getStorage(app);
-
-export function getSecondaryAuth() {
-  const secondaryApp =
-    getApps().find((a) => a.name === 'AdminWorker') ||
-    initializeApp(firebaseConfig, 'AdminWorker');
-  return getAuth(secondaryApp);
+let primaryAuth: Auth;
+try {
+  primaryAuth = initializeAuth(app, {
+    persistence: [indexedDBLocalPersistence, browserLocalPersistence],
+  });
+} catch {
+  primaryAuth = getAuth(app);
 }
 
+export const db = firestoreDb;
+export const isOfflinePersistenceEnabled = () => offlinePersistenceEnabled;
+export const auth = primaryAuth;
+export const storage = getStorage(app);
 
+export function getSecondaryAuth(): Auth {
+  const existingApp = getApps().find((a) => a.name === 'AdminWorker');
+  if (existingApp) {
+    return getAuth(existingApp);
+  }
+  const secondaryApp = initializeApp(firebaseConfig, 'AdminWorker');
+  try {
+    return initializeAuth(secondaryApp, { persistence: inMemoryPersistence });
+  } catch {
+    return getAuth(secondaryApp);
+  }
+}

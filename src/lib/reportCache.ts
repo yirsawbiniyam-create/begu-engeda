@@ -111,6 +111,7 @@ export async function getCachedReportSnapshot(
       const req = store.get(`reports::${scopeKey}`);
       req.onsuccess = () => resolve((req.result as CachedReportSnapshot) || null);
       req.onerror = () => resolve(null);
+      tx.onabort = () => resolve(null);
     } catch {
       resolve(null);
     }
@@ -134,6 +135,7 @@ export async function saveCachedReportSnapshot(
       });
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
     } catch {
       resolve();
     }
@@ -152,6 +154,7 @@ export async function getCachedUsersSnapshot(
       const req = store.get(`users::${scopeKey}`);
       req.onsuccess = () => resolve((req.result as CachedUsersSnapshot) || null);
       req.onerror = () => resolve(null);
+      tx.onabort = () => resolve(null);
     } catch {
       resolve(null);
     }
@@ -175,6 +178,7 @@ export async function saveCachedUsersSnapshot(
       });
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
     } catch {
       resolve();
     }
@@ -192,6 +196,7 @@ export async function getCachedReportPhoto(reportId: string): Promise<string | n
       const req = store.get(reportId);
       req.onsuccess = () => resolve(req.result?.idCardUrl || null);
       req.onerror = () => resolve(null);
+      tx.onabort = () => resolve(null);
     } catch {
       resolve(null);
     }
@@ -216,6 +221,7 @@ export async function saveCachedReportPhoto(
       });
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
     } catch {
       resolve();
     }
@@ -240,6 +246,7 @@ export async function saveCachedReportPhotosBatch(
       }
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
     } catch {
       resolve();
     }

@@ -1,6 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, signOut, User } from 'firebase/auth';
-import { doc, onSnapshot } from 'firebase/firestore';
+import { doc, getDocFromServer, onSnapshot } from 'firebase/firestore';
 import { auth, db } from './firebase';
 import { handleFirestoreError, OperationType } from './utils';
 
@@ -58,16 +58,22 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [loading, setLoading] = useState(true);
   const [isAuthReady, setIsAuthReady] = useState(false);
   const activeUidRef = useRef<string | null>(null);
+  const profileRef = useRef<any | null>(null);
+
+  const commitProfile = useCallback((nextProfile: any | null) => {
+    profileRef.current = nextProfile;
+    setProfile(nextProfile);
+  }, []);
 
   const explicitSignOut = useCallback(async () => {
     const uid = activeUidRef.current || auth.currentUser?.uid || null;
     if (uid) {
       writeCachedUserProfile(uid, null);
     }
-    setProfile(null);
+    commitProfile(null);
     setUser(null);
     await signOut(auth);
-  }, []);
+  }, [commitProfile]);
 
   useEffect(() => {
     const unsubscribeAuth = onAuthStateChanged(auth, (currentUser) => {
@@ -76,24 +82,27 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (currentUser) {
         const cached = readCachedUserProfile(currentUser.uid);
         if (cached) {
-          setProfile(cached);
+          commitProfile(cached);
           setLoading(false);
           setIsAuthReady(true);
         } else {
+          // Wait for Firestore profile resolution before unlocking UI
           setLoading(true);
         }
       } else {
-        setProfile(null);
+        commitProfile(null);
         setLoading(false);
         setIsAuthReady(true);
       }
     });
 
     return () => unsubscribeAuth();
-  }, []);
+  }, [commitProfile]);
 
   useEffect(() => {
     if (!user) return;
+
+    let cancelled = false;
 
     // Gentle periodic token keep-alive while online so long-running sessions stay active unless explicitly closed
     const refreshSessionIfOnline = () => {
@@ -113,11 +122,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         email: user.email,
         isVirtual: true
       };
-      setProfile(virtualProfile);
+      commitProfile(virtualProfile);
       writeCachedUserProfile(user.uid, virtualProfile);
       setLoading(false);
       setIsAuthReady(true);
       return () => {
+        cancelled = true;
         window.clearInterval(keepAliveTimer);
         window.removeEventListener('focus', refreshSessionIfOnline);
       };
@@ -125,7 +135,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     const cached = readCachedUserProfile(user.uid);
     if (cached) {
-      setProfile(cached);
+      commitProfile(cached);
       setLoading(false);
       setIsAuthReady(true);
     } else {
@@ -133,44 +143,97 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
 
     const path = `users/${user.uid}`;
+    const userDocRef = doc(db, 'users', user.uid);
+    let serverCheckInFlight = false;
+
+    const verifyProfileFromServer = () => {
+      if (serverCheckInFlight || cancelled) return;
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        if (readCachedUserProfile(user.uid) || profileRef.current) {
+          setLoading(false);
+          setIsAuthReady(true);
+        }
+        return;
+      }
+      serverCheckInFlight = true;
+      getDocFromServer(userDocRef)
+        .then((serverSnap) => {
+          if (cancelled) return;
+          const serverData = serverSnap.data();
+          if (serverData) {
+            commitProfile(serverData);
+            writeCachedUserProfile(user.uid, serverData);
+            setLoading(false);
+            setIsAuthReady(true);
+          } else {
+            commitProfile(null);
+            writeCachedUserProfile(user.uid, null);
+            setLoading(false);
+            setIsAuthReady(true);
+          }
+        })
+        .catch(() => {
+          if (cancelled) return;
+          const fallbackCached = readCachedUserProfile(user.uid) || profileRef.current;
+          if (fallbackCached) {
+            commitProfile(fallbackCached);
+          }
+          setLoading(false);
+          setIsAuthReady(true);
+        })
+        .finally(() => {
+          serverCheckInFlight = false;
+        });
+    };
+
     const unsubscribeProfile = onSnapshot(
-      doc(db, 'users', user.uid),
+      userDocRef,
       { includeMetadataChanges: true },
       (docSnap) => {
+        if (cancelled) return;
         const data = docSnap.data();
         if (data) {
-          setProfile(data);
+          commitProfile(data);
           writeCachedUserProfile(user.uid, data);
           setLoading(false);
           setIsAuthReady(true);
         } else if (!docSnap.metadata.fromCache) {
           // Only clear profile when server authoritatively confirms document does not exist
-          setProfile(null);
+          commitProfile(null);
           writeCachedUserProfile(user.uid, null);
           setLoading(false);
           setIsAuthReady(true);
-        } else if (!readCachedUserProfile(user.uid)) {
-          setLoading(false);
-          setIsAuthReady(true);
+        } else {
+          // Local cache miss while still syncing from server: keep loading instead of bouncing user back to AuthPage
+          const cachedNow = readCachedUserProfile(user.uid) || profileRef.current;
+          if (cachedNow) {
+            commitProfile(cachedNow);
+            setLoading(false);
+            setIsAuthReady(true);
+          } else {
+            verifyProfileFromServer();
+          }
         }
       },
       (error) => {
+        if (cancelled) return;
         handleFirestoreError(error, OperationType.GET, path);
         // Never log out or clear an active cached session due to transient offline/network error
-        const fallbackCached = readCachedUserProfile(user.uid);
+        const fallbackCached = readCachedUserProfile(user.uid) || profileRef.current;
         if (fallbackCached) {
-          setProfile(fallbackCached);
+          commitProfile(fallbackCached);
         }
         setLoading(false);
         setIsAuthReady(true);
       }
     );
     return () => {
+      cancelled = true;
       window.clearInterval(keepAliveTimer);
       window.removeEventListener('focus', refreshSessionIfOnline);
       unsubscribeProfile();
     };
-  }, [user]);
+  }, [user, commitProfile]);
 
   return (
     <AuthContext.Provider value={{ user, profile, loading, isAuthReady, explicitSignOut }}>
@@ -180,4 +243,3 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 };
 
 export const useAuth = () => useContext(AuthContext);
-
