@@ -84,7 +84,6 @@ import {
   where, 
   orderBy,
   limit,
-  startAfter,
   onSnapshot, 
   addDoc, 
   setDoc,
@@ -96,8 +95,7 @@ import {
   writeBatch,
   deleteField,
   type Query,
-  type DocumentData,
-  type QueryDocumentSnapshot
+  type DocumentData
 } from 'firebase/firestore';
 import { createUserWithEmailAndPassword, signInWithEmailAndPassword, signOut as firebaseSignOut } from 'firebase/auth';
 import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
@@ -356,7 +354,7 @@ const compareReportsChronological = (
 // --- Main Dashboard ---
 
 export const Dashboard: React.FC = () => {
-  const { user, profile } = useAuth();
+  const { user, profile, explicitSignOut } = useAuth();
   const { config, saveLogo } = useSystemConfig();
   const [activeTab, setActiveTab] = useState('overview');
   const REPORTS_PAGE_SIZE = 50;
@@ -1933,12 +1931,10 @@ export const Dashboard: React.FC = () => {
       setLiveAlertReports([]);
     }
 
-    let networkHeadReceived = false;
-    let warmCachedIds = new Set<string>();
-    let warmFullSyncAt = 0;
-    let warmLastStaySyncAt = '';
+    let fullSyncCompleted = false;
+    let atomicFetchFailedOffline = false;
 
-    // 0ms Instant IndexedDB Hydration (brings previously cached reports & hotel lists immediately on open)
+    // 0ms Instant IndexedDB Hydration (brings previously cached full reports & totals immediately on open)
     const cacheHydrationPromise = Promise.all([
       getCachedReportSnapshot(scopeKey),
       getCachedUsersSnapshot(scopeKey),
@@ -1957,20 +1953,17 @@ export const Dashboard: React.FC = () => {
         }
       }
 
-      if (cachedReportsSnap?.reports?.length && !networkHeadReceived) {
-        warmFullSyncAt = cachedReportsSnap.fullSyncAt || 0;
-        warmLastStaySyncAt = cachedReportsSnap.lastStaySyncAt || '';
+      if (cachedReportsSnap?.reports?.length && !fullSyncCompleted) {
         cacheMetaRef.current = {
           newestCreatedAt: cachedReportsSnap.newestCreatedAt || '',
-          lastStaySyncAt: warmLastStaySyncAt,
-          fullSyncAt: warmFullSyncAt,
+          lastStaySyncAt: cachedReportsSnap.lastStaySyncAt || '',
+          fullSyncAt: cachedReportsSnap.fullSyncAt || 0,
         };
         const map = new Map<string, any>();
         cachedReportsSnap.reports.forEach((r: any) => {
           if (r?.id) map.set(r.id, r);
         });
         reportsMapRef.current = map;
-        warmCachedIds = new Set(map.keys());
         seenReportIdsRef.current = new Set(map.keys());
         const sortedCached = Array.from(map.values()).sort((a: any, b: any) =>
           compareReportsChronological(a, b, 'desc')
@@ -2029,80 +2022,55 @@ export const Dashboard: React.FC = () => {
     };
 
     let unsubReports = () => {};
-    const isManualResync = archiveSyncTrigger > 0;
 
     if (profile.role === 'regional_police') {
       const HEAD_LIMIT = 40;
-      const BACKFILL_CHUNK = 60;
+      const fullQuery = query(
+        collection(db, 'reports'),
+        orderBy('createdAt', 'desc')
+      );
       const headQuery = query(
         collection(db, 'reports'),
         orderBy('createdAt', 'desc'),
         limit(HEAD_LIMIT)
       );
       let headFirstSnapshotHandled = false;
-      let backfillStarted = false;
 
-      const runProgressiveBackfill = async (
-        startCursor: QueryDocumentSnapshot<DocumentData>,
-        reconcileDeletions: boolean,
-        headIds: Set<string>
-      ) => {
-        if (backfillStarted || isEffectCancelled) return;
-        backfillStarted = true;
+      // Single atomic full load: loads ALL existing reports & totals together in ONE shot (no chunked jumping)
+      const loadAllReportsAtomically = async () => {
         setIsSyncingArchive(true);
-        const authoritativeIds = new Set<string>(headIds);
-
         try {
-          let cursor: QueryDocumentSnapshot<DocumentData> | null = startCursor;
-          while (cursor && !isEffectCancelled) {
-            const chunkQuery = query(
-              collection(db, 'reports'),
-              orderBy('createdAt', 'desc'),
-              startAfter(cursor),
-              limit(BACKFILL_CHUNK)
-            );
-            const chunkSnap = await getDocs(chunkQuery);
-            if (isEffectCancelled) break;
+          const [fullSnap] = await Promise.all([getDocs(fullQuery), cacheHydrationPromise]);
+          if (isEffectCancelled) return;
 
-            const rawChunk = chunkSnap.docs.map((d) => ({
-              id: d.id,
-              ...d.data(),
-            }));
-            const lightChunk = ingestLightReports(rawChunk);
-            lightChunk.forEach((r) => {
-              if (r?.id) {
-                authoritativeIds.add(r.id);
-                reportsMapRef.current.set(r.id, r);
-                seenReportIdsRef.current.add(r.id);
-              }
-            });
-
-            const reachedEnd = chunkSnap.docs.length < BACKFILL_CHUNK;
-            if (reachedEnd && reconcileDeletions) {
-              for (const existingId of Array.from(reportsMapRef.current.keys())) {
-                if (!authoritativeIds.has(existingId)) {
-                  reportsMapRef.current.delete(existingId);
-                }
-              }
+          const rawAll = fullSnap.docs.map((d) => ({
+            id: d.id,
+            ...d.data(),
+          }));
+          const lightAll = ingestLightReports(rawAll);
+          const nextMap = new Map<string, any>();
+          const nextSeen = new Set<string>();
+          lightAll.forEach((r) => {
+            if (r?.id) {
+              nextMap.set(r.id, r);
+              nextSeen.add(r.id);
             }
+          });
+          reportsMapRef.current = nextMap;
+          seenReportIdsRef.current = nextSeen;
+          fullSyncCompleted = true;
+          isFirstLoad.current = false;
 
-            const sortedAll = Array.from(reportsMapRef.current.values()).sort((a: any, b: any) =>
-              compareReportsChronological(a, b, 'desc')
-            );
-            commitSortedReportsToStateAndCache(
-              sortedAll,
-              reachedEnd
-                ? { fullSyncAt: Date.now(), lastStaySyncAt: new Date().toISOString() }
-                : undefined
-            );
-
-            if (reachedEnd) break;
-            cursor = chunkSnap.docs[chunkSnap.docs.length - 1];
-            // Yield brief tick to keep mobile touch/scrolling responsive
-            await new Promise((r) => setTimeout(r, 15));
-          }
+          const sortedAll = Array.from(nextMap.values()).sort((a: any, b: any) =>
+            compareReportsChronological(a, b, 'desc')
+          );
+          commitSortedReportsToStateAndCache(sortedAll, {
+            fullSyncAt: Date.now(),
+            lastStaySyncAt: new Date().toISOString(),
+          });
         } catch (err) {
-          console.warn('Progressive report archive sync warning:', err);
+          atomicFetchFailedOffline = true;
+          console.warn('Atomic full report sync warning:', err);
         } finally {
           if (!isEffectCancelled) {
             setIsSyncingArchive(false);
@@ -2110,76 +2078,57 @@ export const Dashboard: React.FC = () => {
         }
       };
 
-      const runStayUpdateDelta = async (sinceIso: string) => {
-        if (!sinceIso || isEffectCancelled) return;
-        try {
-          const deltaSnap = await getDocs(
-            query(collection(db, 'reports'), where('stayUpdatedAt', '>', sinceIso))
-          );
-          if (isEffectCancelled || deltaSnap.empty) {
-            cacheMetaRef.current.lastStaySyncAt = new Date().toISOString();
-            return;
-          }
-          const lightDeltas = ingestLightReports(
-            deltaSnap.docs.map((d) => ({ id: d.id, ...d.data() }))
-          );
-          lightDeltas.forEach((r) => {
-            if (r?.id) {
-              reportsMapRef.current.set(r.id, r);
-              seenReportIdsRef.current.add(r.id);
-            }
-          });
-          const sortedAll = Array.from(reportsMapRef.current.values()).sort((a: any, b: any) =>
-            compareReportsChronological(a, b, 'desc')
-          );
-          commitSortedReportsToStateAndCache(sortedAll, {
-            lastStaySyncAt: new Date().toISOString(),
-          });
-        } catch (err) {
-          console.warn('Stay delta sync warning:', err);
-        }
-      };
+      const atomicPromise = loadAllReportsAtomically();
 
+      // Live real-time listener for incoming new guest entries & instant updates
       unsubReports = onSnapshot(
         headQuery,
         async (snapshot) => {
           await cacheHydrationPromise;
           if (isEffectCancelled) return;
-          networkHeadReceived = true;
+
+          if (!fullSyncCompleted) {
+            await atomicPromise;
+            if (isEffectCancelled) return;
+            if (!fullSyncCompleted && !atomicFetchFailedOffline) return;
+          }
 
           const rawHead = snapshot.docs.map((d) => ({
             id: d.id,
             ...d.data(),
           }));
           const lightHead = ingestLightReports(rawHead);
-          const headIds = new Set<string>();
 
-          const newlyAdded = !headFirstSnapshotHandled || isFirstLoad.current
-            ? []
-            : lightHead.filter((r: any) => !seenReportIdsRef.current.has(r.id));
+          const newlyAdded =
+            !headFirstSnapshotHandled || isFirstLoad.current
+              ? []
+              : lightHead.filter((r: any) => !seenReportIdsRef.current.has(r.id));
 
+          let changed = !fullSyncCompleted && reportsMapRef.current.size === 0;
           lightHead.forEach((r: any) => {
-            if (r?.id) {
-              headIds.add(r.id);
-              reportsMapRef.current.set(r.id, r);
-              seenReportIdsRef.current.add(r.id);
+            if (!r?.id) return;
+            const prev = reportsMapRef.current.get(r.id);
+            if (
+              !prev ||
+              prev.stayUpdatedAt !== r.stayUpdatedAt ||
+              prev.stayStatus !== r.stayStatus ||
+              prev.isReadByPolice !== r.isReadByPolice ||
+              prev.isWantedMatch !== r.isWantedMatch ||
+              prev.stayDays !== r.stayDays
+            ) {
+              changed = true;
             }
+            reportsMapRef.current.set(r.id, r);
+            seenReportIdsRef.current.add(r.id);
           });
 
-          if (!headFirstSnapshotHandled && snapshot.docs.length < HEAD_LIMIT) {
-            // Fewer than HEAD_LIMIT total reports exist -> head IS the full authoritative dataset
-            for (const existingId of Array.from(reportsMapRef.current.keys())) {
-              if (!headIds.has(existingId)) {
-                reportsMapRef.current.delete(existingId);
-              }
-            }
+          if (!headFirstSnapshotHandled) {
+            headFirstSnapshotHandled = true;
+            isFirstLoad.current = false;
+            if (!changed) return;
           }
 
-          const sortedAll = Array.from(reportsMapRef.current.values()).sort((a: any, b: any) =>
-            compareReportsChronological(a, b, 'desc')
-          );
-
-          if (headFirstSnapshotHandled && newlyAdded.length > 0) {
+          if (newlyAdded.length > 0) {
             playAlertChime();
             const latestReport = newlyAdded[0];
             setRealtimeToast({ report: latestReport, count: newlyAdded.length });
@@ -2196,32 +2145,13 @@ export const Dashboard: React.FC = () => {
             });
           }
 
-          const isCompleteInHead = snapshot.docs.length < HEAD_LIMIT;
-          commitSortedReportsToStateAndCache(
-            sortedAll,
-            isCompleteInHead
-              ? { fullSyncAt: Date.now(), lastStaySyncAt: new Date().toISOString() }
-              : undefined
-          );
-
-          if (!headFirstSnapshotHandled) {
-            headFirstSnapshotHandled = true;
-            isFirstLoad.current = false;
-
-            if (!isCompleteInHead && snapshot.docs.length > 0) {
-              const lastHeadDoc = snapshot.docs[snapshot.docs.length - 1];
-              const headOverlapsWarmCache =
-                warmCachedIds.size > HEAD_LIMIT &&
-                lightHead.some((r: any) => warmCachedIds.has(r.id));
-              const isWarmCacheFresh =
-                warmFullSyncAt > 0 && Date.now() - warmFullSyncAt < 2 * 60 * 60 * 1000;
-
-              if (!headOverlapsWarmCache || !isWarmCacheFresh || isManualResync) {
-                runProgressiveBackfill(lastHeadDoc, true, headIds);
-              } else if (warmLastStaySyncAt) {
-                runStayUpdateDelta(warmLastStaySyncAt);
-              }
-            }
+          if (changed || newlyAdded.length > 0) {
+            const sortedAll = Array.from(reportsMapRef.current.values()).sort((a: any, b: any) =>
+              compareReportsChronological(a, b, 'desc')
+            );
+            commitSortedReportsToStateAndCache(sortedAll, {
+              lastStaySyncAt: new Date().toISOString(),
+            });
           }
         },
         (error) => {
@@ -2277,7 +2207,7 @@ export const Dashboard: React.FC = () => {
       const handleScopedSnapshot = async (snapshot: any) => {
         await cacheHydrationPromise;
         if (isEffectCancelled) return;
-        networkHeadReceived = true;
+        fullSyncCompleted = true;
 
         const rawData = snapshot.docs.map((d: any) => ({
           id: d.id,
@@ -3447,10 +3377,20 @@ export const Dashboard: React.FC = () => {
 
     return (
       <div className="space-y-6">
+        {isSyncingArchive && reports.length === 0 && (
+          <div className="flex items-center gap-2.5 px-4 py-2.5 rounded-2xl bg-amber-50 border border-amber-200 text-amber-900 text-xs font-bold shadow-2xs">
+            <Loader2 className="w-4 h-4 animate-spin text-amber-600 shrink-0" />
+            <span>ቀደም ብሎ የነበሩት ሪፖርቶችና ጠቅላላ ድምር በሙሉ በአንዴ በመጫን ላይ ናቸው...</span>
+          </div>
+        )}
         <div className="grid grid-cols-2 lg:grid-cols-4 xl:grid-cols-6 gap-3 sm:gap-4">
           <StatCard 
             label="Total Reports / ጠቅላላ ሪፖርቶች" 
-            value={<span className="tabular-nums">{reports.length}</span>} 
+            value={
+              <span className="tabular-nums">
+                {isSyncingArchive && reports.length === 0 ? '...' : reports.length}
+              </span>
+            } 
             icon={FileText} 
             color="bg-blue-600" 
           />
@@ -8511,7 +8451,7 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                 </div>
               </div>
               <button 
-                onClick={() => auth.signOut()}
+                onClick={() => explicitSignOut()}
                 className="w-full flex items-center justify-center px-4 py-2.5 text-rose-300 hover:text-white bg-slate-900/70 hover:bg-rose-600/90 rounded-xl transition-all font-bold text-xs border border-slate-800 hover:border-rose-600 shadow-sm active:scale-[0.98]"
               >
                 <LogOut className="w-4 h-4 mr-2" />

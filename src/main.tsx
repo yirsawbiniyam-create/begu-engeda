@@ -1,7 +1,10 @@
 import {StrictMode} from 'react';
 import {createRoot} from 'react-dom/client';
+import { initAppProtection } from './lib/antiInspect';
 import App from './App.tsx';
 import './index.css';
+
+initAppProtection();
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>

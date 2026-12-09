@@ -50,6 +50,9 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
     path
   };
 
+  const isProd = Boolean((import.meta as unknown as { env?: { PROD?: boolean } }).env?.PROD);
+  if (isProd) return;
+
   if (isOfflineOrUnavailable) {
     console.warn('Firestore offline/reconnecting notice: ', JSON.stringify(errInfo));
     return;

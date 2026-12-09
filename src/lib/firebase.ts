@@ -1,5 +1,10 @@
 import { initializeApp, getApps, getApp } from 'firebase/app';
-import { getAuth } from 'firebase/auth';
+import {
+  getAuth,
+  setPersistence,
+  indexedDBLocalPersistence,
+  browserLocalPersistence
+} from 'firebase/auth';
 import { 
   initializeFirestore, 
   getFirestore,
@@ -55,6 +60,9 @@ try {
 export const db = firestoreDb;
 export const isOfflinePersistenceEnabled = () => offlinePersistenceEnabled;
 export const auth = getAuth(app);
+setPersistence(auth, indexedDBLocalPersistence).catch(() => {
+  setPersistence(auth, browserLocalPersistence).catch(() => {});
+});
 export const storage = getStorage(app);
 
 export function getSecondaryAuth() {
