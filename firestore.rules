@@ -113,7 +113,7 @@ service cloud.firestore {
         'roomNumber', 'idCardUrl', 'receptionistUid', 'hotelName',
         'hotelAddress', 'isWantedMatch', 'isReadByPolice', 'createdAt',
         'stayDays', 'checkInAt', 'expectedCheckOutAt', 'stayStatus',
-        'actualCheckOutAt', 'extendedDays', 'checkOutType', 'stayUpdatedAt'
+        'actualCheckOutAt', 'extendedDays', 'checkOutType', 'stayUpdatedAt', 'date'
       ];
       return data.keys().hasAll(requiredFields) &&
              data.keys().hasOnly(allowedFields) &&
@@ -138,7 +138,19 @@ service cloud.firestore {
              (!('actualCheckOutAt' in data) || isValidDateString(data.actualCheckOutAt)) &&
              (!('extendedDays' in data) || (data.extendedDays is int && data.extendedDays >= 0 && data.extendedDays <= 3650)) &&
              (!('checkOutType' in data) || data.checkOutType in ['early', 'on_time', 'overdue']) &&
-             (!('stayUpdatedAt' in data) || isValidDateString(data.stayUpdatedAt));
+             (!('stayUpdatedAt' in data) || isValidDateString(data.stayUpdatedAt)) &&
+             (!('date' in data) || (data.date is string && data.date.size() == 10 && data.date.matches('^\\d{4}-\\d{2}-\\d{2}$')));
+    }
+
+    function isValidDailyStats(data) {
+      let allowedFields = ['totalReports', 'lastDate', 'dailyCounts', 'updatedAt', 'seededAt'];
+      return data.keys().hasAll(['totalReports']) &&
+             data.keys().hasOnly(allowedFields) &&
+             data.totalReports is int && data.totalReports >= 0 &&
+             (!('lastDate' in data) || (data.lastDate is string && data.lastDate.size() == 10 && data.lastDate.matches('^\\d{4}-\\d{2}-\\d{2}$'))) &&
+             (!('dailyCounts' in data) || (data.dailyCounts is map && data.dailyCounts.size() <= 1500)) &&
+             (!('updatedAt' in data) || isValidDateString(data.updatedAt)) &&
+             (!('seededAt' in data) || isValidDateString(data.seededAt));
     }
 
     function isValidWantedPerson(data) {
@@ -334,6 +346,23 @@ service cloud.firestore {
       allow get: if isValidId(configId);
       allow list: if isRegionalPolice();
       allow write: if isValidId(configId) && isRegionalPolice();
+    }
+
+    match /stats/{statId} {
+      allow get: if isValidId(statId) && isAuthenticated();
+      allow list: if isRegionalPolice();
+      allow create: if isValidId(statId) && statId == 'daily' && isAuthenticated() &&
+                    isValidDailyStats(request.resource.data) && (
+                      isRegionalPolice() ||
+                      request.resource.data.totalReports == 1
+                    );
+      allow update: if isValidId(statId) && statId == 'daily' && isAuthenticated() &&
+                    isValidDailyStats(request.resource.data) && (
+                      isRegionalPolice() ||
+                      (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['totalReports', 'lastDate', 'dailyCounts', 'updatedAt']) &&
+                       request.resource.data.totalReports == resource.data.get('totalReports', 0) + 1)
+                    );
+      allow delete: if isValidId(statId) && isRegionalPolice();
     }
 
     match /police_contacts/{officerUid} {

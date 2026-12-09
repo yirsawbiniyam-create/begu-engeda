@@ -93,6 +93,8 @@ import {
   doc, 
   getDoc,
   getDocs,
+  getCountFromServer,
+  increment,
   writeBatch,
   deleteField,
   type Query,
@@ -296,6 +298,18 @@ const parseEthiopiaDayKeyToNoonUtc = (dayKey: string): number => {
   return Date.UTC(yy, mm - 1, dd, 12, 0, 0, 0);
 };
 
+const getEthiopiaDayUtcRange = (fromKey: string, toKey?: string) => {
+  const fallback = getEthiopiaDayKey(getAccurateNow());
+  const startKey = fromKey || toKey || fallback;
+  const endKey = toKey || fromKey || fallback;
+  const endMs = getEthiopiaDayEndMs(endKey);
+  const startMs = getEthiopiaDayEndMs(startKey) - 86399999;
+  return {
+    startIso: new Date(startMs).toISOString(),
+    endIso: new Date(endMs).toISOString(),
+  };
+};
+
 const enumerateCalendarDaysDescending = (
   startCandidate: Date,
   endDate: Date,
@@ -363,7 +377,8 @@ export const Dashboard: React.FC = () => {
   const { user, profile, explicitSignOut } = useAuth();
   const { config, saveLogo } = useSystemConfig();
   const [activeTab, setActiveTab] = useState('overview');
-  const REPORTS_PAGE_SIZE = 50;
+  const REPORTS_PAGE_SIZE = 30;
+  const REPORTS_FETCH_LIMIT = 30;
   const [reports, setReports] = useState<any[]>([]);
   const reportPhotoMapRef = React.useRef<Map<string, string>>(new Map());
   const reportsMapRef = React.useRef<Map<string, any>>(new Map());
@@ -373,8 +388,21 @@ export const Dashboard: React.FC = () => {
     fullSyncAt: number;
   }>({ newestCreatedAt: '', lastStaySyncAt: '', fullSyncAt: 0 });
   const activeScopeKeyRef = React.useRef<string>('');
-  const [isSyncingArchive, setIsSyncingArchive] = useState(false);
+  const [reportFeedMode, setReportFeedMode] = useState<'latest' | 'today'>('latest');
+  const [hasMoreReports, setHasMoreReports] = useState(false);
+  const [isLoadingMoreReports, setIsLoadingMoreReports] = useState(false);
+  const [isFetchingDateFilter, setIsFetchingDateFilter] = useState(false);
   const [archiveSyncTrigger, setArchiveSyncTrigger] = useState(0);
+  const oldestReportCursorRef = React.useRef<QueryDocumentSnapshot<DocumentData> | null>(null);
+  const hasLoadedMorePagesRef = React.useRef(false);
+  const [dailyStatsDoc, setDailyStatsDoc] = useState<{
+    totalReports: number;
+    dailyCounts: Record<string, number>;
+    lastDate: string;
+    loaded: boolean;
+  }>({ totalReports: 0, dailyCounts: {}, lastDate: '', loaded: false });
+  const [isSyncingStatsCounter, setIsSyncingStatsCounter] = useState(false);
+  const statsBootstrapAttemptedRef = React.useRef(false);
   const [isLoadingSelectedPhoto, setIsLoadingSelectedPhoto] = useState(false);
   const [reportPage, setReportPage] = useState(1);
   const [folderReportPage, setFolderReportPage] = useState(1);
@@ -1980,20 +2008,24 @@ export const Dashboard: React.FC = () => {
           lastStaySyncAt: cachedReportsSnap.lastStaySyncAt || '',
           fullSyncAt: cachedReportsSnap.fullSyncAt || 0,
         };
+        const sortedRawCached = [...cachedReportsSnap.reports]
+          .filter((r: any) => Boolean(r?.id))
+          .sort((a: any, b: any) => compareReportsChronological(a, b, 'desc'));
+        const initialCached =
+          profile.role === 'regional_police'
+            ? sortedRawCached.slice(0, REPORTS_FETCH_LIMIT)
+            : sortedRawCached;
         const map = new Map<string, any>();
-        cachedReportsSnap.reports.forEach((r: any) => {
-          if (r?.id) map.set(r.id, r);
+        initialCached.forEach((r: any) => {
+          map.set(r.id, r);
         });
         reportsMapRef.current = map;
         seenReportIdsRef.current = new Set(map.keys());
-        const sortedCached = Array.from(map.values()).sort((a: any, b: any) =>
-          compareReportsChronological(a, b, 'desc')
-        );
-        reportsCountRef.current = sortedCached.length;
+        reportsCountRef.current = initialCached.length;
         isFirstLoad.current = false;
-        setReports(sortedCached);
+        setReports(initialCached);
         if (profile.role !== 'receptionist') {
-          setNotifications(sortedCached.filter((r: any) => !r.isReadByPolice && r.isWantedMatch));
+          setNotifications(initialCached.filter((r: any) => !r.isReadByPolice && r.isWantedMatch));
         }
       }
     });
@@ -2045,175 +2077,8 @@ export const Dashboard: React.FC = () => {
     let unsubReports = () => {};
 
     if (profile.role === 'regional_police') {
-      const HEAD_LIMIT = 50;
-      const ARCHIVE_PAGE_SIZE = 120;
-      const headQuery = query(
-        collection(db, 'reports'),
-        orderBy('createdAt', 'desc'),
-        limit(HEAD_LIMIT)
-      );
-      let headFirstSnapshotHandled = false;
-
-      // Silent background paged sync: fetches full history off-screen without blocking head display or spiking memory
-      const syncArchiveOffScreen = async () => {
-        setIsSyncingArchive(true);
-        try {
-          await cacheHydrationPromise;
-          if (isEffectCancelled) return;
-
-          const archiveMap = new Map<string, any>();
-          let cursorDoc: QueryDocumentSnapshot<DocumentData> | null = null;
-          let hasMore = true;
-          let pageLoops = 0;
-
-          while (hasMore && !isEffectCancelled && pageLoops < 200) {
-            pageLoops += 1;
-            const pageQuery: Query<DocumentData> = cursorDoc
-              ? query(
-                  collection(db, 'reports'),
-                  orderBy('createdAt', 'desc'),
-                  startAfter(cursorDoc),
-                  limit(ARCHIVE_PAGE_SIZE)
-                )
-              : query(
-                  collection(db, 'reports'),
-                  orderBy('createdAt', 'desc'),
-                  limit(ARCHIVE_PAGE_SIZE)
-                );
-
-            const pageSnap = await getDocs(pageQuery);
-            if (isEffectCancelled) return;
-
-            if (!pageSnap.empty) {
-              const rawPage = pageSnap.docs.map((d) => ({
-                id: d.id,
-                ...d.data(),
-              }));
-              const lightPage = ingestLightReports(rawPage);
-              lightPage.forEach((r) => {
-                if (r?.id) archiveMap.set(r.id, r);
-              });
-              cursorDoc = pageSnap.docs[pageSnap.docs.length - 1];
-            }
-
-            hasMore = pageSnap.docs.length === ARCHIVE_PAGE_SIZE;
-            if (hasMore) {
-              await new Promise((resolve) => setTimeout(resolve, 0));
-            }
-          }
-
-          if (isEffectCancelled) return;
-
-          // Merge any live real-time head arrivals/updates on top of the archived dataset, then commit once
-          const mergedMap = new Map<string, any>(archiveMap);
-          reportsMapRef.current.forEach((liveItem, id) => {
-            if (!mergedMap.has(id)) {
-              mergedMap.set(id, liveItem);
-            } else {
-              const archivedItem = mergedMap.get(id);
-              const liveTime = new Date(liveItem?.stayUpdatedAt || liveItem?.createdAt || 0).getTime() || 0;
-              const archTime = new Date(archivedItem?.stayUpdatedAt || archivedItem?.createdAt || 0).getTime() || 0;
-              if (liveTime >= archTime) {
-                mergedMap.set(id, liveItem);
-              }
-            }
-          });
-
-          reportsMapRef.current = mergedMap;
-          seenReportIdsRef.current = new Set(mergedMap.keys());
-          fullSyncCompleted = true;
-          isFirstLoad.current = false;
-
-          const sortedAll = Array.from(mergedMap.values()).sort((a: any, b: any) =>
-            compareReportsChronological(a, b, 'desc')
-          );
-          commitSortedReportsToStateAndCache(sortedAll, {
-            fullSyncAt: Date.now(),
-            lastStaySyncAt: new Date().toISOString(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.LIST, 'reports/archive');
-        } finally {
-          if (!isEffectCancelled) {
-            setIsSyncingArchive(false);
-          }
-        }
-      };
-
-      void syncArchiveOffScreen();
-
-      // Immediate non-blocking real-time listener for latest reports & incoming check-ins
-      unsubReports = onSnapshot(
-        headQuery,
-        async (snapshot) => {
-          await cacheHydrationPromise;
-          if (isEffectCancelled) return;
-
-          const rawHead = snapshot.docs.map((d) => ({
-            id: d.id,
-            ...d.data(),
-          }));
-          const lightHead = ingestLightReports(rawHead);
-
-          const newlyAdded =
-            !headFirstSnapshotHandled || isFirstLoad.current
-              ? []
-              : lightHead.filter((r: any) => !seenReportIdsRef.current.has(r.id));
-
-          let changed = reportsMapRef.current.size === 0 && lightHead.length > 0;
-          lightHead.forEach((r: any) => {
-            if (!r?.id) return;
-            const prev = reportsMapRef.current.get(r.id);
-            if (
-              !prev ||
-              prev.stayUpdatedAt !== r.stayUpdatedAt ||
-              prev.stayStatus !== r.stayStatus ||
-              prev.isReadByPolice !== r.isReadByPolice ||
-              prev.isWantedMatch !== r.isWantedMatch ||
-              prev.stayDays !== r.stayDays
-            ) {
-              changed = true;
-            }
-            reportsMapRef.current.set(r.id, r);
-            seenReportIdsRef.current.add(r.id);
-          });
-
-          if (!headFirstSnapshotHandled) {
-            headFirstSnapshotHandled = true;
-            isFirstLoad.current = false;
-            if (!changed) return;
-          }
-
-          if (newlyAdded.length > 0) {
-            playAlertChime();
-            const latestReport = newlyAdded[0];
-            setRealtimeToast({ report: latestReport, count: newlyAdded.length });
-            if (toastTimerRef.current) {
-              clearTimeout(toastTimerRef.current);
-            }
-            toastTimerRef.current = setTimeout(() => {
-              setRealtimeToast(null);
-            }, 10000);
-
-            setLiveAlertReports((prev) => {
-              const existingIds = new Set(newlyAdded.map((n: any) => n.id));
-              return [...newlyAdded, ...prev.filter((p) => !existingIds.has(p.id))].slice(0, 10);
-            });
-          }
-
-          if (changed || newlyAdded.length > 0) {
-            const sortedAll = Array.from(reportsMapRef.current.values()).sort((a: any, b: any) =>
-              compareReportsChronological(a, b, 'desc')
-            );
-            commitSortedReportsToStateAndCache(sortedAll, {
-              lastStaySyncAt: new Date().toISOString(),
-            });
-          }
-        },
-        (error) => {
-          handleFirestoreError(error, OperationType.LIST, 'reports');
-        }
-      );
+      // Bounded regional_police query moved to dedicated effect below so switching 'latest' <-> 'today'
+      // never tears down unrelated listeners (users, wanted_persons, announcements, messages, stats/daily).
     } else {
       let reportsQuery: Query<DocumentData>;
       if (profile.role === 'receptionist') {
@@ -2639,10 +2504,66 @@ export const Dashboard: React.FC = () => {
       };
     }
 
+    // Single-document summary counter listener (1 Read total regardless of total report count)
+    const unsubDailyStats = onSnapshot(
+      doc(db, 'stats', 'daily'),
+      (statSnap) => {
+        if (isEffectCancelled) return;
+        const isFromCache = Boolean(statSnap.metadata?.fromCache);
+        if (statSnap.exists()) {
+          const data = statSnap.data() || {};
+          setDailyStatsDoc({
+            totalReports: Number(data.totalReports || 0),
+            dailyCounts:
+              data.dailyCounts && typeof data.dailyCounts === 'object' ? data.dailyCounts : {},
+            lastDate: String(data.lastDate || ''),
+            loaded: true,
+          });
+        } else if (!isFromCache && profile.role === 'regional_police' && !statsBootstrapAttemptedRef.current) {
+          statsBootstrapAttemptedRef.current = true;
+          void (async () => {
+            try {
+              const todayKey = getEthiopiaDayKey(getAccurateNow());
+              const { startIso, endIso } = getEthiopiaDayUtcRange(todayKey);
+              const [totalAgg, todayAgg] = await Promise.all([
+                getCountFromServer(collection(db, 'reports')),
+                getCountFromServer(
+                  query(
+                    collection(db, 'reports'),
+                    where('createdAt', '>=', startIso),
+                    where('createdAt', '<=', endIso)
+                  )
+                ),
+              ]);
+              const totalCount = totalAgg.data().count || 0;
+              const todayCount = todayAgg.data().count || 0;
+              const nowIso = getAccurateNow().toISOString();
+              await setDoc(
+                doc(db, 'stats', 'daily'),
+                {
+                  totalReports: totalCount,
+                  lastDate: todayKey,
+                  dailyCounts: { [todayKey]: todayCount },
+                  seededAt: nowIso,
+                  updatedAt: nowIso,
+                },
+                { merge: true }
+              );
+            } catch (seedErr) {
+              handleFirestoreError(seedErr, OperationType.WRITE, 'stats/daily');
+            }
+          })();
+        }
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.GET, 'stats/daily');
+      }
+    );
+
     return () => {
       isEffectCancelled = true;
-      setIsSyncingArchive(false);
       unsubReports();
+      unsubDailyStats();
       unsubWanted();
       unsubPoliceContacts();
       unsubUsers();
@@ -2656,7 +2577,309 @@ export const Dashboard: React.FC = () => {
         clearTimeout(msgToastTimerRef.current);
       }
     };
-  }, [profile, user, archiveSyncTrigger]);
+  }, [profile, user]);
+
+  const syncStatsDailyFromCounts = React.useCallback(async () => {
+    if (profile?.role !== 'regional_police') return;
+    setIsSyncingStatsCounter(true);
+    try {
+      const todayKey = currentDayKey || getEthiopiaDayKey(getAccurateNow());
+      const { startIso, endIso } = getEthiopiaDayUtcRange(todayKey);
+      const [totalAgg, todayAgg] = await Promise.all([
+        getCountFromServer(collection(db, 'reports')),
+        getCountFromServer(
+          query(
+            collection(db, 'reports'),
+            where('createdAt', '>=', startIso),
+            where('createdAt', '<=', endIso)
+          )
+        ),
+      ]);
+      const totalCount = totalAgg.data().count || 0;
+      const todayCount = todayAgg.data().count || 0;
+      const nowIso = getAccurateNow().toISOString();
+      await setDoc(
+        doc(db, 'stats', 'daily'),
+        {
+          totalReports: totalCount,
+          lastDate: todayKey,
+          dailyCounts: { [todayKey]: todayCount },
+          seededAt: nowIso,
+          updatedAt: nowIso,
+        },
+        { merge: true }
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, 'stats/daily');
+    } finally {
+      setIsSyncingStatsCounter(false);
+    }
+  }, [profile?.role, currentDayKey]);
+
+  // Bounded Regional Police report feed: fetches ONLY latest 30 (limit(30)) or Today Only (where range) on mount
+  useEffect(() => {
+    if (!profile || profile.role !== 'regional_police') return;
+
+    let cancelled = false;
+    const scopeKey = buildReportScopeKey(user?.uid, profile);
+    hasLoadedMorePagesRef.current = false;
+    oldestReportCursorRef.current = null;
+
+    const stripAndCacheBatch = (rawDocs: any[]) => {
+      const photoBatch: { id: string; idCardUrl: string }[] = [];
+      const lightDocs = rawDocs.map((raw) => {
+        const { lightReport, extractedPhoto } = stripReportForListCache(raw);
+        if (extractedPhoto && raw.id) {
+          reportPhotoMapRef.current.set(raw.id, extractedPhoto);
+          photoBatch.push({ id: raw.id, idCardUrl: extractedPhoto });
+        }
+        return lightReport;
+      });
+      if (photoBatch.length > 0) {
+        saveCachedReportPhotosBatch(photoBatch);
+      }
+      return lightDocs;
+    };
+
+    let boundedQuery: Query<DocumentData>;
+    if (reportFeedMode === 'today') {
+      const todayKey = currentDayKey || getEthiopiaDayKey(getAccurateNow());
+      const { startIso, endIso } = getEthiopiaDayUtcRange(todayKey);
+      boundedQuery = query(
+        collection(db, 'reports'),
+        where('createdAt', '>=', startIso),
+        where('createdAt', '<=', endIso),
+        orderBy('createdAt', 'desc'),
+        limit(120)
+      );
+    } else {
+      boundedQuery = query(
+        collection(db, 'reports'),
+        orderBy('createdAt', 'desc'),
+        limit(REPORTS_FETCH_LIMIT)
+      );
+    }
+
+    let firstSnapHandled = false;
+    const unsubBounded = onSnapshot(
+      boundedQuery,
+      (snapshot) => {
+        if (cancelled) return;
+
+        const rawDocs = snapshot.docs.map((d) => ({
+          id: d.id,
+          ...d.data(),
+        }));
+        const lightDocs = stripAndCacheBatch(rawDocs);
+
+        if (reportFeedMode === 'today') {
+          const nextMap = new Map<string, any>();
+          lightDocs.forEach((r) => {
+            if (r?.id) nextMap.set(r.id, r);
+          });
+          reportsMapRef.current = nextMap;
+          seenReportIdsRef.current = new Set(nextMap.keys());
+          setHasMoreReports(false);
+          oldestReportCursorRef.current = null;
+          firstSnapHandled = true;
+          isFirstLoad.current = false;
+          const sortedToday = Array.from(nextMap.values()).sort((a: any, b: any) =>
+            compareReportsChronological(a, b, 'desc')
+          );
+          reportsCountRef.current = sortedToday.length;
+          setReports(sortedToday);
+          setNotifications(sortedToday.filter((r: any) => !r.isReadByPolice && r.isWantedMatch));
+          return;
+        }
+
+        if (!hasLoadedMorePagesRef.current) {
+          oldestReportCursorRef.current =
+            snapshot.docs.length > 0 ? snapshot.docs[snapshot.docs.length - 1] : null;
+          setHasMoreReports(snapshot.docs.length >= REPORTS_FETCH_LIMIT);
+        }
+
+        const newlyAdded =
+          !firstSnapHandled || isFirstLoad.current
+            ? []
+            : lightDocs.filter((r: any) => !seenReportIdsRef.current.has(r.id));
+
+        if (!hasLoadedMorePagesRef.current) {
+          // On clean latest-30 mode (or switching back from today), keep active feed bounded to latest 30 unless user loaded more
+          const nextMap = new Map<string, any>();
+          lightDocs.forEach((r) => {
+            if (r?.id) {
+              nextMap.set(r.id, r);
+              seenReportIdsRef.current.add(r.id);
+            }
+          });
+          reportsMapRef.current = nextMap;
+        } else {
+          lightDocs.forEach((r) => {
+            if (r?.id) {
+              reportsMapRef.current.set(r.id, r);
+              seenReportIdsRef.current.add(r.id);
+            }
+          });
+        }
+
+        if (newlyAdded.length > 0 && firstSnapHandled) {
+          playAlertChime();
+          const latestReport = newlyAdded[0];
+          setRealtimeToast({ report: latestReport, count: newlyAdded.length });
+          if (toastTimerRef.current) {
+            clearTimeout(toastTimerRef.current);
+          }
+          toastTimerRef.current = setTimeout(() => {
+            setRealtimeToast(null);
+          }, 10000);
+          setLiveAlertReports((prev) => {
+            const existingIds = new Set(newlyAdded.map((n: any) => n.id));
+            return [...newlyAdded, ...prev.filter((p) => !existingIds.has(p.id))].slice(0, 10);
+          });
+        }
+
+        firstSnapHandled = true;
+        isFirstLoad.current = false;
+
+        const sorted = Array.from(reportsMapRef.current.values()).sort((a: any, b: any) =>
+          compareReportsChronological(a, b, 'desc')
+        );
+        reportsCountRef.current = sorted.length;
+        setReports(sorted);
+        setNotifications(sorted.filter((r: any) => !r.isReadByPolice && r.isWantedMatch));
+        saveCachedReportSnapshot(scopeKey, {
+          reports: sorted.slice(0, REPORTS_FETCH_LIMIT),
+          newestCreatedAt: sorted[0]?.createdAt || new Date().toISOString(),
+          lastStaySyncAt: new Date().toISOString(),
+          fullSyncAt: Date.now(),
+        });
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, 'reports/bounded');
+      }
+    );
+
+    return () => {
+      cancelled = true;
+      unsubBounded();
+    };
+  }, [profile?.role, user?.uid, reportFeedMode, archiveSyncTrigger, currentDayKey]);
+
+  const handleLoadMoreReports = React.useCallback(async () => {
+    if (profile?.role !== 'regional_police' || isLoadingMoreReports || !hasMoreReports) return;
+    setIsLoadingMoreReports(true);
+    try {
+      let pageQuery: Query<DocumentData>;
+      if (oldestReportCursorRef.current) {
+        pageQuery = query(
+          collection(db, 'reports'),
+          orderBy('createdAt', 'desc'),
+          startAfter(oldestReportCursorRef.current),
+          limit(REPORTS_FETCH_LIMIT)
+        );
+      } else {
+        const sortedExisting = Array.from(reportsMapRef.current.values()).sort((a: any, b: any) =>
+          compareReportsChronological(a, b, 'desc')
+        );
+        const oldestItem = sortedExisting[sortedExisting.length - 1];
+        pageQuery = oldestItem?.createdAt
+          ? query(
+              collection(db, 'reports'),
+              where('createdAt', '<', oldestItem.createdAt),
+              orderBy('createdAt', 'desc'),
+              limit(REPORTS_FETCH_LIMIT)
+            )
+          : query(
+              collection(db, 'reports'),
+              orderBy('createdAt', 'desc'),
+              limit(REPORTS_FETCH_LIMIT)
+            );
+      }
+
+      const pageSnap = await getDocs(pageQuery);
+      if (!pageSnap.empty) {
+        hasLoadedMorePagesRef.current = true;
+        oldestReportCursorRef.current = pageSnap.docs[pageSnap.docs.length - 1];
+        const photoBatch: { id: string; idCardUrl: string }[] = [];
+        pageSnap.docs.forEach((d) => {
+          const raw = { id: d.id, ...d.data() };
+          const { lightReport, extractedPhoto } = stripReportForListCache(raw);
+          if (extractedPhoto && raw.id) {
+            reportPhotoMapRef.current.set(raw.id, extractedPhoto);
+            photoBatch.push({ id: raw.id, idCardUrl: extractedPhoto });
+          }
+          reportsMapRef.current.set(d.id, lightReport);
+          seenReportIdsRef.current.add(d.id);
+        });
+        if (photoBatch.length > 0) {
+          saveCachedReportPhotosBatch(photoBatch);
+        }
+        const sortedAll = Array.from(reportsMapRef.current.values()).sort((a: any, b: any) =>
+          compareReportsChronological(a, b, 'desc')
+        );
+        reportsCountRef.current = sortedAll.length;
+        setReports(sortedAll);
+        setNotifications(sortedAll.filter((r: any) => !r.isReadByPolice && r.isWantedMatch));
+      }
+      setHasMoreReports(pageSnap.docs.length === REPORTS_FETCH_LIMIT);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.LIST, 'reports/loadMore');
+    } finally {
+      setIsLoadingMoreReports(false);
+    }
+  }, [profile?.role, isLoadingMoreReports, hasMoreReports]);
+
+  // Targeted server query when filtering by Arrival Date range (fetches only matching dates instead of reading all docs)
+  useEffect(() => {
+    if (profile?.role !== 'regional_police') return;
+    if (!arrivalDateRange.from && !arrivalDateRange.to) return;
+
+    let cancelled = false;
+    setIsFetchingDateFilter(true);
+    const { startIso, endIso } = getEthiopiaDayUtcRange(arrivalDateRange.from, arrivalDateRange.to);
+
+    const rangeQuery = query(
+      collection(db, 'reports'),
+      where('createdAt', '>=', startIso),
+      where('createdAt', '<=', endIso),
+      orderBy('createdAt', 'desc'),
+      limit(150)
+    );
+
+    getDocs(rangeQuery)
+      .then((snap) => {
+        if (cancelled) return;
+        const photoBatch: { id: string; idCardUrl: string }[] = [];
+        snap.docs.forEach((d) => {
+          const raw = { id: d.id, ...d.data() };
+          const { lightReport, extractedPhoto } = stripReportForListCache(raw);
+          if (extractedPhoto && raw.id) {
+            reportPhotoMapRef.current.set(raw.id, extractedPhoto);
+            photoBatch.push({ id: raw.id, idCardUrl: extractedPhoto });
+          }
+          reportsMapRef.current.set(d.id, lightReport);
+          seenReportIdsRef.current.add(d.id);
+        });
+        if (photoBatch.length > 0) {
+          saveCachedReportPhotosBatch(photoBatch);
+        }
+        const sortedAll = Array.from(reportsMapRef.current.values()).sort((a: any, b: any) =>
+          compareReportsChronological(a, b, 'desc')
+        );
+        reportsCountRef.current = sortedAll.length;
+        setReports(sortedAll);
+      })
+      .catch((err) => {
+        handleFirestoreError(err, OperationType.LIST, 'reports/dateRange');
+      })
+      .finally(() => {
+        if (!cancelled) setIsFetchingDateFilter(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [arrivalDateRange.from, arrivalDateRange.to, profile?.role]);
 
   const handleSendDirectMessage = async (recipient: MessagingContact, body: string) => {
     if (!user || !profile || !myCommUid) {
@@ -2947,6 +3170,7 @@ export const Dashboard: React.FC = () => {
       // Stamp exact server-calibrated UTC/Ethiopia timestamp right at report dispatch
       const submissionTime = await getAccurateSubmissionDate();
       const checkInIso = submissionTime.toISOString();
+      const reportDateKey = getEthiopiaDayKey(submissionTime);
       const plannedDays = Math.max(1, Math.min(365, Math.floor(Number(formData.stayDays) || 1)));
       const expectedCheckOutIso = new Date(
         submissionTime.getTime() + plannedDays * 86400000
@@ -2971,15 +3195,28 @@ export const Dashboard: React.FC = () => {
         expectedCheckOutAt: expectedCheckOutIso,
         stayStatus: 'active',
         extendedDays: 0,
+        date: reportDateKey,
         createdAt: checkInIso
       };
 
       const writePromise = setDoc(newReportRef, reportPayload);
+      const statsIncrementPromise = setDoc(
+        doc(db, 'stats', 'daily'),
+        {
+          totalReports: increment(1),
+          lastDate: reportDateKey,
+          dailyCounts: { [reportDateKey]: increment(1) },
+          updatedAt: checkInIso,
+        },
+        { merge: true }
+      ).catch((statsErr) => {
+        console.warn('stats/daily increment notice:', statsErr);
+      });
 
       let queuedLocally = isCurrentlyOffline;
       if (!isCurrentlyOffline) {
         const outcome = await Promise.race([
-          writePromise.then(() => 'synced' as const),
+          Promise.all([writePromise, statsIncrementPromise]).then(() => 'synced' as const),
           new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 2200))
         ]);
         if (outcome === 'timeout') {
@@ -3438,10 +3675,34 @@ export const Dashboard: React.FC = () => {
       <div className="space-y-6">
         <div className="grid grid-cols-2 lg:grid-cols-4 xl:grid-cols-6 gap-3 sm:gap-4">
           <StatCard 
-            label="Total Reports / ጠቅላላ ሪፖርቶች" 
-            value={<span className="tabular-nums">{reports.length}</span>} 
+            label="Total Reports / አጠቃላይ የተላከ ሪፖርት" 
+            value={
+              <span className="tabular-nums">
+                {profile?.role === 'regional_police' && dailyStatsDoc.loaded
+                  ? dailyStatsDoc.totalReports.toLocaleString()
+                  : reports.length.toLocaleString()}
+              </span>
+            }
+            subtext={
+              profile?.role === 'regional_police'
+                ? `የተጫኑ / Loaded: ${reports.length}`
+                : undefined
+            }
             icon={FileText} 
             color="bg-blue-600" 
+          />
+          <StatCard 
+            label="Today's Reports / የዛሬ ሪፖርቶች" 
+            value={
+              <span className="tabular-nums text-amber-700">
+                {profile?.role === 'regional_police' && dailyStatsDoc.loaded
+                  ? Number(dailyStatsDoc.dailyCounts?.[todayKey] || 0).toLocaleString()
+                  : todayEntries.toLocaleString()}
+              </span>
+            }
+            subtext={todayKey}
+            icon={Calendar} 
+            color="bg-amber-600" 
           />
           <StatCard 
             label="In Hotel Now / ሆቴሉ ውስጥ ያሉ" 
@@ -4458,40 +4719,83 @@ export const Dashboard: React.FC = () => {
             </div>
 
             <div className="flex flex-wrap items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={() => {
-                  setSelectedDashboardDay('all');
-                  setShowAllLiveRows(false);
-                }}
-                className={cn(
-                  "px-3 py-2 rounded-xl text-xs font-bold border transition whitespace-nowrap shrink-0",
-                  selectedDashboardDay === 'all'
-                    ? "bg-slate-900 text-white border-slate-900"
-                    : "bg-white text-slate-700 border-slate-200 hover:bg-slate-50"
-                )}
-              >
-                ሁሉም / All Live
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setSelectedDashboardDay('today');
-                  setShowAllLiveRows(false);
-                }}
-                className={cn(
-                  "px-3 py-2 rounded-xl text-xs font-bold border transition whitespace-nowrap shrink-0",
-                  selectedDashboardDay === 'today' || selectedDashboardDay === todayKey
-                    ? "bg-amber-600 text-white border-amber-600"
-                    : "bg-white text-slate-700 border-slate-200 hover:bg-amber-50"
-                )}
-              >
-                ዛሬ / Today ({todayEntries})
-              </button>
+              {profile?.role === 'regional_police' ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setReportFeedMode('latest');
+                      setSelectedDashboardDay('all');
+                      setShowAllLiveRows(false);
+                    }}
+                    className={cn(
+                      "px-3 py-2 rounded-xl text-xs font-bold border transition whitespace-nowrap shrink-0 cursor-pointer",
+                      reportFeedMode === 'latest' && selectedDashboardDay === 'all'
+                        ? "bg-slate-900 text-white border-slate-900"
+                        : "bg-white text-slate-700 border-slate-200 hover:bg-slate-50"
+                    )}
+                  >
+                    የቅርብ 30 / Latest 30
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setReportFeedMode('today');
+                      setSelectedDashboardDay('today');
+                      setShowAllLiveRows(false);
+                    }}
+                    className={cn(
+                      "px-3 py-2 rounded-xl text-xs font-bold border transition whitespace-nowrap shrink-0 cursor-pointer",
+                      reportFeedMode === 'today' || selectedDashboardDay === 'today' || selectedDashboardDay === todayKey
+                        ? "bg-amber-600 text-white border-amber-600"
+                        : "bg-white text-slate-700 border-slate-200 hover:bg-amber-50"
+                    )}
+                  >
+                    የዛሬ ብቻ / Today Only (
+                    {dailyStatsDoc.loaded
+                      ? Number(dailyStatsDoc.dailyCounts?.[todayKey] || 0)
+                      : todayEntries}
+                    )
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedDashboardDay('all');
+                      setShowAllLiveRows(false);
+                    }}
+                    className={cn(
+                      "px-3 py-2 rounded-xl text-xs font-bold border transition whitespace-nowrap shrink-0",
+                      selectedDashboardDay === 'all'
+                        ? "bg-slate-900 text-white border-slate-900"
+                        : "bg-white text-slate-700 border-slate-200 hover:bg-slate-50"
+                    )}
+                  >
+                    ሁሉም / All Live
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedDashboardDay('today');
+                      setShowAllLiveRows(false);
+                    }}
+                    className={cn(
+                      "px-3 py-2 rounded-xl text-xs font-bold border transition whitespace-nowrap shrink-0",
+                      selectedDashboardDay === 'today' || selectedDashboardDay === todayKey
+                        ? "bg-amber-600 text-white border-amber-600"
+                        : "bg-white text-slate-700 border-slate-200 hover:bg-amber-50"
+                    )}
+                  >
+                    ዛሬ / Today ({todayEntries})
+                  </button>
+                </>
+              )}
               <button
                 type="button"
                 onClick={() => setActiveTab('reports')}
-                className="px-3 py-2 rounded-xl text-xs font-bold bg-white hover:bg-slate-100 text-slate-800 border border-slate-200 transition whitespace-nowrap shrink-0"
+                className="px-3 py-2 rounded-xl text-xs font-bold bg-white hover:bg-slate-100 text-slate-800 border border-slate-200 transition whitespace-nowrap shrink-0 cursor-pointer"
               >
                 Search & Filter / ሙሉ ዝርዝር
               </button>
@@ -4779,17 +5083,30 @@ export const Dashboard: React.FC = () => {
                   scrollTargetRef: liveReportsTopRef,
                 })}
 
-              {liveTableReports.length > 15 && (
-                <div className="p-3.5 bg-slate-50 border-t border-slate-100 text-center">
-                  <button
-                    type="button"
-                    onClick={() => setShowAllLiveRows((prev) => !prev)}
-                    className="px-4 py-1.5 text-xs font-extrabold text-amber-700 hover:text-amber-800 hover:bg-amber-50 rounded-xl transition cursor-pointer"
-                  >
-                    {showAllLiveRows
-                      ? 'Show Top 15 / 15 ብቻ አሳይ'
-                      : `Show All ${liveTableReports.length} Reports (50/ገጽ) / ሁሉንም (${liveTableReports.length}) አሳይ`}
-                  </button>
+              {(liveTableReports.length > 15 || (profile?.role === 'regional_police' && reportFeedMode === 'latest' && hasMoreReports)) && (
+                <div className="p-3.5 bg-slate-50 border-t border-slate-100 flex flex-wrap items-center justify-center gap-2.5">
+                  {liveTableReports.length > 15 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAllLiveRows((prev) => !prev)}
+                      className="px-4 py-1.5 text-xs font-extrabold text-amber-700 hover:text-amber-800 hover:bg-amber-50 rounded-xl transition cursor-pointer"
+                    >
+                      {showAllLiveRows
+                        ? 'Show Top 15 / 15 ብቻ አሳይ'
+                        : `Show All ${liveTableReports.length} Loaded / የተጫኑትን (${liveTableReports.length}) አሳይ`}
+                    </button>
+                  )}
+                  {profile?.role === 'regional_police' && reportFeedMode === 'latest' && hasMoreReports && (
+                    <button
+                      type="button"
+                      disabled={isLoadingMoreReports}
+                      onClick={() => void handleLoadMoreReports()}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold transition shadow-xs cursor-pointer disabled:opacity-50"
+                    >
+                      {isLoadingMoreReports && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                      {isLoadingMoreReports ? 'በመጫን ላይ...' : 'Load More (+30) / ተጨማሪ 30 ጫን'}
+                    </button>
+                  )}
                 </div>
               )}
             </>
@@ -6865,29 +7182,68 @@ export const Dashboard: React.FC = () => {
               <h3 className="text-base sm:text-lg font-bold text-slate-900">
                 የእንግዶች ሪፖርቶች / Guest Reports
               </h3>
-              {isSyncingArchive && (
+              {(isFetchingDateFilter || isLoadingMoreReports || isSyncingStatsCounter) && (
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 border border-amber-200 text-[11px] font-semibold text-amber-800">
                   <Loader2 className="w-3 h-3 animate-spin" />
-                  ቀደምት ሪፖርቶች በመጫን ላይ...
+                  {isFetchingDateFilter ? 'በተመረጠው ቀን በመፈለግ ላይ...' : 'በመጫን ላይ...'}
                 </span>
               )}
             </div>
             <p className="text-[11px] text-slate-500 font-normal">
-              በቀን ቅደም ተከተል የተደረደሩ ሪፖርቶች · ለማየት የፈለጉትን ክሊክ ያድርጉ ({filteredReports.length})
+              {profile?.role === 'regional_police' && dailyStatsDoc.loaded
+                ? `የተጫኑ: ${filteredReports.length} · አጠቃላይ የተላኩ: ${dailyStatsDoc.totalReports.toLocaleString()} · የዛሬ: ${Number(dailyStatsDoc.dailyCounts?.[currentDayKey] || 0).toLocaleString()}`
+                : `በቀን ቅደም ተከተል የተደረደሩ ሪፖርቶች · ለማየት የፈለጉትን ክሊክ ያድርጉ (${filteredReports.length})`}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 no-print">
             {profile?.role === 'regional_police' && (
-              <button
-                type="button"
-                disabled={isSyncingArchive}
-                onClick={() => setArchiveSyncTrigger((n) => n + 1)}
-                className="flex items-center justify-center px-3 py-2 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 hover:border-amber-400 rounded-xl transition font-semibold text-xs shadow-2xs cursor-pointer disabled:opacity-50"
-                title="ሁሉንም ሪፖርቶች አድስ / Refresh full report archive"
-              >
-                <RefreshCw className={cn('w-3.5 h-3.5 mr-1.5 text-amber-600', isSyncingArchive && 'animate-spin')} />
-                አድስ / Sync
-              </button>
+              <>
+                <div className="inline-flex items-center p-0.5 bg-slate-100 border border-slate-200 rounded-xl">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setReportFeedMode('latest');
+                      setReportPage(1);
+                    }}
+                    className={cn(
+                      'px-2.5 py-1.5 rounded-lg text-[11px] font-bold transition cursor-pointer',
+                      reportFeedMode === 'latest'
+                        ? 'bg-slate-900 text-white shadow-2xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    )}
+                  >
+                    የቅርብ 30 / Latest 30
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setReportFeedMode('today');
+                      setReportPage(1);
+                    }}
+                    className={cn(
+                      'px-2.5 py-1.5 rounded-lg text-[11px] font-bold transition cursor-pointer',
+                      reportFeedMode === 'today'
+                        ? 'bg-amber-600 text-white shadow-2xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    )}
+                  >
+                    የዛሬ ብቻ / Today
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  disabled={isFetchingDateFilter || isSyncingStatsCounter || isLoadingMoreReports}
+                  onClick={() => {
+                    setArchiveSyncTrigger((n) => n + 1);
+                    void syncStatsDailyFromCounts();
+                  }}
+                  className="flex items-center justify-center px-3 py-2 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 hover:border-amber-400 rounded-xl transition font-semibold text-xs shadow-2xs cursor-pointer disabled:opacity-50"
+                  title="ሪፖርቶችን እና ቆጠራውን አድስ / Refresh feed & counters"
+                >
+                  <RefreshCw className={cn('w-3.5 h-3.5 mr-1.5 text-amber-600', (isFetchingDateFilter || isSyncingStatsCounter) && 'animate-spin')} />
+                  አድስ / Sync
+                </button>
+              </>
             )}
             {profile?.role !== 'receptionist' && (
               <button
@@ -7313,6 +7669,22 @@ export const Dashboard: React.FC = () => {
             onPageChange: setReportPage,
             scrollTargetRef: reportsTableTopRef,
           })}
+          {profile?.role === 'regional_police' && reportFeedMode === 'latest' && hasMoreReports && (
+            <div className="px-4 py-3 bg-slate-50 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 no-print">
+              <span className="text-[11px] font-medium text-slate-500">
+                የቆዩ ሪፖርቶችን ለማየት «Load More» ይጫኑ ወይም ከላይ በቀን (Arrival Date) ይፈልጉ
+              </span>
+              <button
+                type="button"
+                disabled={isLoadingMoreReports}
+                onClick={() => void handleLoadMoreReports()}
+                className="inline-flex items-center gap-1.5 px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold transition shadow-xs cursor-pointer disabled:opacity-50"
+              >
+                {isLoadingMoreReports && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                {isLoadingMoreReports ? 'በመጫን ላይ...' : 'Load More (+30) / ተጨማሪ 30 ጫን'}
+              </button>
+            </div>
+          )}
         </div>
       </div>
     );
