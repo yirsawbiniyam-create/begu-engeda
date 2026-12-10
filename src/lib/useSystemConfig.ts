@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
-import { doc, onSnapshot, setDoc } from 'firebase/firestore';
+import { doc, getDoc, setDoc } from 'firebase/firestore';
 import { db } from './firebase';
+import { recordFirestoreReads } from './firestoreReadGuard';
 
 export interface SystemConfig {
   logoUrl: string | null;
@@ -10,6 +11,8 @@ export interface SystemConfig {
 }
 
 const LOCAL_STORAGE_LOGO_KEY = 'bgrp_police_official_logo';
+const LOCAL_STORAGE_LOGO_TS_KEY = 'bgrp_police_official_logo_ts';
+const CONFIG_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
 
 export function useSystemConfig() {
   const [config, setConfig] = useState<SystemConfig>(() => {
@@ -29,10 +32,22 @@ export function useSystemConfig() {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
+    let cancelled = false;
+    try {
+      const lastFetched = Number(localStorage.getItem(LOCAL_STORAGE_LOGO_TS_KEY) || 0);
+      if (lastFetched && Date.now() - lastFetched < CONFIG_CACHE_TTL_MS) {
+        setLoading(false);
+        return;
+      }
+    } catch {
+      // Proceed to fetch
+    }
+
     const configDocRef = doc(db, 'system_config', 'general');
-    const unsubscribe = onSnapshot(
-      configDocRef,
-      (docSnap) => {
+    getDoc(configDocRef)
+      .then((docSnap) => {
+        if (cancelled) return;
+        recordFirestoreReads(1);
         if (docSnap.exists()) {
           const data = docSnap.data() as SystemConfig;
           setConfig({
@@ -55,15 +70,22 @@ export function useSystemConfig() {
             }
           }
         }
+        try {
+          localStorage.setItem(LOCAL_STORAGE_LOGO_TS_KEY, String(Date.now()));
+        } catch {
+          // Ignore storage error
+        }
         setLoading(false);
-      },
-      (err) => {
-        console.warn('Firestore system_config snapshot error:', err);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        console.warn('Firestore system_config read error:', err);
         setLoading(false);
-      }
-    );
+      });
 
-    return () => unsubscribe();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const saveLogo = async (logoUrl: string | null, userEmail: string = 'admin') => {
@@ -77,12 +99,14 @@ export function useSystemConfig() {
     if (logoUrl) {
       try {
         localStorage.setItem(LOCAL_STORAGE_LOGO_KEY, logoUrl);
+        localStorage.setItem(LOCAL_STORAGE_LOGO_TS_KEY, String(Date.now()));
       } catch (e) {
         console.warn('Could not cache logo to localStorage', e);
       }
     } else {
       try {
         localStorage.removeItem(LOCAL_STORAGE_LOGO_KEY);
+        localStorage.setItem(LOCAL_STORAGE_LOGO_TS_KEY, String(Date.now()));
       } catch (e) {
         console.warn('Could not remove logo from localStorage', e);
       }

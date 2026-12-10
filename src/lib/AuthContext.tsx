@@ -1,8 +1,9 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, signOut, User } from 'firebase/auth';
-import { doc, getDocFromServer, onSnapshot } from 'firebase/firestore';
+import { doc, getDocFromServer } from 'firebase/firestore';
 import { auth, db } from './firebase';
 import { handleFirestoreError, OperationType } from './utils';
+import { recordFirestoreReads } from './firestoreReadGuard';
 
 interface AuthContextType {
   user: User | null;
@@ -21,6 +22,8 @@ const AuthContext = createContext<AuthContextType>({
 });
 
 const PROFILE_CACHE_PREFIX = 'begu_user_profile_v1_';
+const PROFILE_TS_PREFIX = 'begu_user_profile_ts_v1_';
+const PROFILE_CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutes
 
 function readCachedUserProfile(uid: string): any | null {
   if (typeof window === 'undefined' || !uid) return null;
@@ -32,11 +35,21 @@ function readCachedUserProfile(uid: string): any | null {
   }
 }
 
+function readCachedProfileTimestamp(uid: string): number {
+  if (typeof window === 'undefined' || !uid) return 0;
+  try {
+    return Number(window.localStorage.getItem(`${PROFILE_TS_PREFIX}${uid}`) || 0);
+  } catch {
+    return 0;
+  }
+}
+
 function writeCachedUserProfile(uid: string, data: any | null) {
   if (typeof window === 'undefined' || !uid) return;
   try {
     if (!data) {
       window.localStorage.removeItem(`${PROFILE_CACHE_PREFIX}${uid}`);
+      window.localStorage.removeItem(`${PROFILE_TS_PREFIX}${uid}`);
       return;
     }
     const compact = { ...data };
@@ -47,6 +60,7 @@ function writeCachedUserProfile(uid: string, data: any | null) {
       compact.tradeLicenseUrl = '';
     }
     window.localStorage.setItem(`${PROFILE_CACHE_PREFIX}${uid}`, JSON.stringify(compact));
+    window.localStorage.setItem(`${PROFILE_TS_PREFIX}${uid}`, String(Date.now()));
   } catch {
     // Ignore quota / private browsing errors
   }
@@ -134,104 +148,69 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
 
     const cached = readCachedUserProfile(user.uid);
+    const cachedTs = readCachedProfileTimestamp(user.uid);
+    const isFreshCache = Boolean(cached && cachedTs && Date.now() - cachedTs < PROFILE_CACHE_TTL_MS);
+
     if (cached) {
       commitProfile(cached);
       setLoading(false);
       setIsAuthReady(true);
+      if (isFreshCache) {
+        return () => {
+          cancelled = true;
+          window.clearInterval(keepAliveTimer);
+          window.removeEventListener('focus', refreshSessionIfOnline);
+        };
+      }
     } else {
       setLoading(true);
     }
 
     const path = `users/${user.uid}`;
     const userDocRef = doc(db, 'users', user.uid);
-    let serverCheckInFlight = false;
 
-    const verifyProfileFromServer = () => {
-      if (serverCheckInFlight || cancelled) return;
-      if (typeof navigator !== 'undefined' && !navigator.onLine) {
-        if (readCachedUserProfile(user.uid) || profileRef.current) {
-          setLoading(false);
-          setIsAuthReady(true);
-        }
-        return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      if (cached || profileRef.current) {
+        setLoading(false);
+        setIsAuthReady(true);
       }
-      serverCheckInFlight = true;
-      getDocFromServer(userDocRef)
-        .then((serverSnap) => {
-          if (cancelled) return;
-          const serverData = serverSnap.data();
-          if (serverData) {
-            commitProfile(serverData);
-            writeCachedUserProfile(user.uid, serverData);
-            setLoading(false);
-            setIsAuthReady(true);
-          } else {
-            commitProfile(null);
-            writeCachedUserProfile(user.uid, null);
-            setLoading(false);
-            setIsAuthReady(true);
-          }
-        })
-        .catch(() => {
-          if (cancelled) return;
-          const fallbackCached = readCachedUserProfile(user.uid) || profileRef.current;
-          if (fallbackCached) {
-            commitProfile(fallbackCached);
-          }
-          setLoading(false);
-          setIsAuthReady(true);
-        })
-        .finally(() => {
-          serverCheckInFlight = false;
-        });
-    };
+      return () => {
+        cancelled = true;
+        window.clearInterval(keepAliveTimer);
+        window.removeEventListener('focus', refreshSessionIfOnline);
+      };
+    }
 
-    const unsubscribeProfile = onSnapshot(
-      userDocRef,
-      { includeMetadataChanges: true },
-      (docSnap) => {
+    getDocFromServer(userDocRef)
+      .then((serverSnap) => {
         if (cancelled) return;
-        const data = docSnap.data();
-        if (data) {
-          commitProfile(data);
-          writeCachedUserProfile(user.uid, data);
-          setLoading(false);
-          setIsAuthReady(true);
-        } else if (!docSnap.metadata.fromCache) {
-          // Only clear profile when server authoritatively confirms document does not exist
+        recordFirestoreReads(1);
+        const serverData = serverSnap.data();
+        if (serverData) {
+          commitProfile(serverData);
+          writeCachedUserProfile(user.uid, serverData);
+        } else {
           commitProfile(null);
           writeCachedUserProfile(user.uid, null);
-          setLoading(false);
-          setIsAuthReady(true);
-        } else {
-          // Local cache miss while still syncing from server: keep loading instead of bouncing user back to AuthPage
-          const cachedNow = readCachedUserProfile(user.uid) || profileRef.current;
-          if (cachedNow) {
-            commitProfile(cachedNow);
-            setLoading(false);
-            setIsAuthReady(true);
-          } else {
-            verifyProfileFromServer();
-          }
         }
-      },
-      (error) => {
+        setLoading(false);
+        setIsAuthReady(true);
+      })
+      .catch((error) => {
         if (cancelled) return;
         handleFirestoreError(error, OperationType.GET, path);
-        // Never log out or clear an active cached session due to transient offline/network error
         const fallbackCached = readCachedUserProfile(user.uid) || profileRef.current;
         if (fallbackCached) {
           commitProfile(fallbackCached);
         }
         setLoading(false);
         setIsAuthReady(true);
-      }
-    );
+      });
+
     return () => {
       cancelled = true;
       window.clearInterval(keepAliveTimer);
       window.removeEventListener('focus', refreshSessionIfOnline);
-      unsubscribeProfile();
     };
   }, [user, commitProfile]);
 

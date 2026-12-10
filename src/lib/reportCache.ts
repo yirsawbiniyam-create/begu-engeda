@@ -252,3 +252,53 @@ export async function saveCachedReportPhotosBatch(
     }
   });
 }
+
+export interface CachedCollectionSnapshot<T = any> {
+  scopeKey: string;
+  items: T[];
+  updatedAt: number;
+}
+
+export async function getCachedCollectionSnapshot<T = any>(
+  cacheKey: string
+): Promise<CachedCollectionSnapshot<T> | null> {
+  const db = await openCacheDb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_SNAPSHOTS, 'readonly');
+      const store = tx.objectStore(STORE_SNAPSHOTS);
+      const req = store.get(`col::${cacheKey}`);
+      req.onsuccess = () => resolve((req.result as CachedCollectionSnapshot<T>) || null);
+      req.onerror = () => resolve(null);
+      tx.onabort = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+export async function saveCachedCollectionSnapshot<T = any>(
+  cacheKey: string,
+  items: T[]
+): Promise<void> {
+  const db = await openCacheDb();
+  if (!db) return;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_SNAPSHOTS, 'readwrite');
+      const store = tx.objectStore(STORE_SNAPSHOTS);
+      store.put({
+        scopeKey: `col::${cacheKey}`,
+        items,
+        updatedAt: Date.now(),
+      });
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
