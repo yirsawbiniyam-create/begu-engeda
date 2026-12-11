@@ -302,3 +302,124 @@ export async function saveCachedCollectionSnapshot<T = any>(
   });
 }
 
+export interface PendingReportOutboxItem {
+  id: string;
+  payload: Record<string, any>;
+  reportDateKey: string;
+  scopeKey: string;
+  createdAt: string;
+  queuedAt: number;
+}
+
+export interface PendingStayUpdateOutboxItem {
+  reportId: string;
+  fields: Record<string, any>;
+  deleteFields?: string[];
+  updatedAt: string;
+}
+
+function readLocalStorageOutbox<T>(key: string): T[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeLocalStorageOutbox<T>(key: string, items: T[]) {
+  if (typeof window === 'undefined') return;
+  try {
+    if (items.length === 0) {
+      window.localStorage.removeItem(key);
+    } else {
+      window.localStorage.setItem(key, JSON.stringify(items));
+    }
+  } catch {
+    // Ignore localStorage quota overflow; IndexedDB remains primary store
+  }
+}
+
+export async function getPendingReportOutbox(uid: string): Promise<PendingReportOutboxItem[]> {
+  if (!uid) return [];
+  const cacheKey = `outbox_reports::${uid}`;
+  const snap = await getCachedCollectionSnapshot<PendingReportOutboxItem>(cacheKey);
+  if (snap && Array.isArray(snap.items)) {
+    return snap.items;
+  }
+  return readLocalStorageOutbox<PendingReportOutboxItem>(`begu_${cacheKey}`);
+}
+
+export async function upsertPendingReportOutbox(
+  uid: string,
+  item: PendingReportOutboxItem
+): Promise<void> {
+  if (!uid || !item?.id) return;
+  const cacheKey = `outbox_reports::${uid}`;
+  const existing = await getPendingReportOutbox(uid);
+  const next = [item, ...existing.filter((x) => x.id !== item.id)];
+  await saveCachedCollectionSnapshot(cacheKey, next);
+  writeLocalStorageOutbox(
+    `begu_${cacheKey}`,
+    next.map((entry) => ({
+      ...entry,
+      // Keep localStorage mirror slim if payload has large inline base64
+      payload:
+        typeof entry.payload?.idCardUrl === 'string' &&
+        entry.payload.idCardUrl.startsWith('data:') &&
+        entry.payload.idCardUrl.length > 4096
+          ? { ...entry.payload, idCardUrl: '' }
+          : entry.payload,
+    }))
+  );
+}
+
+export async function removePendingReportOutbox(uid: string, reportId: string): Promise<void> {
+  if (!uid || !reportId) return;
+  const cacheKey = `outbox_reports::${uid}`;
+  const existing = await getPendingReportOutbox(uid);
+  const next = existing.filter((x) => x.id !== reportId);
+  await saveCachedCollectionSnapshot(cacheKey, next);
+  writeLocalStorageOutbox(`begu_${cacheKey}`, next);
+}
+
+export async function getPendingStayUpdatesOutbox(
+  uid: string
+): Promise<PendingStayUpdateOutboxItem[]> {
+  if (!uid) return [];
+  const cacheKey = `outbox_stay::${uid}`;
+  const snap = await getCachedCollectionSnapshot<PendingStayUpdateOutboxItem>(cacheKey);
+  if (snap && Array.isArray(snap.items)) {
+    return snap.items;
+  }
+  return readLocalStorageOutbox<PendingStayUpdateOutboxItem>(`begu_${cacheKey}`);
+}
+
+export async function upsertPendingStayUpdateOutbox(
+  uid: string,
+  item: PendingStayUpdateOutboxItem
+): Promise<void> {
+  if (!uid || !item?.reportId) return;
+  const cacheKey = `outbox_stay::${uid}`;
+  const existing = await getPendingStayUpdatesOutbox(uid);
+  const next = [item, ...existing.filter((x) => x.reportId !== item.reportId)];
+  await saveCachedCollectionSnapshot(cacheKey, next);
+  writeLocalStorageOutbox(`begu_${cacheKey}`, next);
+}
+
+export async function removePendingStayUpdateOutbox(
+  uid: string,
+  reportId: string
+): Promise<void> {
+  if (!uid || !reportId) return;
+  const cacheKey = `outbox_stay::${uid}`;
+  const existing = await getPendingStayUpdatesOutbox(uid);
+  const next = existing.filter((x) => x.reportId !== reportId);
+  await saveCachedCollectionSnapshot(cacheKey, next);
+  writeLocalStorageOutbox(`begu_${cacheKey}`, next);
+}
+
+

@@ -3,7 +3,11 @@ import { onAuthStateChanged, signOut, User } from 'firebase/auth';
 import { doc, getDocFromServer } from 'firebase/firestore';
 import { auth, db } from './firebase';
 import { handleFirestoreError, OperationType } from './utils';
-import { recordFirestoreReads } from './firestoreReadGuard';
+import {
+  recordFirestoreReads,
+  isQuotaExceededError,
+  markServerReadQuotaPaused,
+} from './firestoreReadGuard';
 
 interface AuthContextType {
   user: User | null;
@@ -198,6 +202,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       })
       .catch((error) => {
         if (cancelled) return;
+        if (isQuotaExceededError(error)) {
+          markServerReadQuotaPaused();
+        }
         handleFirestoreError(error, OperationType.GET, path);
         const fallbackCached = readCachedUserProfile(user.uid) || profileRef.current;
         if (fallbackCached) {

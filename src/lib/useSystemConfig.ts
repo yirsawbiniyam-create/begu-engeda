@@ -1,7 +1,11 @@
 import { useState, useEffect } from 'react';
 import { doc, getDoc, setDoc } from 'firebase/firestore';
 import { db } from './firebase';
-import { recordFirestoreReads } from './firestoreReadGuard';
+import {
+  recordFirestoreReads,
+  isQuotaExceededError,
+  markServerReadQuotaPaused,
+} from './firestoreReadGuard';
 
 export interface SystemConfig {
   logoUrl: string | null;
@@ -79,6 +83,9 @@ export function useSystemConfig() {
       })
       .catch((err) => {
         if (cancelled) return;
+        if (isQuotaExceededError(err)) {
+          markServerReadQuotaPaused();
+        }
         console.warn('Firestore system_config read error:', err);
         setLoading(false);
       });

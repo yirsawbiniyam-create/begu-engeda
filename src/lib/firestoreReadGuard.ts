@@ -1,4 +1,6 @@
 const READ_BUDGET_STORAGE_KEY = 'begu_spark_read_budget_v1';
+const SERVER_READ_PAUSE_KEY = 'begu_server_read_pause_until_v1';
+const SERVER_WRITE_PAUSE_KEY = 'begu_server_write_pause_until_v1';
 
 // Firebase Spark Free Tier project-wide quota: 50,000 reads/day (resets at Midnight US Pacific Time)
 export const SPARK_FREE_DAILY_READ_LIMIT = 50_000;
@@ -83,6 +85,86 @@ export function recordFirestoreReads(docCount: number): DailyReadCounterState {
   return next;
 }
 
+export function isQuotaExceededError(err: unknown): boolean {
+  if (!err) return false;
+  const code = String((err as any)?.code || '').toLowerCase();
+  const msg = String((err as any)?.message || err || '').toLowerCase();
+  return (
+    code === 'resource-exhausted' ||
+    code.includes('resource-exhausted') ||
+    msg.includes('resource-exhausted') ||
+    msg.includes('quota exceeded') ||
+    msg.includes('quota_exceeded')
+  );
+}
+
+export function isTransientWriteError(err: unknown): boolean {
+  if (!err) return false;
+  if (isQuotaExceededError(err)) return true;
+  const code = String((err as any)?.code || '').toLowerCase();
+  const msg = String((err as any)?.message || err || '').toLowerCase();
+  return (
+    code === 'unavailable' ||
+    code === 'deadline-exceeded' ||
+    code === 'aborted' ||
+    code === 'internal' ||
+    code === 'unknown' ||
+    msg.includes('unavailable') ||
+    msg.includes('deadline-exceeded') ||
+    msg.includes('offline') ||
+    msg.includes('network') ||
+    msg.includes('failed to fetch') ||
+    msg.includes('timeout')
+  );
+}
+
+function readPauseUntil(storageKey: string): number {
+  if (typeof window === 'undefined') return 0;
+  try {
+    const val = Number(window.localStorage.getItem(storageKey) || 0);
+    return Number.isFinite(val) ? val : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function writePauseUntil(storageKey: string, untilMs: number) {
+  if (typeof window === 'undefined') return;
+  try {
+    if (untilMs <= 0) {
+      window.localStorage.removeItem(storageKey);
+    } else {
+      window.localStorage.setItem(storageKey, String(untilMs));
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function markServerReadQuotaPaused(durationMs = 15 * 60 * 1000) {
+  writePauseUntil(SERVER_READ_PAUSE_KEY, Date.now() + Math.max(60_000, durationMs));
+}
+
+export function clearServerReadQuotaPause() {
+  writePauseUntil(SERVER_READ_PAUSE_KEY, 0);
+}
+
+export function isServerReadQuotaPaused(): boolean {
+  return Date.now() < readPauseUntil(SERVER_READ_PAUSE_KEY);
+}
+
+export function markServerWriteQuotaPaused(durationMs = 10 * 60 * 1000) {
+  writePauseUntil(SERVER_WRITE_PAUSE_KEY, Date.now() + Math.max(60_000, durationMs));
+}
+
+export function clearServerWriteQuotaPause() {
+  writePauseUntil(SERVER_WRITE_PAUSE_KEY, 0);
+}
+
+export function isServerWriteQuotaPaused(): boolean {
+  return Date.now() < readPauseUntil(SERVER_WRITE_PAUSE_KEY);
+}
+
 export function getDailyReadBudgetStatus(role?: string): {
   readsToday: number;
   softCap: number;
@@ -91,19 +173,22 @@ export function getDailyReadBudgetStatus(role?: string): {
   isAutoSyncPaused: boolean;
   isNearCap: boolean;
   isOverCap: boolean;
+  isServerReadPaused: boolean;
 } {
   const current = readDailyState();
   const softCap =
     (role && SPARK_DAILY_SOFT_CAP_BY_ROLE[role]) || SPARK_DAILY_SOFT_CAP_BY_ROLE.default;
   const autoSyncCap = Math.floor(softCap * AUTO_SYNC_RATIO);
+  const serverReadPaused = isServerReadQuotaPaused();
   return {
     readsToday: current.reads,
     softCap,
     autoSyncCap,
     remainingReads: Math.max(0, softCap - current.reads),
-    isAutoSyncPaused: current.reads >= autoSyncCap,
-    isNearCap: current.reads >= autoSyncCap,
-    isOverCap: current.reads >= softCap,
+    isAutoSyncPaused: serverReadPaused || current.reads >= autoSyncCap,
+    isNearCap: serverReadPaused || current.reads >= autoSyncCap,
+    isOverCap: serverReadPaused || current.reads >= softCap,
+    isServerReadPaused: serverReadPaused,
   };
 }
 

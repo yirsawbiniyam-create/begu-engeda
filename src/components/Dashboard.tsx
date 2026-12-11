@@ -120,6 +120,13 @@ import {
   saveCachedReportPhotosBatch,
   getCachedCollectionSnapshot,
   saveCachedCollectionSnapshot,
+  getPendingReportOutbox,
+  upsertPendingReportOutbox,
+  removePendingReportOutbox,
+  getPendingStayUpdatesOutbox,
+  upsertPendingStayUpdateOutbox,
+  removePendingStayUpdateOutbox,
+  type PendingReportOutboxItem,
 } from '../lib/reportCache';
 import {
   recordFirestoreReads,
@@ -127,6 +134,12 @@ import {
   canRunOptionalReadSync,
   isTimestampFresh,
   claimQueryCooldown,
+  isQuotaExceededError,
+  isTransientWriteError,
+  markServerReadQuotaPaused,
+  markServerWriteQuotaPaused,
+  isServerWriteQuotaPaused,
+  clearServerWriteQuotaPause,
 } from '../lib/firestoreReadGuard';
 import { cn, handleFirestoreError, OperationType, isSafeImageSrc, sanitizePhoneHref, playAlertChime } from '../lib/utils';
 import { AddressSelector } from './AddressSelector';
@@ -454,6 +467,7 @@ export const Dashboard: React.FC = () => {
   }>({ totalReports: 0, dailyCounts: {}, lastDate: '', loaded: false });
   const [isSyncingStatsCounter, setIsSyncingStatsCounter] = useState(false);
   const statsBootstrapAttemptedRef = React.useRef(false);
+  const isFlushingOutboxRef = React.useRef(false);
   const [isLoadingSelectedPhoto, setIsLoadingSelectedPhoto] = useState(false);
   const [reportPage, setReportPage] = useState(1);
   const [folderReportPage, setFolderReportPage] = useState(1);
@@ -802,6 +816,124 @@ export const Dashboard: React.FC = () => {
     },
     []
   );
+
+  const handleReadErrorSafely = React.useCallback(
+    (error: unknown, op: OperationType, path: string | null) => {
+      if (isQuotaExceededError(error)) {
+        markServerReadQuotaPaused();
+        setSparkQuotaNotice(
+          'የዕለቱ ኮታ ስለተጠናቀቀ ሲስተሙ በተቀመጠው መረጃ እየሰራ ነው፤ አዳዲስ ሪፖርቶች ግን ያለምንም ችግር ይመዘገባሉ!'
+        );
+        return;
+      }
+      handleFirestoreError(error, op, path);
+    },
+    []
+  );
+
+  const flushPendingOutbox = React.useCallback(
+    async (opts?: { ignorePause?: boolean }) => {
+      const uid = user?.uid;
+      if (!uid || isFlushingOutboxRef.current) return;
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      if (!opts?.ignorePause && isServerWriteQuotaPaused()) return;
+
+      isFlushingOutboxRef.current = true;
+      try {
+        const pendingReports = await getPendingReportOutbox(uid);
+        for (const item of [...pendingReports].reverse()) {
+          if (typeof navigator !== 'undefined' && !navigator.onLine) break;
+          try {
+            let payloadToWrite = item.payload;
+            if (!payloadToWrite?.idCardUrl) {
+              const cachedPhoto =
+                reportPhotoMapRef.current.get(item.id) ||
+                (await getCachedReportPhoto(item.id)) ||
+                '';
+              if (cachedPhoto) {
+                payloadToWrite = { ...payloadToWrite, idCardUrl: cachedPhoto };
+              }
+            }
+            await setDoc(doc(db, 'reports', item.id), payloadToWrite);
+            await setDoc(
+              doc(db, 'stats', 'daily'),
+              {
+                totalReports: increment(1),
+                lastDate: item.reportDateKey,
+                dailyCounts: { [item.reportDateKey]: increment(1) },
+                updatedAt: new Date().toISOString(),
+              },
+              { merge: true }
+            ).catch(() => {});
+            clearServerWriteQuotaPause();
+            await removePendingReportOutbox(uid, item.id);
+            upsertLocalReportCache(item.id, { _hasPendingWrites: false });
+          } catch (err) {
+            if (isQuotaExceededError(err)) {
+              markServerWriteQuotaPaused();
+              break;
+            }
+            if (isTransientWriteError(err)) {
+              break;
+            }
+            console.error('Outbox report flush error:', err);
+          }
+        }
+
+        const pendingStays = await getPendingStayUpdatesOutbox(uid);
+        for (const stayItem of [...pendingStays].reverse()) {
+          if (typeof navigator !== 'undefined' && !navigator.onLine) break;
+          if (!opts?.ignorePause && isServerWriteQuotaPaused()) break;
+          try {
+            const firestoreFields: Record<string, any> = { ...stayItem.fields };
+            if (Array.isArray(stayItem.deleteFields)) {
+              stayItem.deleteFields.forEach((fieldKey) => {
+                firestoreFields[fieldKey] = deleteField();
+              });
+            }
+            await updateDoc(doc(db, 'reports', stayItem.reportId), firestoreFields);
+            clearServerWriteQuotaPause();
+            await removePendingStayUpdateOutbox(uid, stayItem.reportId);
+          } catch (err) {
+            if (isQuotaExceededError(err)) {
+              markServerWriteQuotaPaused();
+              break;
+            }
+            if (isTransientWriteError(err)) {
+              break;
+            }
+            console.error('Outbox stay flush error:', err);
+          }
+        }
+      } finally {
+        isFlushingOutboxRef.current = false;
+      }
+    },
+    [user?.uid, upsertLocalReportCache]
+  );
+
+  useEffect(() => {
+    if (!user?.uid) return;
+    const mountTimer = setTimeout(() => {
+      void flushPendingOutbox();
+    }, 2000);
+    const onOnline = () => {
+      void flushPendingOutbox({ ignorePause: true });
+    };
+    window.addEventListener('online', onOnline);
+    const retryInterval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      if (!isServerWriteQuotaPaused()) {
+        void flushPendingOutbox();
+      }
+    }, 5 * 60 * 1000);
+
+    return () => {
+      clearTimeout(mountTimer);
+      clearInterval(retryInterval);
+      window.removeEventListener('online', onOnline);
+    };
+  }, [user?.uid, flushPendingOutbox]);
 
   useEffect(() => {
     if (!selectedReport) {
@@ -2046,11 +2178,13 @@ export const Dashboard: React.FC = () => {
     const SCOPED_REPORTS_TTL_MS =
       profile.role === 'receptionist' ? 30 * 60 * 1000 : 15 * 60 * 1000;
 
-    // 0ms Instant IndexedDB Hydration (loads cached reports & users immediately with 0 Firestore reads)
+    // 0ms Instant IndexedDB Hydration (loads cached reports, users, & queued outbox immediately with 0 Firestore reads)
     const cacheHydrationPromise = Promise.all([
       getCachedReportSnapshot(scopeKey),
       getCachedUsersSnapshot(scopeKey),
-    ]).then(([cachedReportsSnap, cachedUsersSnap]) => {
+      getPendingReportOutbox(user?.uid || ''),
+      getPendingStayUpdatesOutbox(user?.uid || ''),
+    ]).then(([cachedReportsSnap, cachedUsersSnap, pendingOutboxReports, pendingStayUpdates]) => {
       if (isEffectCancelled) return { cachedReportsSnap: null, cachedUsersSnap: null };
       if (cachedUsersSnap?.users?.length) {
         setAllUsers((prev) => (prev.length === 0 ? cachedUsersSnap.users : prev));
@@ -2065,22 +2199,55 @@ export const Dashboard: React.FC = () => {
         }
       }
 
-      if (cachedReportsSnap?.reports?.length && !fullSyncCompleted) {
+      if ((cachedReportsSnap?.reports?.length || pendingOutboxReports.length > 0) && !fullSyncCompleted) {
         cacheMetaRef.current = {
-          newestCreatedAt: cachedReportsSnap.newestCreatedAt || '',
-          lastStaySyncAt: cachedReportsSnap.lastStaySyncAt || '',
-          fullSyncAt: cachedReportsSnap.fullSyncAt || 0,
+          newestCreatedAt: cachedReportsSnap?.newestCreatedAt || '',
+          lastStaySyncAt: cachedReportsSnap?.lastStaySyncAt || '',
+          fullSyncAt: cachedReportsSnap?.fullSyncAt || 0,
         };
-        const sortedRawCached = [...cachedReportsSnap.reports]
-          .filter((r: any) => Boolean(r?.id))
-          .sort((a: any, b: any) => compareReportsChronological(a, b, 'desc'));
         const map = new Map<string, any>();
-        sortedRawCached.forEach((r: any) => {
-          map.set(r.id, r);
-          if (profile.role === 'regional_police') {
-            allArchiveMapRef.current.set(r.id, r);
+        (cachedReportsSnap?.reports || [])
+          .filter((r: any) => Boolean(r?.id))
+          .forEach((r: any) => {
+            map.set(r.id, r);
+          });
+
+        // Overlay locally queued reports from persistent Outbox so nothing submitted is ever lost on reload
+        pendingOutboxReports.forEach((item) => {
+          if (!item?.id || !item.payload) return;
+          if (typeof item.payload.idCardUrl === 'string' && item.payload.idCardUrl.startsWith('data:image/')) {
+            reportPhotoMapRef.current.set(item.id, item.payload.idCardUrl);
+            saveCachedReportPhoto(item.id, item.payload.idCardUrl);
           }
+          const { lightReport } = stripReportForListCache({
+            id: item.id,
+            _hasPendingWrites: true,
+            ...item.payload,
+          });
+          map.set(item.id, lightReport);
         });
+
+        // Overlay locally queued stay updates (extensions / checkouts / reactivations)
+        pendingStayUpdates.forEach((stayItem) => {
+          const existing = map.get(stayItem.reportId);
+          if (!existing) return;
+          const patched = { ...existing, ...stayItem.fields };
+          if (Array.isArray(stayItem.deleteFields)) {
+            stayItem.deleteFields.forEach((k) => {
+              delete patched[k];
+            });
+          }
+          map.set(stayItem.reportId, patched);
+        });
+
+        const sortedRawCached = Array.from(map.values()).sort((a: any, b: any) =>
+          compareReportsChronological(a, b, 'desc')
+        );
+        if (profile.role === 'regional_police') {
+          sortedRawCached.forEach((r: any) => {
+            allArchiveMapRef.current.set(r.id, r);
+          });
+        }
         reportsMapRef.current = map;
         seenReportIdsRef.current = new Set(map.keys());
         reportsCountRef.current = sortedRawCached.length;
@@ -2244,16 +2411,25 @@ export const Dashboard: React.FC = () => {
           );
 
           const nextMap = new Map<string, any>();
+          // Preserve any locally queued outbox entries until flushed to server
+          reportsMapRef.current.forEach((existingVal, existingId) => {
+            if (existingVal?._hasPendingWrites) {
+              nextMap.set(existingId, existingVal);
+            }
+          });
           sortedData.forEach((r: any) => {
             if (r?.id) nextMap.set(r.id, r);
           });
+          const mergedSorted = Array.from(nextMap.values()).sort((a: any, b: any) =>
+            compareReportsChronological(a, b, 'desc')
+          );
           reportsMapRef.current = nextMap;
 
           const newlyAdded = isFirstLoad.current
             ? []
-            : sortedData.filter((r: any) => !seenReportIdsRef.current.has(r.id));
+            : mergedSorted.filter((r: any) => !seenReportIdsRef.current.has(r.id));
 
-          seenReportIdsRef.current = new Set(sortedData.map((r: any) => r.id));
+          seenReportIdsRef.current = new Set(mergedSorted.map((r: any) => r.id));
 
           if (!isFirstLoad.current && newlyAdded.length > 0) {
             playAlertChime();
@@ -2275,12 +2451,12 @@ export const Dashboard: React.FC = () => {
           }
 
           isFirstLoad.current = false;
-          commitSortedReportsToStateAndCache(sortedData, {
+          commitSortedReportsToStateAndCache(mergedSorted, {
             fullSyncAt: Date.now(),
             lastStaySyncAt: new Date().toISOString(),
           });
         } catch (error) {
-          handleFirestoreError(error, OperationType.LIST, 'reports');
+          handleReadErrorSafely(error, OperationType.LIST, 'reports');
         }
       };
 
@@ -2314,7 +2490,7 @@ export const Dashboard: React.FC = () => {
         setWantedPersons(list);
         void saveCachedCollectionSnapshot('wanted_persons', list);
       } catch (error) {
-        handleFirestoreError(error, OperationType.LIST, 'wanted_persons');
+        handleReadErrorSafely(error, OperationType.LIST, 'wanted_persons');
       }
     })();
 
@@ -2353,6 +2529,7 @@ export const Dashboard: React.FC = () => {
       const jur = officer.policeJurisdiction || {};
       const sig = `${cleanName}|${cleanPhone}|${officer.role}|${JSON.stringify(jur)}`;
       if (syncedPoliceContactKeysRef.current[uid] === sig) return;
+      if (isServerWriteQuotaPaused()) return;
       syncedPoliceContactKeysRef.current[uid] = sig;
       setDoc(
         doc(db, 'police_contacts', uid),
@@ -2367,6 +2544,10 @@ export const Dashboard: React.FC = () => {
         { merge: true }
       ).catch((err) => {
         delete syncedPoliceContactKeysRef.current[uid];
+        if (isQuotaExceededError(err)) {
+          markServerWriteQuotaPaused();
+          return;
+        }
         console.warn('police_contacts sync error:', err);
       });
     };
@@ -2401,7 +2582,7 @@ export const Dashboard: React.FC = () => {
           setPoliceUsers(officers);
           officers.forEach(syncOfficerContactDoc);
         } catch (error) {
-          handleFirestoreError(error, OperationType.LIST, 'users');
+          handleReadErrorSafely(error, OperationType.LIST, 'users');
         }
       })();
     } else if (['zone_police', 'city_police', 'wereda_police', 'kebele_police'].includes(profile.role)) {
@@ -2458,7 +2639,7 @@ export const Dashboard: React.FC = () => {
             setAllUsers(usersData);
             void saveCachedUsersSnapshot(scopeKey, usersData);
           } catch (error) {
-            handleFirestoreError(error, OperationType.LIST, 'users');
+            handleReadErrorSafely(error, OperationType.LIST, 'users');
           }
         })();
       }
@@ -2564,6 +2745,13 @@ export const Dashboard: React.FC = () => {
           }
         },
         (error) => {
+          if (isQuotaExceededError(error)) {
+            markServerReadQuotaPaused();
+            setSparkQuotaNotice(
+              'የዕለቱ ኮታ ስለተጠናቀቀ ሲስተሙ በተቀመጠው መረጃ እየሰራ ነው፤ አዳዲስ ሪፖርቶች ግን ያለምንም ችግር ይመዘገባሉ!'
+            );
+            return;
+          }
           handleFirestoreError(error, OperationType.LIST, 'direct_messages');
           setCommsError(
             'የመልዕክት ሳጥኑን መጫን አልተቻለም፡ እባክዎ ገጹን ያድሱ ወይም እንደገና ይሞክሩ። / Unable to load messages.'
@@ -2657,7 +2845,7 @@ export const Dashboard: React.FC = () => {
         handleMergedAnnouncements(mergedList);
         void saveCachedCollectionSnapshot(annCacheKey, mergedList);
       } catch (error) {
-        handleFirestoreError(error, OperationType.LIST, 'announcements');
+        handleReadErrorSafely(error, OperationType.LIST, 'announcements');
       }
     };
 
@@ -2739,13 +2927,17 @@ export const Dashboard: React.FC = () => {
                 { merge: true }
               );
             } catch (seedErr) {
-              handleFirestoreError(seedErr, OperationType.WRITE, 'stats/daily');
+              if (isQuotaExceededError(seedErr)) {
+                markServerWriteQuotaPaused();
+              } else {
+                handleReadErrorSafely(seedErr, OperationType.WRITE, 'stats/daily');
+              }
             }
           })();
         }
       },
       (error) => {
-        handleFirestoreError(error, OperationType.GET, 'stats/daily');
+        handleReadErrorSafely(error, OperationType.GET, 'stats/daily');
       }
     );
 
@@ -2800,7 +2992,14 @@ export const Dashboard: React.FC = () => {
         { merge: true }
       );
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'stats/daily');
+      if (isQuotaExceededError(err)) {
+        markServerReadQuotaPaused();
+        setSparkQuotaNotice(
+          'የዕለቱ ኮታ ስለተጠናቀቀ ሲስተሙ በተቀመጠው መረጃ እየሰራ ነው፤ አዳዲስ ሪፖርቶች ግን ያለምንም ችግር ይመዘገባሉ!'
+        );
+      } else {
+        handleFirestoreError(err, OperationType.WRITE, 'stats/daily');
+      }
     } finally {
       setIsSyncingStatsCounter(false);
     }
@@ -2971,7 +3170,7 @@ export const Dashboard: React.FC = () => {
             });
           }
         } catch (err) {
-          handleFirestoreError(err, OperationType.LIST, 'reports/allArchive');
+          handleReadErrorSafely(err, OperationType.LIST, 'reports/allArchive');
         } finally {
           setIsLoadingAllReports(false);
           archiveLoadingPromiseRef.current = null;
@@ -3079,7 +3278,7 @@ export const Dashboard: React.FC = () => {
         });
         commitMapAndCache({ notifyNew: newlyAdded });
       } catch (err) {
-        handleFirestoreError(err, OperationType.LIST, 'reports/delta');
+        handleReadErrorSafely(err, OperationType.LIST, 'reports/delta');
       }
     };
 
@@ -3143,6 +3342,15 @@ export const Dashboard: React.FC = () => {
           const rawDocs = todaySnap.docs.map((d) => ({ id: d.id, ...d.data() }));
           const lightDocs = stripAndCacheBatch(rawDocs);
           const nextMap = new Map<string, any>();
+          reportsMapRef.current.forEach((existingVal, existingId) => {
+            if (
+              existingVal?._hasPendingWrites &&
+              existingVal.createdAt &&
+              getEthiopiaDayKey(existingVal.createdAt) === todayKey
+            ) {
+              nextMap.set(existingId, existingVal);
+            }
+          });
           lightDocs.forEach((r) => {
             if (r?.id) {
               nextMap.set(r.id, r);
@@ -3161,7 +3369,7 @@ export const Dashboard: React.FC = () => {
           setReports(sortedToday);
           setNotifications(sortedToday.filter((r: any) => !r.isReadByPolice && r.isWantedMatch));
         } catch (err) {
-          handleFirestoreError(err, OperationType.LIST, 'reports/today');
+          handleReadErrorSafely(err, OperationType.LIST, 'reports/today');
         }
         return;
       }
@@ -3229,7 +3437,7 @@ export const Dashboard: React.FC = () => {
           );
           commitMapAndCache({ notifyNew: newlyAdded });
         } catch (err) {
-          handleFirestoreError(err, OperationType.LIST, 'reports/recentDelta');
+          handleReadErrorSafely(err, OperationType.LIST, 'reports/recentDelta');
         }
         return;
       }
@@ -3260,6 +3468,11 @@ export const Dashboard: React.FC = () => {
           setHasMoreReports(snap.docs.length >= REPORTS_FETCH_LIMIT);
         }
         const nextMap = new Map<string, any>();
+        reportsMapRef.current.forEach((existingVal, existingId) => {
+          if (existingVal?._hasPendingWrites) {
+            nextMap.set(existingId, existingVal);
+          }
+        });
         lightDocs.forEach((r) => {
           if (r?.id) {
             nextMap.set(r.id, r);
@@ -3270,7 +3483,7 @@ export const Dashboard: React.FC = () => {
         reportsMapRef.current = nextMap;
         commitMapAndCache();
       } catch (err) {
-        handleFirestoreError(err, OperationType.LIST, 'reports/recent');
+        handleReadErrorSafely(err, OperationType.LIST, 'reports/recent');
       }
     })();
 
@@ -3391,7 +3604,7 @@ export const Dashboard: React.FC = () => {
       }
       setHasMoreReports(pageSnap.docs.length === REPORTS_FETCH_LIMIT);
     } catch (err) {
-      handleFirestoreError(err, OperationType.LIST, 'reports/loadMore');
+      handleReadErrorSafely(err, OperationType.LIST, 'reports/loadMore');
     } finally {
       setIsLoadingMoreReports(false);
     }
@@ -3446,7 +3659,7 @@ export const Dashboard: React.FC = () => {
         setReports(sortedAll);
       })
       .catch((err) => {
-        handleFirestoreError(err, OperationType.LIST, 'reports/dateRange');
+        handleReadErrorSafely(err, OperationType.LIST, 'reports/dateRange');
       })
       .finally(() => {
         if (!cancelled) setIsFetchingDateFilter(false);
@@ -3747,14 +3960,15 @@ export const Dashboard: React.FC = () => {
         : false;
 
       const isCurrentlyOffline = typeof navigator !== 'undefined' && !navigator.onLine;
+      const canTryImmediateServerWrite = !isCurrentlyOffline && !isServerWriteQuotaPaused();
       const newReportRef = doc(collection(db, 'reports'));
 
-      // Keep local photo cached immediately & try fast Storage upload (300x smaller Firestore doc), falling back to Base64 seamlessly
+      // Keep local photo cached immediately & try fast Storage upload only when online and quota allows
       let finalIdCardUrl = formData.idCardUrl;
       if (finalIdCardUrl.startsWith('data:image/')) {
         reportPhotoMapRef.current.set(newReportRef.id, finalIdCardUrl);
         saveCachedReportPhoto(newReportRef.id, finalIdCardUrl);
-        if (!isCurrentlyOffline) {
+        if (canTryImmediateServerWrite) {
           try {
             const res = await fetch(finalIdCardUrl);
             const blob = await res.blob();
@@ -3764,7 +3978,7 @@ export const Dashboard: React.FC = () => {
             );
             const uploadedUrl = await Promise.race([
               uploadTask,
-              new Promise<null>((resolve) => setTimeout(() => resolve(null), 3500))
+              new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000))
             ]);
             if (uploadedUrl) {
               finalIdCardUrl = uploadedUrl;
@@ -3807,36 +4021,74 @@ export const Dashboard: React.FC = () => {
         createdAt: checkInIso
       };
 
-      const writePromise = setDoc(newReportRef, reportPayload);
-      const statsIncrementPromise = setDoc(
-        doc(db, 'stats', 'daily'),
-        {
-          totalReports: increment(1),
-          lastDate: reportDateKey,
-          dailyCounts: { [reportDateKey]: increment(1) },
-          updatedAt: checkInIso,
-        },
-        { merge: true }
-      ).catch((statsErr) => {
-        console.warn('stats/daily increment notice:', statsErr);
-      });
+      // Always persist to Outbox first so submissions NEVER bounce or disappear even if daily Spark quota is exhausted
+      if (user?.uid) {
+        const outboxItem: PendingReportOutboxItem = {
+          id: newReportRef.id,
+          payload: reportPayload,
+          reportDateKey,
+          scopeKey: activeScopeKeyRef.current || '',
+          createdAt: checkInIso,
+          queuedAt: Date.now(),
+        };
+        await upsertPendingReportOutbox(user.uid, outboxItem);
+      }
 
-      let queuedLocally = isCurrentlyOffline;
-      if (!isCurrentlyOffline) {
+      let queuedLocally = !canTryImmediateServerWrite;
+      if (canTryImmediateServerWrite) {
+        const writePromise = setDoc(newReportRef, reportPayload);
+        const statsIncrementPromise = setDoc(
+          doc(db, 'stats', 'daily'),
+          {
+            totalReports: increment(1),
+            lastDate: reportDateKey,
+            dailyCounts: { [reportDateKey]: increment(1) },
+            updatedAt: checkInIso,
+          },
+          { merge: true }
+        ).catch(() => {});
+
+        const syncAttempt = Promise.all([writePromise, statsIncrementPromise])
+          .then(() => 'synced' as const)
+          .catch((err) => err);
+
         const outcome = await Promise.race([
-          Promise.all([writePromise, statsIncrementPromise]).then(() => 'synced' as const),
+          syncAttempt,
           new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 2200))
         ]);
-        if (outcome === 'timeout') {
+
+        if (outcome === 'synced') {
+          queuedLocally = false;
+          clearServerWriteQuotaPause();
+          if (user?.uid) {
+            void removePendingReportOutbox(user.uid, newReportRef.id);
+          }
+        } else if (outcome === 'timeout') {
           queuedLocally = true;
-          writePromise.catch((asyncErr) => {
-            console.error('Deferred sync error for guest entry:', asyncErr);
-          });
+          void writePromise
+            .then(() => {
+              clearServerWriteQuotaPause();
+              if (user?.uid) {
+                void removePendingReportOutbox(user.uid, newReportRef.id);
+              }
+              upsertLocalReportCache(newReportRef.id, { _hasPendingWrites: false });
+            })
+            .catch((asyncErr) => {
+              if (isQuotaExceededError(asyncErr)) {
+                markServerWriteQuotaPaused();
+              }
+            });
+        } else if (isTransientWriteError(outcome)) {
+          if (isQuotaExceededError(outcome)) {
+            markServerWriteQuotaPaused();
+          }
+          queuedLocally = true;
+        } else {
+          if (user?.uid) {
+            void removePendingReportOutbox(user.uid, newReportRef.id);
+          }
+          throw outcome;
         }
-      } else {
-        writePromise.catch((asyncErr) => {
-          console.error('Offline queue sync error:', asyncErr);
-        });
       }
 
       const createdRaw = {
@@ -3857,6 +4109,18 @@ export const Dashboard: React.FC = () => {
       setReports(updatedList);
       if (profile?.role !== 'receptionist' && lightReport.isWantedMatch) {
         setNotifications((prev) => [lightReport, ...prev.filter((n) => n.id !== lightReport.id)]);
+      }
+      if (queuedLocally) {
+        setDailyStatsDoc((prev) => ({
+          ...prev,
+          totalReports: prev.totalReports + 1,
+          lastDate: reportDateKey,
+          dailyCounts: {
+            ...prev.dailyCounts,
+            [reportDateKey]: (prev.dailyCounts[reportDateKey] || 0) + 1,
+          },
+          loaded: true,
+        }));
       }
       if (activeScopeKeyRef.current) {
         cacheMetaRef.current.newestCreatedAt = updatedList[0]?.createdAt || checkInIso;
@@ -3924,19 +4188,50 @@ export const Dashboard: React.FC = () => {
         extendedDays: newExtendedDays,
         stayUpdatedAt,
       };
-      const updatePromise = updateDoc(doc(db, 'reports', report.id), updateFields);
-      let queuedOffline = typeof navigator !== 'undefined' && !navigator.onLine;
-      if (!queuedOffline) {
+      if (user?.uid) {
+        await upsertPendingStayUpdateOutbox(user.uid, {
+          reportId: report.id,
+          fields: updateFields,
+          updatedAt: stayUpdatedAt,
+        });
+      }
+
+      const canTryImmediateServerWrite =
+        !(typeof navigator !== 'undefined' && !navigator.onLine) && !isServerWriteQuotaPaused();
+      let queuedOffline = !canTryImmediateServerWrite;
+      if (canTryImmediateServerWrite) {
+        const updatePromise = updateDoc(doc(db, 'reports', report.id), updateFields);
         const res = await Promise.race([
-          updatePromise.then(() => 'synced' as const),
+          updatePromise.then(() => 'synced' as const).catch((err) => err),
           new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 2000))
         ]);
-        if (res === 'timeout') {
+        if (res === 'synced') {
+          queuedOffline = false;
+          clearServerWriteQuotaPause();
+          if (user?.uid) {
+            void removePendingStayUpdateOutbox(user.uid, report.id);
+          }
+        } else if (res === 'timeout') {
           queuedOffline = true;
-          updatePromise.catch((e) => console.error('Deferred stay extend sync error:', e));
+          void updatePromise
+            .then(() => {
+              clearServerWriteQuotaPause();
+              if (user?.uid) {
+                void removePendingStayUpdateOutbox(user.uid, report.id);
+              }
+            })
+            .catch((e) => {
+              if (isQuotaExceededError(e)) markServerWriteQuotaPaused();
+            });
+        } else if (isTransientWriteError(res)) {
+          if (isQuotaExceededError(res)) markServerWriteQuotaPaused();
+          queuedOffline = true;
+        } else {
+          if (user?.uid) {
+            void removePendingStayUpdateOutbox(user.uid, report.id);
+          }
+          throw res;
         }
-      } else {
-        updatePromise.catch((e) => console.error('Offline stay extend sync error:', e));
       }
 
       upsertLocalReportCache(report.id, updateFields);
@@ -3945,7 +4240,7 @@ export const Dashboard: React.FC = () => {
       setStayActionFeedback({
         type: 'success',
         text: queuedOffline
-          ? `የቆይታ ቀን (+${extraDays} ቀን) በስልክዎ ተመዝግቧል — ኢንተርኔት ሲገኝ ይላካል። / Saved offline (+${extraDays}d), will sync when online.`
+          ? `የቆይታ ቀን (+${extraDays} ቀን) በስልክዎ ተመዝግቧል — ኮታ/ኢንተርኔት ሲመቻች ይላካል። / Saved locally (+${extraDays}d), will sync automatically.`
           : `የቆይታ ቀን በ+${extraDays} ቀን ተራዝሟል! / Stay extended by +${extraDays} day(s).`,
       });
     } catch (err) {
@@ -3997,19 +4292,50 @@ export const Dashboard: React.FC = () => {
         checkOutType,
         stayUpdatedAt: nowIso,
       };
-      const updatePromise = updateDoc(doc(db, 'reports', report.id), updateFields);
-      let queuedOffline = typeof navigator !== 'undefined' && !navigator.onLine;
-      if (!queuedOffline) {
+      if (user?.uid) {
+        await upsertPendingStayUpdateOutbox(user.uid, {
+          reportId: report.id,
+          fields: updateFields,
+          updatedAt: nowIso,
+        });
+      }
+
+      const canTryImmediateServerWrite =
+        !(typeof navigator !== 'undefined' && !navigator.onLine) && !isServerWriteQuotaPaused();
+      let queuedOffline = !canTryImmediateServerWrite;
+      if (canTryImmediateServerWrite) {
+        const updatePromise = updateDoc(doc(db, 'reports', report.id), updateFields);
         const res = await Promise.race([
-          updatePromise.then(() => 'synced' as const),
+          updatePromise.then(() => 'synced' as const).catch((err) => err),
           new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 2000))
         ]);
-        if (res === 'timeout') {
+        if (res === 'synced') {
+          queuedOffline = false;
+          clearServerWriteQuotaPause();
+          if (user?.uid) {
+            void removePendingStayUpdateOutbox(user.uid, report.id);
+          }
+        } else if (res === 'timeout') {
           queuedOffline = true;
-          updatePromise.catch((e) => console.error('Deferred checkout sync error:', e));
+          void updatePromise
+            .then(() => {
+              clearServerWriteQuotaPause();
+              if (user?.uid) {
+                void removePendingStayUpdateOutbox(user.uid, report.id);
+              }
+            })
+            .catch((e) => {
+              if (isQuotaExceededError(e)) markServerWriteQuotaPaused();
+            });
+        } else if (isTransientWriteError(res)) {
+          if (isQuotaExceededError(res)) markServerWriteQuotaPaused();
+          queuedOffline = true;
+        } else {
+          if (user?.uid) {
+            void removePendingStayUpdateOutbox(user.uid, report.id);
+          }
+          throw res;
         }
-      } else {
-        updatePromise.catch((e) => console.error('Offline checkout sync error:', e));
       }
 
       upsertLocalReportCache(report.id, updateFields);
@@ -4017,7 +4343,7 @@ export const Dashboard: React.FC = () => {
       setStayActionFeedback({
         type: 'success',
         text: queuedOffline
-          ? 'መውጣቱ በስልክዎ ላይ ተመዝግቧል — ኢንተርኔት ሲገኝ በራሱ ይላካል። / Checked out offline, will sync on reconnect.'
+          ? 'መውጣቱ በስልክዎ ላይ ተመዝግቧል — ኮታ/ኢንተርኔት ሲመቻች በራሱ ይላካል። / Checked out locally, will sync automatically.'
           : checkOutType === 'early'
             ? 'እንግዳው ከተባለው ቀን ቀድሞ እንደወጣ ተመዝግቧል! / Guest marked as checked out early.'
             : checkOutType === 'overdue'
@@ -4043,25 +4369,56 @@ export const Dashboard: React.FC = () => {
       setUpdatingStayId(report.id);
       setStayActionFeedback(null);
       const nowIso = (await getAccurateSubmissionDate()).toISOString();
-      const updatePromise = updateDoc(doc(db, 'reports', report.id), {
-        stayStatus: 'active',
-        actualCheckOutAt: deleteField(),
-        checkOutType: deleteField(),
-        stayUpdatedAt: nowIso,
-      });
+      if (user?.uid) {
+        await upsertPendingStayUpdateOutbox(user.uid, {
+          reportId: report.id,
+          fields: { stayStatus: 'active', stayUpdatedAt: nowIso },
+          deleteFields: ['actualCheckOutAt', 'checkOutType'],
+          updatedAt: nowIso,
+        });
+      }
 
-      let queuedOffline = typeof navigator !== 'undefined' && !navigator.onLine;
-      if (!queuedOffline) {
+      const canTryImmediateServerWrite =
+        !(typeof navigator !== 'undefined' && !navigator.onLine) && !isServerWriteQuotaPaused();
+      let queuedOffline = !canTryImmediateServerWrite;
+      if (canTryImmediateServerWrite) {
+        const updatePromise = updateDoc(doc(db, 'reports', report.id), {
+          stayStatus: 'active',
+          actualCheckOutAt: deleteField(),
+          checkOutType: deleteField(),
+          stayUpdatedAt: nowIso,
+        });
         const res = await Promise.race([
-          updatePromise.then(() => 'synced' as const),
+          updatePromise.then(() => 'synced' as const).catch((err) => err),
           new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 2000))
         ]);
-        if (res === 'timeout') {
+        if (res === 'synced') {
+          queuedOffline = false;
+          clearServerWriteQuotaPause();
+          if (user?.uid) {
+            void removePendingStayUpdateOutbox(user.uid, report.id);
+          }
+        } else if (res === 'timeout') {
           queuedOffline = true;
-          updatePromise.catch((e) => console.error('Deferred reactivate sync error:', e));
+          void updatePromise
+            .then(() => {
+              clearServerWriteQuotaPause();
+              if (user?.uid) {
+                void removePendingStayUpdateOutbox(user.uid, report.id);
+              }
+            })
+            .catch((e) => {
+              if (isQuotaExceededError(e)) markServerWriteQuotaPaused();
+            });
+        } else if (isTransientWriteError(res)) {
+          if (isQuotaExceededError(res)) markServerWriteQuotaPaused();
+          queuedOffline = true;
+        } else {
+          if (user?.uid) {
+            void removePendingStayUpdateOutbox(user.uid, report.id);
+          }
+          throw res;
         }
-      } else {
-        updatePromise.catch((e) => console.error('Offline reactivate sync error:', e));
       }
 
       upsertLocalReportCache(
@@ -4079,7 +4436,7 @@ export const Dashboard: React.FC = () => {
       setStayActionFeedback({
         type: 'success',
         text: queuedOffline
-          ? 'እንግዳው በስልክዎ ላይ እንደ አክቲቭ ተመልሷል — ኢንተርኔት ሲገኝ ይላካል።'
+          ? 'እንግዳው በስልክዎ ላይ እንደ አክቲቭ ተመልሷል — ኮታ/ኢንተርኔት ሲመቻች ይላካል።'
           : 'እንግዳው ሆቴሉ ውስጥ እንዳለ (Active) ተመዝግቧል! / Guest marked as present in hotel.',
       });
     } catch (err) {
@@ -4109,29 +4466,71 @@ export const Dashboard: React.FC = () => {
         chunks.push(overdueList.slice(i, i + 400));
       }
 
-      let queuedOffline = typeof navigator !== 'undefined' && !navigator.onLine;
-      for (const chunk of chunks) {
-        const batch = writeBatch(db);
-        chunk.forEach((r) => {
-          batch.update(doc(db, 'reports', r.id), {
-            stayStatus: 'checked_out',
-            actualCheckOutAt: nowIso,
-            checkOutType: 'overdue',
-            stayUpdatedAt: nowIso,
+      const canTryImmediateServerWrite =
+        !(typeof navigator !== 'undefined' && !navigator.onLine) && !isServerWriteQuotaPaused();
+      let queuedOffline = !canTryImmediateServerWrite;
+
+      if (user?.uid) {
+        await Promise.all(
+          overdueList.map((r) =>
+            upsertPendingStayUpdateOutbox(user.uid, {
+              reportId: r.id,
+              fields: {
+                stayStatus: 'checked_out',
+                actualCheckOutAt: nowIso,
+                checkOutType: 'overdue',
+                stayUpdatedAt: nowIso,
+              },
+              updatedAt: nowIso,
+            })
+          )
+        );
+      }
+
+      if (canTryImmediateServerWrite) {
+        for (const chunk of chunks) {
+          const batch = writeBatch(db);
+          chunk.forEach((r) => {
+            batch.update(doc(db, 'reports', r.id), {
+              stayStatus: 'checked_out',
+              actualCheckOutAt: nowIso,
+              checkOutType: 'overdue',
+              stayUpdatedAt: nowIso,
+            });
           });
-        });
-        const commitPromise = batch.commit();
-        if (!queuedOffline) {
+          const commitPromise = batch.commit();
           const res = await Promise.race([
-            commitPromise.then(() => 'synced' as const),
+            commitPromise.then(() => 'synced' as const).catch((err) => err),
             new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 2500))
           ]);
-          if (res === 'timeout') {
+          if (res === 'synced') {
+            clearServerWriteQuotaPause();
+            if (user?.uid) {
+              chunk.forEach((r) => {
+                void removePendingStayUpdateOutbox(user.uid, r.id);
+              });
+            }
+          } else if (res === 'timeout') {
             queuedOffline = true;
-            commitPromise.catch((e) => console.error('Deferred bulk checkout error:', e));
+            void commitPromise
+              .then(() => {
+                clearServerWriteQuotaPause();
+                if (user?.uid) {
+                  chunk.forEach((r) => {
+                    void removePendingStayUpdateOutbox(user.uid, r.id);
+                  });
+                }
+              })
+              .catch((e) => {
+                if (isQuotaExceededError(e)) markServerWriteQuotaPaused();
+              });
+          } else if (isTransientWriteError(res)) {
+            if (isQuotaExceededError(res)) markServerWriteQuotaPaused();
+            queuedOffline = true;
+            break;
+          } else {
+            throw res;
           }
-        } else {
-          commitPromise.catch((e) => console.error('Offline bulk checkout error:', e));
         }
       }
 
@@ -4148,7 +4547,7 @@ export const Dashboard: React.FC = () => {
       setStayActionFeedback({
         type: 'success',
         text: queuedOffline
-          ? `መውጫ ቀናቸው ያለፈባቸው ${overdueList.length} እንግዶች በስልክዎ ላይ እንደወጡ ተመዝግበዋል! / Marked ${overdueList.length} overdue guests left offline.`
+          ? `መውጫ ቀናቸው ያለፈባቸው ${overdueList.length} እንግዶች በስልክዎ ላይ እንደወጡ ተመዝግበዋል! / Marked ${overdueList.length} overdue guests left locally.`
           : `መውጫ ቀናቸው ያለፈባቸው ${overdueList.length} እንግዶች ሁሉ እንደወጡ ተመዝግበዋል! / Marked ${overdueList.length} overdue guests as checked out.`,
       });
     } catch (err) {
@@ -4166,9 +4565,14 @@ export const Dashboard: React.FC = () => {
     setLiveAlertReports((prev) => prev.filter((r) => r.id !== reportId));
     setRealtimeToast((prev) => (prev?.report?.id === reportId ? null : prev));
     upsertLocalReportCache(reportId, { isReadByPolice: true });
+    if (isServerWriteQuotaPaused()) return;
     try {
       await updateDoc(doc(db, 'reports', reportId), { isReadByPolice: true });
     } catch (err) {
+      if (isQuotaExceededError(err)) {
+        markServerWriteQuotaPaused();
+        return;
+      }
       console.error(err);
     }
   };
@@ -8041,6 +8445,7 @@ export const Dashboard: React.FC = () => {
                     allArchiveLoadedRef.current = false;
                     allArchiveMapRef.current.clear();
                     setArchiveSyncTrigger((n) => n + 1);
+                    void flushPendingOutbox({ ignorePause: true });
                     void syncStatsDailyFromCounts();
                   }}
                   className="flex items-center justify-center px-3 py-2 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 hover:border-amber-400 rounded-xl transition font-semibold text-xs shadow-2xs cursor-pointer disabled:opacity-50"
@@ -8054,7 +8459,10 @@ export const Dashboard: React.FC = () => {
             {profile?.role && profile.role !== 'regional_police' && (
               <button
                 type="button"
-                onClick={() => scopedRefreshRef.current()}
+                onClick={() => {
+                  void flushPendingOutbox({ ignorePause: true });
+                  scopedRefreshRef.current();
+                }}
                 className="flex items-center justify-center px-3 py-2 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 hover:border-amber-400 rounded-xl transition font-semibold text-xs shadow-2xs cursor-pointer"
                 title="አዳዲስ ሪፖርቶችን አምጣ / Refresh reports"
               >
@@ -10389,12 +10797,12 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
               <div>
                 <p className="font-bold text-sm">
                   {offlineQueuedNotice
-                    ? 'መረጃው በስልክዎ ላይ ተቀምጧል — ኢንተርኔት ሲመጣ በራሱ ይላካል!'
+                    ? 'ሪፖርቱ በትክክል ገብቶ ተቀምጧል — የዕለቱ ኮታ/ኔትዎርክ ሲመቻች ወደ ዋናው ዳታቤዝ ይላካል!'
                     : 'እንግዳው በተሳካ ሁኔታ ተመዝግቧል!'}
                 </p>
                 <p className="text-[10px] opacity-85 uppercase font-bold tracking-wider">
                   {offlineQueuedNotice
-                    ? 'Saved offline — will sync automatically when reconnected'
+                    ? 'Report saved locally — will sync automatically when quota or network allows'
                     : 'Guest registered successfully!'}
                 </p>
               </div>
