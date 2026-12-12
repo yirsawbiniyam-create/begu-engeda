@@ -215,10 +215,14 @@ export const AuthPage: React.FC = () => {
         let loginEmail = cleanEmail;
         if (!loginEmail.includes('@')) {
           const usernameKey = loginEmail.replace(/\s+/g, '_').replace(/[^a-z0-9._-]/g, '');
-          const usernameSnap = await getDoc(doc(db, 'usernames', usernameKey));
-          if (usernameSnap.exists() && usernameSnap.data()?.email) {
-            loginEmail = String(usernameSnap.data().email).toLowerCase().trim();
-          } else {
+          try {
+            const usernameSnap = await getDoc(doc(db, 'usernames', usernameKey));
+            if (usernameSnap.exists() && usernameSnap.data()?.email) {
+              loginEmail = String(usernameSnap.data().email).toLowerCase().trim();
+            } else {
+              loginEmail = `${usernameKey}@bgpolice.et`;
+            }
+          } catch {
             loginEmail = `${usernameKey}@bgpolice.et`;
           }
         }
@@ -323,8 +327,10 @@ export const AuthPage: React.FC = () => {
         setError('የይለፍ ቃሉ ቢያንስ 6 ፊደላት መሆን አለበት፡፡ / Password should be at least 6 characters.');
       } else if (err.code === 'auth/email-already-in-use') {
         setError('ይህ ኢሜል አስቀድሞ ተመዝግቧል፡፡ እባክዎ "ግባ" የሚለውን ይጠቀሙ፡፡ / Email already in use. Please login.');
-      } else if (err.code === 'auth/network-request-failed') {
-        setError('የኢንተርኔት ግንኙነት ተቋርጧል። እባክዎ ኔትወርክዎን አረጋግጠው እንደገና ይሞክሩ። / Network connection failed. Please check your internet and try again.');
+      } else if (err.code === 'auth/network-request-failed' || err.code === 'unavailable' || String(err.message || '').toLowerCase().includes('unavailable')) {
+        setError('የኢንተርኔት ግንኙነት ወይም ሰርቨር ተቋርጧል። እባክዎ ኔትወርክዎን አረጋግጠው እንደገና ይሞክሩ። / Connection temporarily unavailable. Please try again.');
+      } else if (err.code === 'auth/too-many-requests') {
+        setError('ብዙ ሙከራ ተደርጓል። እባክዎ ጥቂት ቆይተው እንደገና ይሞክሩ። / Too many attempts. Please wait a moment and try again.');
       } else {
         setError(err.message || 'An error occurred during authentication.');
       }

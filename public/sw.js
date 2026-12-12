@@ -1,4 +1,4 @@
-const CACHE_NAME = 'begu-engeda-shell-v1';
+const CACHE_NAME = 'begu-engeda-shell-v2';
 const APP_SHELL_URLS = ['/', '/index.html'];
 
 self.addEventListener('install', (event) => {

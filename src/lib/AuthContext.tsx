@@ -1,6 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, signOut, User } from 'firebase/auth';
-import { doc, getDocFromServer } from 'firebase/firestore';
+import { doc, getDocFromCache, getDocFromServer } from 'firebase/firestore';
 import { auth, db } from './firebase';
 import { handleFirestoreError, OperationType } from './utils';
 import {
@@ -200,13 +200,25 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setLoading(false);
         setIsAuthReady(true);
       })
-      .catch((error) => {
+      .catch(async (error) => {
         if (cancelled) return;
         if (isQuotaExceededError(error)) {
           markServerReadQuotaPaused();
         }
         handleFirestoreError(error, OperationType.GET, path);
-        const fallbackCached = readCachedUserProfile(user.uid) || profileRef.current;
+        let fallbackCached = readCachedUserProfile(user.uid) || profileRef.current;
+        if (!fallbackCached) {
+          try {
+            const cacheSnap = await getDocFromCache(userDocRef);
+            if (cacheSnap.exists()) {
+              fallbackCached = cacheSnap.data();
+              writeCachedUserProfile(user.uid, fallbackCached);
+            }
+          } catch {
+            // Local Firestore cache unavailable
+          }
+        }
+        if (cancelled) return;
         if (fallbackCached) {
           commitProfile(fallbackCached);
         }

@@ -109,12 +109,22 @@ export function isTransientWriteError(err: unknown): boolean {
     code === 'aborted' ||
     code === 'internal' ||
     code === 'unknown' ||
+    code === 'failed-precondition' ||
+    code === 'cancelled' ||
+    code === 'data-loss' ||
+    code === 'unauthenticated' ||
     msg.includes('unavailable') ||
     msg.includes('deadline-exceeded') ||
     msg.includes('offline') ||
     msg.includes('network') ||
     msg.includes('failed to fetch') ||
-    msg.includes('timeout')
+    msg.includes('timeout') ||
+    msg.includes('could not reach') ||
+    msg.includes('transport') ||
+    msg.includes('connection') ||
+    msg.includes('503') ||
+    msg.includes('502') ||
+    msg.includes('429')
   );
 }
 

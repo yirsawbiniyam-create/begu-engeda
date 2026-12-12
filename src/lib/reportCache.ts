@@ -26,7 +26,17 @@ function openCacheDb(): Promise<IDBDatabase | null> {
   }
   if (dbPromise) return dbPromise;
 
-  dbPromise = new Promise((resolve) => {
+  const pending = new Promise<IDBDatabase | null>((resolve) => {
+    let settled = false;
+    const finish = (db: IDBDatabase | null) => {
+      if (settled) return;
+      settled = true;
+      if (!db) {
+        dbPromise = null;
+      }
+      resolve(db);
+    };
+    const timer = window.setTimeout(() => finish(null), 700);
     try {
       const req = window.indexedDB.open(DB_NAME, DB_VERSION);
       req.onupgradeneeded = () => {
@@ -38,15 +48,26 @@ function openCacheDb(): Promise<IDBDatabase | null> {
           db.createObjectStore(STORE_PHOTOS, { keyPath: 'id' });
         }
       };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => resolve(null);
-      req.onblocked = () => resolve(null);
+      req.onsuccess = () => {
+        window.clearTimeout(timer);
+        finish(req.result);
+      };
+      req.onerror = () => {
+        window.clearTimeout(timer);
+        finish(null);
+      };
+      req.onblocked = () => {
+        window.clearTimeout(timer);
+        finish(null);
+      };
     } catch {
-      resolve(null);
+      window.clearTimeout(timer);
+      finish(null);
     }
   });
 
-  return dbPromise;
+  dbPromise = pending;
+  return pending;
 }
 
 export function buildReportScopeKey(uid: string | undefined, profile: any): string {
@@ -302,6 +323,23 @@ export async function saveCachedCollectionSnapshot<T = any>(
   });
 }
 
+export async function getCachedDayReports(
+  scopeKey: string,
+  dateKey: string
+): Promise<CachedCollectionSnapshot<any> | null> {
+  if (!scopeKey || !dateKey) return null;
+  return getCachedCollectionSnapshot<any>(`day_reports::${scopeKey}::${dateKey}`);
+}
+
+export async function saveCachedDayReports(
+  scopeKey: string,
+  dateKey: string,
+  reports: any[]
+): Promise<void> {
+  if (!scopeKey || !dateKey) return;
+  return saveCachedCollectionSnapshot<any>(`day_reports::${scopeKey}::${dateKey}`, reports);
+}
+
 export interface PendingReportOutboxItem {
   id: string;
   payload: Record<string, any>;
@@ -343,14 +381,32 @@ function writeLocalStorageOutbox<T>(key: string, items: T[]) {
   }
 }
 
+function mergeOutboxItems<T extends { id?: string; reportId?: string }>(
+  primary: T[],
+  secondary: T[],
+  idField: 'id' | 'reportId'
+): T[] {
+  const seen = new Set<string>();
+  const merged: T[] = [];
+  for (const entry of [...primary, ...secondary]) {
+    const key = String(entry?.[idField] || '');
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    merged.push(entry);
+  }
+  return merged;
+}
+
 export async function getPendingReportOutbox(uid: string): Promise<PendingReportOutboxItem[]> {
   if (!uid) return [];
   const cacheKey = `outbox_reports::${uid}`;
-  const snap = await getCachedCollectionSnapshot<PendingReportOutboxItem>(cacheKey);
-  if (snap && Array.isArray(snap.items)) {
-    return snap.items;
-  }
-  return readLocalStorageOutbox<PendingReportOutboxItem>(`begu_${cacheKey}`);
+  const lsItems = readLocalStorageOutbox<PendingReportOutboxItem>(`begu_${cacheKey}`);
+  const snap = await Promise.race([
+    getCachedCollectionSnapshot<PendingReportOutboxItem>(cacheKey),
+    new Promise<null>((resolve) => setTimeout(() => resolve(null), 600)),
+  ]);
+  const idbItems = snap && Array.isArray(snap.items) ? snap.items : [];
+  return mergeOutboxItems(idbItems, lsItems, 'id');
 }
 
 export async function upsertPendingReportOutbox(
@@ -359,14 +415,12 @@ export async function upsertPendingReportOutbox(
 ): Promise<void> {
   if (!uid || !item?.id) return;
   const cacheKey = `outbox_reports::${uid}`;
-  const existing = await getPendingReportOutbox(uid);
-  const next = [item, ...existing.filter((x) => x.id !== item.id)];
-  await saveCachedCollectionSnapshot(cacheKey, next);
+  const lsExisting = readLocalStorageOutbox<PendingReportOutboxItem>(`begu_${cacheKey}`);
+  const lsNext = [item, ...lsExisting.filter((x) => x.id !== item.id)];
   writeLocalStorageOutbox(
     `begu_${cacheKey}`,
-    next.map((entry) => ({
+    lsNext.map((entry) => ({
       ...entry,
-      // Keep localStorage mirror slim if payload has large inline base64
       payload:
         typeof entry.payload?.idCardUrl === 'string' &&
         entry.payload.idCardUrl.startsWith('data:') &&
@@ -375,15 +429,35 @@ export async function upsertPendingReportOutbox(
           : entry.payload,
     }))
   );
+
+  try {
+    const existing = await getPendingReportOutbox(uid);
+    const next = [item, ...existing.filter((x) => x.id !== item.id)];
+    await Promise.race([
+      saveCachedCollectionSnapshot(cacheKey, next),
+      new Promise<void>((resolve) => setTimeout(resolve, 600)),
+    ]);
+  } catch {
+    // localStorage outbox already persisted synchronously
+  }
 }
 
 export async function removePendingReportOutbox(uid: string, reportId: string): Promise<void> {
   if (!uid || !reportId) return;
   const cacheKey = `outbox_reports::${uid}`;
-  const existing = await getPendingReportOutbox(uid);
-  const next = existing.filter((x) => x.id !== reportId);
-  await saveCachedCollectionSnapshot(cacheKey, next);
-  writeLocalStorageOutbox(`begu_${cacheKey}`, next);
+  const lsExisting = readLocalStorageOutbox<PendingReportOutboxItem>(`begu_${cacheKey}`);
+  const lsNext = lsExisting.filter((x) => x.id !== reportId);
+  writeLocalStorageOutbox(`begu_${cacheKey}`, lsNext);
+  try {
+    const existing = await getPendingReportOutbox(uid);
+    const next = existing.filter((x) => x.id !== reportId);
+    await Promise.race([
+      saveCachedCollectionSnapshot(cacheKey, next),
+      new Promise<void>((resolve) => setTimeout(resolve, 600)),
+    ]);
+  } catch {
+    // Ignore IDB failures
+  }
 }
 
 export async function getPendingStayUpdatesOutbox(
@@ -391,11 +465,13 @@ export async function getPendingStayUpdatesOutbox(
 ): Promise<PendingStayUpdateOutboxItem[]> {
   if (!uid) return [];
   const cacheKey = `outbox_stay::${uid}`;
-  const snap = await getCachedCollectionSnapshot<PendingStayUpdateOutboxItem>(cacheKey);
-  if (snap && Array.isArray(snap.items)) {
-    return snap.items;
-  }
-  return readLocalStorageOutbox<PendingStayUpdateOutboxItem>(`begu_${cacheKey}`);
+  const lsItems = readLocalStorageOutbox<PendingStayUpdateOutboxItem>(`begu_${cacheKey}`);
+  const snap = await Promise.race([
+    getCachedCollectionSnapshot<PendingStayUpdateOutboxItem>(cacheKey),
+    new Promise<null>((resolve) => setTimeout(() => resolve(null), 600)),
+  ]);
+  const idbItems = snap && Array.isArray(snap.items) ? snap.items : [];
+  return mergeOutboxItems(idbItems, lsItems, 'reportId');
 }
 
 export async function upsertPendingStayUpdateOutbox(
@@ -404,10 +480,19 @@ export async function upsertPendingStayUpdateOutbox(
 ): Promise<void> {
   if (!uid || !item?.reportId) return;
   const cacheKey = `outbox_stay::${uid}`;
-  const existing = await getPendingStayUpdatesOutbox(uid);
-  const next = [item, ...existing.filter((x) => x.reportId !== item.reportId)];
-  await saveCachedCollectionSnapshot(cacheKey, next);
-  writeLocalStorageOutbox(`begu_${cacheKey}`, next);
+  const lsExisting = readLocalStorageOutbox<PendingStayUpdateOutboxItem>(`begu_${cacheKey}`);
+  const lsNext = [item, ...lsExisting.filter((x) => x.reportId !== item.reportId)];
+  writeLocalStorageOutbox(`begu_${cacheKey}`, lsNext);
+  try {
+    const existing = await getPendingStayUpdatesOutbox(uid);
+    const next = [item, ...existing.filter((x) => x.reportId !== item.reportId)];
+    await Promise.race([
+      saveCachedCollectionSnapshot(cacheKey, next),
+      new Promise<void>((resolve) => setTimeout(resolve, 600)),
+    ]);
+  } catch {
+    // localStorage outbox already persisted synchronously
+  }
 }
 
 export async function removePendingStayUpdateOutbox(
@@ -416,10 +501,19 @@ export async function removePendingStayUpdateOutbox(
 ): Promise<void> {
   if (!uid || !reportId) return;
   const cacheKey = `outbox_stay::${uid}`;
-  const existing = await getPendingStayUpdatesOutbox(uid);
-  const next = existing.filter((x) => x.reportId !== reportId);
-  await saveCachedCollectionSnapshot(cacheKey, next);
-  writeLocalStorageOutbox(`begu_${cacheKey}`, next);
+  const lsExisting = readLocalStorageOutbox<PendingStayUpdateOutboxItem>(`begu_${cacheKey}`);
+  const lsNext = lsExisting.filter((x) => x.reportId !== reportId);
+  writeLocalStorageOutbox(`begu_${cacheKey}`, lsNext);
+  try {
+    const existing = await getPendingStayUpdatesOutbox(uid);
+    const next = existing.filter((x) => x.reportId !== reportId);
+    await Promise.race([
+      saveCachedCollectionSnapshot(cacheKey, next),
+      new Promise<void>((resolve) => setTimeout(resolve, 600)),
+    ]);
+  } catch {
+    // Ignore IDB failures
+  }
 }
 
 

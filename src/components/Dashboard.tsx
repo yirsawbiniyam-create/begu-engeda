@@ -120,6 +120,8 @@ import {
   saveCachedReportPhotosBatch,
   getCachedCollectionSnapshot,
   saveCachedCollectionSnapshot,
+  getCachedDayReports,
+  saveCachedDayReports,
   getPendingReportOutbox,
   upsertPendingReportOutbox,
   removePendingReportOutbox,
@@ -160,7 +162,9 @@ import {
   getCityConfig,
   isSpecialWeredaZone,
   isWeredaRequiredForAddress,
-  canonicalizeKebeleInput
+  canonicalizeKebeleInput,
+  normalizeLocationToken,
+  normalizeKebele,
 } from '../lib/locations';
 import {
   syncServerTimeOffset,
@@ -459,6 +463,13 @@ export const Dashboard: React.FC = () => {
   const dailyStatsTotalRef = React.useRef<number | null>(null);
   const lastScopedStatsTotalRef = React.useRef<number | null>(null);
   const lastArchiveSyncTriggerHandledRef = React.useRef(0);
+  const viewedOnceIdsRef = React.useRef<Set<string>>(new Set());
+  const photoResolvedCheckedRef = React.useRef<Set<string>>(new Set());
+  const fetchedDayKeysRef = React.useRef<
+    Map<string, { statsTotalAtFetch: number | null; fetchedAt: number }>
+  >(new Map());
+  const fetchedDateRangesRef = React.useRef<Set<string>>(new Set());
+  const complianceDayFetchInFlightRef = React.useRef<Set<string>>(new Set());
   const [dailyStatsDoc, setDailyStatsDoc] = useState<{
     totalReports: number;
     dailyCounts: Record<string, number>;
@@ -475,6 +486,7 @@ export const Dashboard: React.FC = () => {
   const reportsTableTopRef = React.useRef<HTMLDivElement | null>(null);
   const folderReportsTopRef = React.useRef<HTMLDivElement | null>(null);
   const liveReportsTopRef = React.useRef<HTMLDivElement | null>(null);
+  const dailyCompliancePanelRef = React.useRef<HTMLDivElement | null>(null);
   const [wantedPersons, setWantedPersons] = useState<any[]>([]);
   const [notifications, setNotifications] = useState<any[]>([]);
   const [isSidebarOpen, setIsSidebarOpen] = useState(() =>
@@ -547,6 +559,16 @@ export const Dashboard: React.FC = () => {
   const [hotelSearchQuery, setHotelSearchQuery] = useState('');
   const [hotelDailyFilter, setHotelDailyFilter] = useState<'all' | 'not_reported' | 'reported'>('all');
   const [overviewComplianceTab, setOverviewComplianceTab] = useState<'not_reported' | 'reported'>('not_reported');
+  const [selectedComplianceDate, setSelectedComplianceDate] = useState<string>(() =>
+    getEthiopiaDayKey(getAccurateNow())
+  );
+  const [isLoadingComplianceDate, setIsLoadingComplianceDate] = useState(false);
+  const [complianceAreaFilter, setComplianceAreaFilter] = useState<{
+    area: string;
+    wereda: string;
+    kebele: string;
+  }>({ area: '', wereda: '', kebele: '' });
+  const prevComplianceTodayKeyRef = React.useRef<string>(getEthiopiaDayKey(getAccurateNow()));
   const [isEditingHotelDetails, setIsEditingHotelDetails] = useState(false);
   const [isSavingHotelDetails, setIsSavingHotelDetails] = useState(false);
   const [hotelEditFeedback, setHotelEditFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
@@ -742,6 +764,13 @@ export const Dashboard: React.FC = () => {
     }
   }, [profile]);
 
+  useEffect(() => {
+    if (!currentDayKey) return;
+    const prev = prevComplianceTodayKeyRef.current;
+    prevComplianceTodayKeyRef.current = currentDayKey;
+    setSelectedComplianceDate((curr) => (!curr || curr === prev ? currentDayKey : curr));
+  }, [currentDayKey]);
+
   const resolveReportPhoto = React.useCallback(async (report: any): Promise<string | null> => {
     if (!report) return null;
     if (isSafeImageSrc(report.idCardUrl)) return report.idCardUrl;
@@ -757,22 +786,29 @@ export const Dashboard: React.FC = () => {
       return idbPhoto;
     }
 
+    // Never re-query Firestore for reports without deferred photo or already checked once
+    if (!report._hasDeferredPhoto || photoResolvedCheckedRef.current.has(reportId)) {
+      return null;
+    }
+    if (!canRunOptionalReadSync(profile?.role)) {
+      return null;
+    }
+
+    photoResolvedCheckedRef.current.add(reportId);
     try {
       const snap = await getDoc(doc(db, 'reports', reportId));
       recordFirestoreReads(1);
       const fetchedUrl = snap.exists() ? snap.data()?.idCardUrl : null;
       if (fetchedUrl && isSafeImageSrc(fetchedUrl)) {
         reportPhotoMapRef.current.set(reportId, fetchedUrl);
-        if (fetchedUrl.startsWith('data:')) {
-          saveCachedReportPhoto(reportId, fetchedUrl);
-        }
+        void saveCachedReportPhoto(reportId, fetchedUrl);
         return fetchedUrl;
       }
     } catch {
       // Offline or unavailable
     }
     return null;
-  }, []);
+  }, [profile?.role]);
 
   const upsertLocalReportCache = React.useCallback(
     (reportId: string, patch: Record<string, any>, removedKeys?: string[]) => {
@@ -826,6 +862,10 @@ export const Dashboard: React.FC = () => {
         );
         return;
       }
+      if (isTransientWriteError(error)) {
+        markServerReadQuotaPaused(45 * 1000);
+        return;
+      }
       handleFirestoreError(error, op, path);
     },
     []
@@ -843,6 +883,7 @@ export const Dashboard: React.FC = () => {
         const pendingReports = await getPendingReportOutbox(uid);
         for (const item of [...pendingReports].reverse()) {
           if (typeof navigator !== 'undefined' && !navigator.onLine) break;
+          if (!opts?.ignorePause && isServerWriteQuotaPaused()) break;
           try {
             let payloadToWrite = item.payload;
             if (!payloadToWrite?.idCardUrl) {
@@ -870,10 +911,11 @@ export const Dashboard: React.FC = () => {
             upsertLocalReportCache(item.id, { _hasPendingWrites: false });
           } catch (err) {
             if (isQuotaExceededError(err)) {
-              markServerWriteQuotaPaused();
+              markServerWriteQuotaPaused(10 * 60 * 1000);
               break;
             }
             if (isTransientWriteError(err)) {
+              markServerWriteQuotaPaused(45 * 1000);
               break;
             }
             console.error('Outbox report flush error:', err);
@@ -896,10 +938,11 @@ export const Dashboard: React.FC = () => {
             await removePendingStayUpdateOutbox(uid, stayItem.reportId);
           } catch (err) {
             if (isQuotaExceededError(err)) {
-              markServerWriteQuotaPaused();
+              markServerWriteQuotaPaused(10 * 60 * 1000);
               break;
             }
             if (isTransientWriteError(err)) {
+              markServerWriteQuotaPaused(45 * 1000);
               break;
             }
             console.error('Outbox stay flush error:', err);
@@ -926,7 +969,7 @@ export const Dashboard: React.FC = () => {
       if (!isServerWriteQuotaPaused()) {
         void flushPendingOutbox();
       }
-    }, 5 * 60 * 1000);
+    }, 60 * 1000);
 
     return () => {
       clearTimeout(mountTimer);
@@ -1756,9 +1799,83 @@ export const Dashboard: React.FC = () => {
     handleGoBack,
   ]);
 
+  const complianceAreaOptions = React.useMemo(() => {
+    const areaMap = new Map<string, string>();
+    const weredaMap = new Map<string, string>();
+    const kebeleMap = new Map<string, string>();
+    const selectedAreaNorm = normalizeLocationToken(complianceAreaFilter.area);
+    const selectedWeredaNorm = normalizeLocationToken(complianceAreaFilter.wereda);
+
+    scopedRegisteredHotels.forEach((h) => {
+      const addr = h?.hotelAddress;
+      if (!addr) return;
+      const rawArea = String(addr.city || addr.zone || '').trim();
+      const areaNorm = normalizeLocationToken(rawArea);
+      if (rawArea && areaNorm && !areaMap.has(areaNorm)) {
+        areaMap.set(areaNorm, rawArea);
+      }
+      if (selectedAreaNorm && areaNorm !== selectedAreaNorm) return;
+
+      const rawWereda = String(addr.wereda || '').trim();
+      const weredaNorm = normalizeLocationToken(rawWereda);
+      if (rawWereda && weredaNorm && !weredaMap.has(weredaNorm)) {
+        weredaMap.set(weredaNorm, rawWereda);
+      }
+      if (selectedWeredaNorm && weredaNorm !== selectedWeredaNorm) return;
+
+      const rawKebele = String(addr.kebele || '').trim();
+      const kebeleNorm = normalizeKebele(rawKebele);
+      if (rawKebele && kebeleNorm && !kebeleMap.has(kebeleNorm)) {
+        kebeleMap.set(kebeleNorm, canonicalizeKebeleInput(rawKebele) || rawKebele);
+      }
+    });
+
+    const sortOpts = (m: Map<string, string>) =>
+      Array.from(m.entries())
+        .map(([value, label]) => ({ value, label }))
+        .sort((a, b) => a.label.localeCompare(b.label, undefined, { sensitivity: 'base' }));
+
+    return {
+      areas: sortOpts(areaMap),
+      weredas: sortOpts(weredaMap),
+      kebeles: sortOpts(kebeleMap),
+    };
+  }, [scopedRegisteredHotels, complianceAreaFilter.area, complianceAreaFilter.wereda]);
+
+  const matchesComplianceArea = React.useCallback(
+    (addr: any): boolean => {
+      if (!complianceAreaFilter.area && !complianceAreaFilter.wereda && !complianceAreaFilter.kebele) {
+        return true;
+      }
+      if (!addr) return false;
+      if (complianceAreaFilter.area) {
+        const hArea = normalizeLocationToken(addr.city || addr.zone || '');
+        if (hArea !== complianceAreaFilter.area) return false;
+      }
+      if (complianceAreaFilter.wereda) {
+        const hWereda = normalizeLocationToken(addr.wereda || '');
+        if (hWereda !== complianceAreaFilter.wereda) return false;
+      }
+      if (complianceAreaFilter.kebele) {
+        const hKebele = normalizeKebele(addr.kebele || '');
+        if (hKebele !== complianceAreaFilter.kebele) return false;
+      }
+      return true;
+    },
+    [complianceAreaFilter]
+  );
+
   const hotelCompliance = React.useMemo(() => {
     const todayDate = getAccurateNow();
     const todayKey = currentDayKey || getEthiopiaDayKey(todayDate);
+    const yesterdayKey = getEthiopiaDayKey(
+      new Date(parseEthiopiaDayKeyToNoonUtc(todayKey) - 86400000)
+    );
+    const selectedDateKey =
+      selectedComplianceDate && /^\d{4}-\d{2}-\d{2}$/.test(selectedComplianceDate) && selectedComplianceDate <= todayKey
+        ? selectedComplianceDate
+        : todayKey;
+
     const reportsByUid = new Map<string, any[]>();
     reports.forEach((r) => {
       if (!r.receptionistUid) return;
@@ -1775,9 +1892,13 @@ export const Dashboard: React.FC = () => {
 
       let todayCount = 0;
       let earliestMs = Infinity;
+      let createdDayKey = '';
       if (hotel.createdAt) {
         const createdMs = new Date(hotel.createdAt).getTime();
-        if (!Number.isNaN(createdMs)) earliestMs = Math.min(earliestMs, createdMs);
+        if (!Number.isNaN(createdMs)) {
+          earliestMs = Math.min(earliestMs, createdMs);
+          createdDayKey = getEthiopiaDayKey(new Date(createdMs));
+        }
       }
 
       const dayMap = new Map<
@@ -1843,6 +1964,11 @@ export const Dashboard: React.FC = () => {
 
       const reportedDays = dailyLog.filter((d) => d.count > 0);
       const missedDays = dailyLog.filter((d) => d.count === 0);
+      const selectedDayEntry = dayMap.get(selectedDateKey);
+      const selectedDateCount = selectedDayEntry?.count || 0;
+      const hasReportedOnSelectedDate = selectedDateCount > 0;
+      const wasRegisteredBySelectedDate =
+        !createdDayKey || createdDayKey <= selectedDateKey || hasReportedOnSelectedDate;
 
       return {
         hotel,
@@ -1851,6 +1977,10 @@ export const Dashboard: React.FC = () => {
         totalCount: hotelReports.length,
         todayCount,
         hasReportedToday: todayCount > 0,
+        selectedDateCount,
+        hasReportedOnSelectedDate,
+        wasRegisteredBySelectedDate,
+        selectedDateLastTime: selectedDayEntry?.lastSubmittedTime || '',
         lastReportAt: hotelReports[0]?.createdAt || null,
         dailyLog,
         reportedDays,
@@ -1861,10 +1991,33 @@ export const Dashboard: React.FC = () => {
     });
 
     const byUid = new Map(entries.map((e) => [e.uid, e]));
-    const reportingToday = entries.filter((e) => e.hasReportedToday);
-    const notReportedToday = entries.filter((e) => !e.hasReportedToday);
-    return { entries, byUid, reportingToday, notReportedToday, todayKey };
-  }, [scopedRegisteredHotels, reports, currentDayKey]);
+    const areaFilteredEntries = entries.filter((e) =>
+      matchesComplianceArea(e.hotel?.hotelAddress)
+    );
+    const areaFilteredHotelUidSet = new Set(areaFilteredEntries.map((e) => e.uid));
+    const reportingToday = areaFilteredEntries.filter((e) => e.hasReportedToday);
+    const notReportedToday = areaFilteredEntries.filter((e) => !e.hasReportedToday);
+    const reportingOnSelectedDate = areaFilteredEntries.filter(
+      (e) => e.hasReportedOnSelectedDate
+    );
+    const notReportedOnSelectedDate = areaFilteredEntries.filter(
+      (e) => !e.hasReportedOnSelectedDate && e.wasRegisteredBySelectedDate
+    );
+
+    return {
+      entries,
+      areaFilteredEntries,
+      areaFilteredHotelUidSet,
+      byUid,
+      reportingToday,
+      notReportedToday,
+      reportingOnSelectedDate,
+      notReportedOnSelectedDate,
+      todayKey,
+      yesterdayKey,
+      selectedDateKey,
+    };
+  }, [scopedRegisteredHotels, reports, currentDayKey, selectedComplianceDate, matchesComplianceArea]);
 
   const guestPresenceSummary = React.useMemo(() => {
     const presentReports: any[] = [];
@@ -2159,6 +2312,11 @@ export const Dashboard: React.FC = () => {
       lastAlertUidRef.current = user?.uid || null;
       isFirstLoad.current = true;
       seenReportIdsRef.current = new Set();
+      viewedOnceIdsRef.current = new Set();
+      photoResolvedCheckedRef.current = new Set();
+      fetchedDayKeysRef.current = new Map();
+      fetchedDateRangesRef.current = new Set();
+      complianceDayFetchInFlightRef.current = new Set();
       reportsMapRef.current = new Map();
       allArchiveMapRef.current = new Map();
       allArchiveLoadedRef.current = false;
@@ -3276,6 +3434,11 @@ export const Dashboard: React.FC = () => {
             seenReportIdsRef.current.add(r.id);
           }
         });
+        const deltaTodayKey = currentDayKey || getEthiopiaDayKey(getAccurateNow());
+        fetchedDayKeysRef.current.set(deltaTodayKey, {
+          statsTotalAtFetch: dailyStatsTotalRef.current,
+          fetchedAt: Date.now(),
+        });
         commitMapAndCache({ notifyNew: newlyAdded });
       } catch (err) {
         handleReadErrorSafely(err, OperationType.LIST, 'reports/delta');
@@ -3293,27 +3456,40 @@ export const Dashboard: React.FC = () => {
       if (reportFeedMode === 'today') {
         const todayKey = currentDayKey || getEthiopiaDayKey(getAccurateNow());
         const { startIso, endIso } = getEthiopiaDayUtcRange(todayKey);
-        const shouldFetchToday =
-          isExplicitForceSync || claimQueryCooldown(`regional_today_${todayKey}`, 45_000);
+        const fetchedTodayInfo = fetchedDayKeysRef.current.get(todayKey);
+        const alreadyFetchedCurrentToday =
+          Boolean(fetchedTodayInfo) &&
+          (dailyStatsTotalRef.current === null ||
+            fetchedTodayInfo?.statsTotalAtFetch === null ||
+            dailyStatsTotalRef.current <= (fetchedTodayInfo?.statsTotalAtFetch ?? 0));
 
-        // Hydrate today's view immediately from in-memory / cached reports first
-        const todayMap = new Map<string, any>();
-        const mergeTodayFromSource = (list: any[]) => {
+        // Hydrate today's reports into cumulative map without discarding already-cached past days
+        const mergeSourceIntoMaps = (list: any[]) => {
           list.forEach((r) => {
-            if (r?.id && r.createdAt && getEthiopiaDayKey(r.createdAt) === todayKey) {
-              todayMap.set(r.id, r);
+            if (r?.id) {
+              if (!reportsMapRef.current.has(r.id)) {
+                reportsMapRef.current.set(r.id, r);
+              }
+              if (!allArchiveMapRef.current.has(r.id)) {
+                allArchiveMapRef.current.set(r.id, r);
+              }
+              seenReportIdsRef.current.add(r.id);
             }
           });
         };
-        mergeTodayFromSource(Array.from(allArchiveMapRef.current.values()));
-        mergeTodayFromSource(cachedSnap?.reports || []);
-        if (todayMap.size > 0) {
-          reportsMapRef.current = new Map(todayMap);
-          const preSorted = Array.from(todayMap.values()).sort((a: any, b: any) =>
+        mergeSourceIntoMaps(Array.from(allArchiveMapRef.current.values()));
+        mergeSourceIntoMaps(cachedSnap?.reports || []);
+        if (reportsMapRef.current.size > 0) {
+          const preSorted = Array.from(reportsMapRef.current.values()).sort((a: any, b: any) =>
             compareReportsChronological(a, b, 'desc')
           );
+          reportsCountRef.current = preSorted.length;
           setReports(preSorted);
         }
+
+        const shouldFetchToday =
+          isExplicitForceSync ||
+          (!alreadyFetchedCurrentToday && claimQueryCooldown(`regional_today_${todayKey}`, 45_000));
 
         if (!shouldFetchToday) {
           setHasMoreReports(false);
@@ -3341,33 +3517,20 @@ export const Dashboard: React.FC = () => {
           if (cancelled) return;
           const rawDocs = todaySnap.docs.map((d) => ({ id: d.id, ...d.data() }));
           const lightDocs = stripAndCacheBatch(rawDocs);
-          const nextMap = new Map<string, any>();
-          reportsMapRef.current.forEach((existingVal, existingId) => {
-            if (
-              existingVal?._hasPendingWrites &&
-              existingVal.createdAt &&
-              getEthiopiaDayKey(existingVal.createdAt) === todayKey
-            ) {
-              nextMap.set(existingId, existingVal);
-            }
-          });
           lightDocs.forEach((r) => {
             if (r?.id) {
-              nextMap.set(r.id, r);
+              reportsMapRef.current.set(r.id, r);
               allArchiveMapRef.current.set(r.id, r);
               seenReportIdsRef.current.add(r.id);
             }
           });
-          reportsMapRef.current = nextMap;
+          fetchedDayKeysRef.current.set(todayKey, {
+            statsTotalAtFetch: dailyStatsTotalRef.current,
+            fetchedAt: Date.now(),
+          });
           setHasMoreReports(false);
-          oldestReportCursorRef.current = null;
           isFirstLoad.current = false;
-          const sortedToday = Array.from(nextMap.values()).sort((a: any, b: any) =>
-            compareReportsChronological(a, b, 'desc')
-          );
-          reportsCountRef.current = sortedToday.length;
-          setReports(sortedToday);
-          setNotifications(sortedToday.filter((r: any) => !r.isReadByPolice && r.isWantedMatch));
+          commitMapAndCache();
         } catch (err) {
           handleReadErrorSafely(err, OperationType.LIST, 'reports/today');
         }
@@ -3610,10 +3773,21 @@ export const Dashboard: React.FC = () => {
     }
   }, [profile?.role, isLoadingMoreReports, hasMoreReports]);
 
-  // Targeted server query when filtering by Arrival Date range (fetches only matching dates instead of reading all docs)
+  // Targeted server query when filtering by Arrival Date range (fetches once per unique range & serves from cache thereafter)
   useEffect(() => {
     if (profile?.role !== 'regional_police') return;
     if (!arrivalDateRange.from && !arrivalDateRange.to) return;
+    if (allArchiveLoadedRef.current) return;
+
+    const todayKey = currentDayKey || getEthiopiaDayKey(getAccurateNow());
+    const fromKey = arrivalDateRange.from || '';
+    const toKey = arrivalDateRange.to || fromKey;
+    const rangeKey = `${fromKey}|${toKey}`;
+    const includesToday = !toKey || toKey >= todayKey;
+    if (fetchedDateRangesRef.current.has(rangeKey) && !includesToday) {
+      return;
+    }
+
     if (!canRunOptionalReadSync(profile.role)) {
       setSparkQuotaNotice(
         'የዛሬው የነጻ 50,000 Read ገደብ ጥበቃ ላይ ስለሆነ በተጫኑት መዝገቦች ውስጥ እየፈለገ ነው።'
@@ -3637,6 +3811,7 @@ export const Dashboard: React.FC = () => {
       .then((snap) => {
         if (cancelled) return;
         recordFirestoreReads(snap.size);
+        fetchedDateRangesRef.current.add(rangeKey);
         const photoBatch: { id: string; idCardUrl: string }[] = [];
         snap.docs.forEach((d) => {
           const raw = { id: d.id, ...d.data() };
@@ -3668,7 +3843,167 @@ export const Dashboard: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [arrivalDateRange.from, arrivalDateRange.to, profile?.role]);
+  }, [arrivalDateRange.from, arrivalDateRange.to, profile?.role, currentDayKey]);
+
+  // Read-once / cache-first loader for Daily Hotel Compliance (Today, Yesterday, or any selected calendar day)
+  useEffect(() => {
+    if (!profile || profile.role !== 'regional_police') return;
+    const todayKey = currentDayKey || getEthiopiaDayKey(getAccurateNow());
+    const targetDayKey =
+      selectedComplianceDate && /^\d{4}-\d{2}-\d{2}$/.test(selectedComplianceDate) && selectedComplianceDate <= todayKey
+        ? selectedComplianceDate
+        : todayKey;
+
+    if (allArchiveLoadedRef.current) return;
+    if (complianceDayFetchInFlightRef.current.has(targetDayKey)) return;
+
+    const isPastDay = targetDayKey < todayKey;
+    const prevFetchInfo = fetchedDayKeysRef.current.get(targetDayKey);
+    if (isPastDay && prevFetchInfo) {
+      return;
+    }
+    if (!isPastDay && prevFetchInfo) {
+      if (
+        dailyStatsTotalRef.current === null ||
+        prevFetchInfo.statsTotalAtFetch === null ||
+        dailyStatsTotalRef.current <= prevFetchInfo.statsTotalAtFetch
+      ) {
+        return;
+      }
+    }
+
+    // If stats/daily already matches what we have locally for Today, skip extra Firestore query
+    if (!isPastDay && dailyStatsDoc.loaded) {
+      const expectedTodayCount = Number(dailyStatsDoc.dailyCounts?.[todayKey] || 0);
+      let localTodayCount = 0;
+      reportsMapRef.current.forEach((r) => {
+        if (r?.createdAt && getEthiopiaDayKey(r.createdAt) === todayKey) {
+          localTodayCount += 1;
+        }
+      });
+      if (localTodayCount >= expectedTodayCount) {
+        fetchedDayKeysRef.current.set(todayKey, {
+          statsTotalAtFetch: dailyStatsTotalRef.current,
+          fetchedAt: Date.now(),
+        });
+        return;
+      }
+    }
+
+    let cancelled = false;
+    const scopeKey = buildReportScopeKey(user?.uid, profile);
+
+    void (async () => {
+      if (isPastDay) {
+        const cachedDay = await getCachedDayReports(scopeKey, targetDayKey);
+        if (cancelled) return;
+        if (cachedDay && Array.isArray(cachedDay.items)) {
+          let mergedNew = false;
+          cachedDay.items.forEach((r: any) => {
+            if (r?.id && !reportsMapRef.current.has(r.id)) {
+              reportsMapRef.current.set(r.id, r);
+              allArchiveMapRef.current.set(r.id, r);
+              seenReportIdsRef.current.add(r.id);
+              mergedNew = true;
+            }
+          });
+          fetchedDayKeysRef.current.set(targetDayKey, {
+            statsTotalAtFetch: dailyStatsTotalRef.current,
+            fetchedAt: cachedDay.updatedAt || Date.now(),
+          });
+          if (mergedNew) {
+            const sortedAll = Array.from(reportsMapRef.current.values()).sort((a: any, b: any) =>
+              compareReportsChronological(a, b, 'desc')
+            );
+            reportsCountRef.current = sortedAll.length;
+            setReports(sortedAll);
+          }
+          return;
+        }
+      }
+
+      if (!canRunOptionalReadSync(profile.role)) {
+        return;
+      }
+
+      complianceDayFetchInFlightRef.current.add(targetDayKey);
+      setIsLoadingComplianceDate(true);
+      try {
+        const { startIso, endIso } = getEthiopiaDayUtcRange(targetDayKey);
+        const snap = await getDocs(
+          query(
+            collection(db, 'reports'),
+            where('createdAt', '>=', startIso),
+            where('createdAt', '<=', endIso),
+            orderBy('createdAt', 'desc'),
+            limit(250)
+          )
+        );
+        recordFirestoreReads(snap.size);
+        if (cancelled) return;
+
+        const photoBatch: { id: string; idCardUrl: string }[] = [];
+        const lightDocs: any[] = [];
+        snap.docs.forEach((d) => {
+          const raw = { id: d.id, ...d.data() };
+          const { lightReport, extractedPhoto } = stripReportForListCache(raw);
+          lightDocs.push(lightReport);
+          if (extractedPhoto && raw.id) {
+            reportPhotoMapRef.current.set(raw.id, extractedPhoto);
+            photoBatch.push({ id: raw.id, idCardUrl: extractedPhoto });
+          }
+          reportsMapRef.current.set(d.id, lightReport);
+          allArchiveMapRef.current.set(d.id, lightReport);
+          seenReportIdsRef.current.add(d.id);
+        });
+        if (photoBatch.length > 0) {
+          saveCachedReportPhotosBatch(photoBatch);
+        }
+
+        fetchedDayKeysRef.current.set(targetDayKey, {
+          statsTotalAtFetch: dailyStatsTotalRef.current,
+          fetchedAt: Date.now(),
+        });
+
+        if (isPastDay) {
+          void saveCachedDayReports(scopeKey, targetDayKey, lightDocs);
+        }
+
+        const sortedAll = Array.from(reportsMapRef.current.values()).sort((a: any, b: any) =>
+          compareReportsChronological(a, b, 'desc')
+        );
+        reportsCountRef.current = sortedAll.length;
+        setReports(sortedAll);
+        setNotifications(sortedAll.filter((r: any) => !r.isReadByPolice && r.isWantedMatch));
+        if (activeScopeKeyRef.current) {
+          const nowIso = new Date().toISOString();
+          void saveCachedReportSnapshot(activeScopeKeyRef.current, {
+            reports: sortedAll.slice(0, 1500),
+            newestCreatedAt: sortedAll[0]?.createdAt || cacheMetaRef.current.newestCreatedAt || nowIso,
+            lastStaySyncAt: cacheMetaRef.current.lastStaySyncAt || nowIso,
+            fullSyncAt: cacheMetaRef.current.fullSyncAt || Date.now(),
+          });
+        }
+      } catch (err) {
+        handleReadErrorSafely(err, OperationType.LIST, 'reports/complianceDay');
+      } finally {
+        complianceDayFetchInFlightRef.current.delete(targetDayKey);
+        if (!cancelled) setIsLoadingComplianceDate(false);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    selectedComplianceDate,
+    currentDayKey,
+    profile,
+    user?.uid,
+    dailyStatsDoc.loaded,
+    dailyStatsDoc.dailyCounts,
+    handleReadErrorSafely,
+  ]);
 
   const handleSendDirectMessage = async (recipient: MessagingContact, body: string) => {
     if (!user || !profile || !myCommUid) {
@@ -3895,16 +4230,29 @@ export const Dashboard: React.FC = () => {
         initialQuality: 0.75,
         useWebWorker: true
       };
-      const compressedFile = await imageCompression(file, options);
+      let compressedFile: Blob = file;
+      try {
+        compressedFile = await imageCompression(file, options);
+      } catch {
+        compressedFile = await imageCompression(file, { ...options, useWebWorker: false });
+      }
 
       // Convert to Base64 string for instant preview & offline fallback
       const reader = new FileReader();
-      reader.readAsDataURL(compressedFile);
       reader.onloadend = () => {
-        const base64data = reader.result as string;
-        setFormData(prev => ({ ...prev, idCardUrl: base64data }));
+        const base64data = typeof reader.result === 'string' ? reader.result : '';
+        if (base64data) {
+          setFormData(prev => ({ ...prev, idCardUrl: base64data }));
+        } else {
+          setReportFormError("ፎቶውን ማዘጋጀት አልተቻለም። እባክዎ ደግመው ይሞክሩ። / Failed to process image.");
+        }
         setIsUploading(false);
       };
+      reader.onerror = () => {
+        setReportFormError("ፎቶውን ማዘጋጀት አልተቻለም። እባክዎ ደግመው ይሞክሩ። / Failed to process image.");
+        setIsUploading(false);
+      };
+      reader.readAsDataURL(compressedFile);
     } catch (err) {
       console.error("Upload error:", err);
       setReportFormError("ፎቶውን ማዘጋጀት አልተቻለም። እባክዎ ደግመው ይሞክሩ። / Failed to process image.");
@@ -3920,39 +4268,63 @@ export const Dashboard: React.FC = () => {
       return;
     }
 
+    const cleanGuestName = String(formData.guestName || '').trim().slice(0, 100);
+    const cleanPhoneNumber = String(formData.phoneNumber || '').trim().slice(0, 30);
+    const cleanOrigin = String(formData.origin || '').trim().slice(0, 100);
+    const cleanPurpose = String(formData.purpose || '').trim().slice(0, 100);
+    const cleanNationality = String(formData.nationality || '').trim().slice(0, 100);
+    const cleanRoomNumber = String(formData.roomNumber || '').trim().slice(0, 20);
+    const cleanIdNumber = String(formData.idNumber || '').trim().slice(0, 60);
+
+    if (!cleanGuestName || !cleanPhoneNumber || !cleanOrigin || !cleanPurpose || !cleanNationality || !cleanRoomNumber) {
+      setReportFormError('እባክዎ አስፈላጊ የእንግዳ መረጃዎችን በሙሉ ይሙሉ! / Please fill in all required guest details.');
+      return;
+    }
+
     const isPoliceRecorder = profile?.role !== 'receptionist';
     const selectedHotelObj = isPoliceRecorder
       ? scopedRegisteredHotels.find((h) => (h.uid || h.id) === formData.targetHotelUid)
       : null;
 
-    const resolvedHotelName = isPoliceRecorder
-      ? (selectedHotelObj?.hotelName || formData.manualHotelName.trim() || '').slice(0, 100)
-      : (profile?.hotelName || '').slice(0, 100);
+    const resolvedHotelName = (
+      isPoliceRecorder
+        ? selectedHotelObj?.hotelName || formData.manualHotelName.trim() || ''
+        : profile?.hotelName || profile?.fullName || ''
+    )
+      .trim()
+      .slice(0, 100);
 
     if (!resolvedHotelName) {
       setReportFormError('እባክዎ አልጋ ቤቱን / ሆቴሉን ይምረጡ ወይም ስሙን ያስገቡ! / Please select or enter the hotel name.');
       return;
     }
 
-    const resolvedHotelAddress = isPoliceRecorder
-      ? (selectedHotelObj?.hotelAddress || profile?.policeJurisdiction || {
-          region: REGION_NAME,
-          locationType: 'city_admin',
-          zone: '',
-          city: 'አሶሳ ከተማ',
-          wereda: '',
-          kebele: ''
-        })
-      : profile.hotelAddress;
+    const fallbackHotelAddress = {
+      region: REGION_NAME,
+      locationType: 'city_admin',
+      zone: '',
+      city: 'አሶሳ ከተማ',
+      wereda: '',
+      kebele: '',
+    };
+    const rawHotelAddress = isPoliceRecorder
+      ? selectedHotelObj?.hotelAddress || profile?.policeJurisdiction
+      : profile?.hotelAddress;
+    const resolvedHotelAddress =
+      rawHotelAddress && typeof rawHotelAddress === 'object'
+        ? rawHotelAddress
+        : fallbackHotelAddress;
 
     const resolvedReceptionistUid = isPoliceRecorder
-      ? (selectedHotelObj ? (selectedHotelObj.uid || selectedHotelObj.id) : (user?.uid || ''))
-      : (user?.uid || '');
+      ? selectedHotelObj
+        ? selectedHotelObj.uid || selectedHotelObj.id
+        : user?.uid || ''
+      : user?.uid || '';
 
     try {
       setIsSubmittingReport(true);
       // Check for wanted match safely
-      const normalizedGuestName = String(formData.guestName || '').trim().toLowerCase();
+      const normalizedGuestName = cleanGuestName.toLowerCase();
       const isWanted = normalizedGuestName
         ? wantedPersons.some((p) =>
             String(p?.fullName || '').toLowerCase().includes(normalizedGuestName)
@@ -3967,18 +4339,18 @@ export const Dashboard: React.FC = () => {
       let finalIdCardUrl = formData.idCardUrl;
       if (finalIdCardUrl.startsWith('data:image/')) {
         reportPhotoMapRef.current.set(newReportRef.id, finalIdCardUrl);
-        saveCachedReportPhoto(newReportRef.id, finalIdCardUrl);
+        void saveCachedReportPhoto(newReportRef.id, finalIdCardUrl);
         if (canTryImmediateServerWrite) {
           try {
             const res = await fetch(finalIdCardUrl);
             const blob = await res.blob();
             const storageRef = ref(storage, `report_id_cards/${resolvedReceptionistUid}_${newReportRef.id}.jpg`);
-            const uploadTask = uploadBytes(storageRef, blob, { contentType: blob.type || 'image/jpeg' }).then((snap) =>
-              getDownloadURL(snap.ref)
-            );
+            const uploadTask = uploadBytes(storageRef, blob, { contentType: blob.type || 'image/jpeg' })
+              .then((snap) => getDownloadURL(snap.ref))
+              .catch(() => null);
             const uploadedUrl = await Promise.race([
               uploadTask,
-              new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000))
+              new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500))
             ]);
             if (uploadedUrl) {
               finalIdCardUrl = uploadedUrl;
@@ -3989,8 +4361,11 @@ export const Dashboard: React.FC = () => {
         }
       }
 
-      // Stamp exact server-calibrated UTC/Ethiopia timestamp right at report dispatch
-      const submissionTime = await getAccurateSubmissionDate();
+      // Stamp exact server-calibrated UTC/Ethiopia timestamp right at report dispatch (never stall on slow HEAD)
+      const submissionTime = await Promise.race([
+        getAccurateSubmissionDate().catch(() => getAccurateNow()),
+        new Promise<Date>((resolve) => setTimeout(() => resolve(getAccurateNow()), 600)),
+      ]);
       const checkInIso = submissionTime.toISOString();
       const reportDateKey = getEthiopiaDayKey(submissionTime);
       const plannedDays = Math.max(1, Math.min(365, Math.floor(Number(formData.stayDays) || 1)));
@@ -3999,13 +4374,13 @@ export const Dashboard: React.FC = () => {
       ).toISOString();
 
       const reportPayload = {
-        guestName: formData.guestName.trim(),
-        idNumber: formData.idNumber.trim(),
-        phoneNumber: formData.phoneNumber.trim(),
-        origin: formData.origin.trim(),
-        purpose: formData.purpose.trim(),
-        nationality: formData.nationality.trim(),
-        roomNumber: formData.roomNumber.trim(),
+        guestName: cleanGuestName,
+        idNumber: cleanIdNumber,
+        phoneNumber: cleanPhoneNumber,
+        origin: cleanOrigin,
+        purpose: cleanPurpose,
+        nationality: cleanNationality,
+        roomNumber: cleanRoomNumber,
         idCardUrl: finalIdCardUrl,
         receptionistUid: resolvedReceptionistUid,
         hotelName: resolvedHotelName,
@@ -4021,17 +4396,21 @@ export const Dashboard: React.FC = () => {
         createdAt: checkInIso
       };
 
-      // Always persist to Outbox first so submissions NEVER bounce or disappear even if daily Spark quota is exhausted
+      // Always persist to Outbox first so submissions NEVER bounce or disappear even if server/quota is unavailable
       if (user?.uid) {
-        const outboxItem: PendingReportOutboxItem = {
-          id: newReportRef.id,
-          payload: reportPayload,
-          reportDateKey,
-          scopeKey: activeScopeKeyRef.current || '',
-          createdAt: checkInIso,
-          queuedAt: Date.now(),
-        };
-        await upsertPendingReportOutbox(user.uid, outboxItem);
+        try {
+          const outboxItem: PendingReportOutboxItem = {
+            id: newReportRef.id,
+            payload: reportPayload,
+            reportDateKey,
+            scopeKey: activeScopeKeyRef.current || '',
+            createdAt: checkInIso,
+            queuedAt: Date.now(),
+          };
+          await upsertPendingReportOutbox(user.uid, outboxItem);
+        } catch {
+          // Local cache fallback still guarantees immediate registration
+        }
       }
 
       let queuedLocally = !canTryImmediateServerWrite;
@@ -4062,6 +4441,7 @@ export const Dashboard: React.FC = () => {
           clearServerWriteQuotaPause();
           if (user?.uid) {
             void removePendingReportOutbox(user.uid, newReportRef.id);
+            void flushPendingOutbox({ ignorePause: true });
           }
         } else if (outcome === 'timeout') {
           queuedLocally = true;
@@ -4075,19 +4455,19 @@ export const Dashboard: React.FC = () => {
             })
             .catch((asyncErr) => {
               if (isQuotaExceededError(asyncErr)) {
-                markServerWriteQuotaPaused();
+                markServerWriteQuotaPaused(10 * 60 * 1000);
+              } else if (isTransientWriteError(asyncErr)) {
+                markServerWriteQuotaPaused(45 * 1000);
               }
             });
-        } else if (isTransientWriteError(outcome)) {
-          if (isQuotaExceededError(outcome)) {
-            markServerWriteQuotaPaused();
-          }
-          queuedLocally = true;
         } else {
-          if (user?.uid) {
-            void removePendingReportOutbox(user.uid, newReportRef.id);
+          if (isQuotaExceededError(outcome)) {
+            markServerWriteQuotaPaused(10 * 60 * 1000);
+          } else if (isTransientWriteError(outcome)) {
+            markServerWriteQuotaPaused(45 * 1000);
           }
-          throw outcome;
+          // Even when backend reports unavailable / quota / transient issues, accept & queue locally instead of bouncing
+          queuedLocally = true;
         }
       }
 
@@ -4154,7 +4534,7 @@ export const Dashboard: React.FC = () => {
       });
     } catch (err: any) {
       console.error(err);
-      setReportFormError('ሪፖርቱን መመዝገብ አልተቻለም: ' + (err?.message || 'Permission or validation error.'));
+      setReportFormError('ሪፖርቱን ማዘጋጀት አልተቻለም። እባክዎ የእንግዳውን መረጃ አረጋግጠው እንደገና ይሞክሩ።');
     } finally {
       setIsSubmittingReport(false);
     }
@@ -4166,7 +4546,10 @@ export const Dashboard: React.FC = () => {
     try {
       setIsUpdatingStay(true);
       setStayActionFeedback(null);
-      const now = await getAccurateSubmissionDate();
+      const now = await Promise.race([
+        getAccurateSubmissionDate().catch(() => getAccurateNow()),
+        new Promise<Date>((resolve) => setTimeout(() => resolve(getAccurateNow()), 600)),
+      ]);
       const checkInMs = new Date(report.checkInAt || report.createdAt).getTime();
       const prevDays = typeof report.stayDays === 'number' && report.stayDays >= 1 ? report.stayDays : 1;
       const prevExpectedMs = report.expectedCheckOutAt
@@ -4221,16 +4604,13 @@ export const Dashboard: React.FC = () => {
               }
             })
             .catch((e) => {
-              if (isQuotaExceededError(e)) markServerWriteQuotaPaused();
+              if (isQuotaExceededError(e)) markServerWriteQuotaPaused(10 * 60 * 1000);
+              else if (isTransientWriteError(e)) markServerWriteQuotaPaused(45 * 1000);
             });
-        } else if (isTransientWriteError(res)) {
-          if (isQuotaExceededError(res)) markServerWriteQuotaPaused();
-          queuedOffline = true;
         } else {
-          if (user?.uid) {
-            void removePendingStayUpdateOutbox(user.uid, report.id);
-          }
-          throw res;
+          if (isQuotaExceededError(res)) markServerWriteQuotaPaused(10 * 60 * 1000);
+          else if (isTransientWriteError(res)) markServerWriteQuotaPaused(45 * 1000);
+          queuedOffline = true;
         }
       }
 
@@ -4267,7 +4647,10 @@ export const Dashboard: React.FC = () => {
       setIsUpdatingStay(true);
       setUpdatingStayId(report.id);
       setStayActionFeedback(null);
-      const now = await getAccurateSubmissionDate();
+      const now = await Promise.race([
+        getAccurateSubmissionDate().catch(() => getAccurateNow()),
+        new Promise<Date>((resolve) => setTimeout(() => resolve(getAccurateNow()), 600)),
+      ]);
       const nowIso = now.toISOString();
       const checkInMs = new Date(report.checkInAt || report.createdAt).getTime();
       const prevDays = typeof report.stayDays === 'number' && report.stayDays >= 1 ? report.stayDays : null;
@@ -4325,16 +4708,13 @@ export const Dashboard: React.FC = () => {
               }
             })
             .catch((e) => {
-              if (isQuotaExceededError(e)) markServerWriteQuotaPaused();
+              if (isQuotaExceededError(e)) markServerWriteQuotaPaused(10 * 60 * 1000);
+              else if (isTransientWriteError(e)) markServerWriteQuotaPaused(45 * 1000);
             });
-        } else if (isTransientWriteError(res)) {
-          if (isQuotaExceededError(res)) markServerWriteQuotaPaused();
-          queuedOffline = true;
         } else {
-          if (user?.uid) {
-            void removePendingStayUpdateOutbox(user.uid, report.id);
-          }
-          throw res;
+          if (isQuotaExceededError(res)) markServerWriteQuotaPaused(10 * 60 * 1000);
+          else if (isTransientWriteError(res)) markServerWriteQuotaPaused(45 * 1000);
+          queuedOffline = true;
         }
       }
 
@@ -4368,7 +4748,11 @@ export const Dashboard: React.FC = () => {
       setIsUpdatingStay(true);
       setUpdatingStayId(report.id);
       setStayActionFeedback(null);
-      const nowIso = (await getAccurateSubmissionDate()).toISOString();
+      const nowDate = await Promise.race([
+        getAccurateSubmissionDate().catch(() => getAccurateNow()),
+        new Promise<Date>((resolve) => setTimeout(() => resolve(getAccurateNow()), 600)),
+      ]);
+      const nowIso = nowDate.toISOString();
       if (user?.uid) {
         await upsertPendingStayUpdateOutbox(user.uid, {
           reportId: report.id,
@@ -4408,16 +4792,13 @@ export const Dashboard: React.FC = () => {
               }
             })
             .catch((e) => {
-              if (isQuotaExceededError(e)) markServerWriteQuotaPaused();
+              if (isQuotaExceededError(e)) markServerWriteQuotaPaused(10 * 60 * 1000);
+              else if (isTransientWriteError(e)) markServerWriteQuotaPaused(45 * 1000);
             });
-        } else if (isTransientWriteError(res)) {
-          if (isQuotaExceededError(res)) markServerWriteQuotaPaused();
-          queuedOffline = true;
         } else {
-          if (user?.uid) {
-            void removePendingStayUpdateOutbox(user.uid, report.id);
-          }
-          throw res;
+          if (isQuotaExceededError(res)) markServerWriteQuotaPaused(10 * 60 * 1000);
+          else if (isTransientWriteError(res)) markServerWriteQuotaPaused(45 * 1000);
+          queuedOffline = true;
         }
       }
 
@@ -4562,8 +4943,16 @@ export const Dashboard: React.FC = () => {
   };
 
   const markAsRead = async (reportId: string) => {
+    if (!reportId) return;
     setLiveAlertReports((prev) => prev.filter((r) => r.id !== reportId));
     setRealtimeToast((prev) => (prev?.report?.id === reportId ? null : prev));
+
+    // View-once / count-once guard: reopening an already-viewed report must never re-count or rewrite Firestore
+    const existing = reportsMapRef.current.get(reportId);
+    if (viewedOnceIdsRef.current.has(reportId) || existing?.isReadByPolice === true) {
+      return;
+    }
+    viewedOnceIdsRef.current.add(reportId);
     upsertLocalReportCache(reportId, { isReadByPolice: true });
     if (isServerWriteQuotaPaused()) return;
     try {
@@ -4616,29 +5005,49 @@ export const Dashboard: React.FC = () => {
       : shiftEthiopiaDays(todayDate, -6);
     const allCalendarDays = enumerateCalendarDaysDescending(overviewStartDate, todayDate, 365);
 
+    const hasComplianceAreaScope = Boolean(
+      complianceAreaFilter.area || complianceAreaFilter.wereda || complianceAreaFilter.kebele
+    );
+    const areaScopedHotels = hasComplianceAreaScope
+      ? hotelCompliance.areaFilteredEntries.map((e) => e.hotel)
+      : scopedRegisteredHotels;
+
     const dailyCollectedList = allCalendarDays.map((calDay) => {
       const group = dailyGroupsMap.get(calDay.dateKey);
-      const total = group?.total || 0;
+      let total = group?.total || 0;
       const wantedCount = group?.wantedCount || 0;
       const unreadCount = group?.unreadCount || 0;
-      const hotelsCount = group?.hotels.size || 0;
+      let hotelsCount = group?.hotels.size || 0;
       const latestTime = group?.latestTime || '—';
 
       let missedHotelsCount = 0;
       let missedHotelNames: string[] = [];
+      let reportedHotelNames: string[] = [];
       let expectedHotelsCount = 1;
 
       if (profile?.role !== 'receptionist') {
         const dayEndMs = getEthiopiaDayEndMs(calDay.dateKey);
-        const expectedHotels = scopedRegisteredHotels.filter((h) => {
+        const expectedHotels = areaScopedHotels.filter((h) => {
           if (!h.createdAt) return true;
           const ms = new Date(h.createdAt).getTime();
           return Number.isNaN(ms) || ms <= dayEndMs;
         });
         expectedHotelsCount = expectedHotels.length;
+        const reportedHotels = expectedHotels.filter((h) =>
+          group?.hotelUids.has(h.uid || h.id)
+        );
         const missedHotels = expectedHotels.filter(
           (h) => !group?.hotelUids.has(h.uid || h.id)
         );
+        if (hasComplianceAreaScope) {
+          hotelsCount = reportedHotels.length;
+          total = reportedHotels.reduce((sum, h) => {
+            const comp = hotelCompliance.byUid.get(h.uid || h.id);
+            const dayLog = comp?.dailyLog.find((d) => d.dateKey === calDay.dateKey);
+            return sum + (dayLog?.count || 0);
+          }, 0);
+        }
+        reportedHotelNames = reportedHotels.map((h) => h.hotelName || h.fullName || 'Unnamed');
         missedHotelsCount = missedHotels.length;
         missedHotelNames = missedHotels.map((h) => h.hotelName || h.fullName || 'Unnamed');
       } else {
@@ -4662,6 +5071,7 @@ export const Dashboard: React.FC = () => {
         hotelsCount,
         latestTime,
         expectedHotelsCount,
+        reportedHotelNames,
         missedHotelsCount,
         missedHotelNames,
         dayStatus,
@@ -4816,6 +5226,11 @@ export const Dashboard: React.FC = () => {
                 value={<span className="tabular-nums text-rose-700">{hotelCompliance.notReportedToday.length}</span>} 
                 icon={ShieldAlert} 
                 color="bg-rose-600" 
+                onClick={() => {
+                  setSelectedComplianceDate(hotelCompliance.todayKey);
+                  setOverviewComplianceTab('not_reported');
+                  dailyCompliancePanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                }}
               />
               {profile?.role === 'regional_police' && (
                 <StatCard 
@@ -5278,73 +5693,224 @@ export const Dashboard: React.FC = () => {
 
         {/* Daily Hotel Reporting Compliance Panel (All Police Roles) */}
         {profile?.role !== 'receptionist' && (
-          <div className="bg-white rounded-3xl border border-slate-200/90 shadow-sm overflow-hidden">
-            <div className="p-4 sm:p-6 border-b border-slate-100 flex flex-col lg:flex-row lg:items-center justify-between gap-3 bg-slate-50/70">
-              <div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <Building2 className="w-5 h-5 text-amber-600 shrink-0" />
-                  <h3 className="text-base sm:text-lg font-black text-slate-900 tracking-tight">
-                    የዕለቱ የአልጋ ቤቶች ሪፖርት ክትትል / Daily Hotel Reporting Status
-                  </h3>
-                  <span className="px-2.5 py-0.5 bg-slate-900 text-white text-xs font-bold rounded-full tabular-nums">
-                    {scopedRegisteredHotels.length} ሆቴሎች
-                  </span>
+          <div ref={dailyCompliancePanelRef} className="bg-white rounded-3xl border border-slate-200/90 shadow-sm overflow-hidden scroll-mt-4">
+            <div className="p-4 sm:p-6 border-b border-slate-100 space-y-3 bg-slate-50/70">
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Building2 className="w-5 h-5 text-amber-600 shrink-0" />
+                    <h3 className="text-base sm:text-lg font-black text-slate-900 tracking-tight">
+                      የዕለቱ የአልጋ ቤቶች ሪፖርት ክትትል / Daily Hotel Reporting Status
+                    </h3>
+                    <span className="px-2.5 py-0.5 bg-slate-900 text-white text-xs font-bold rounded-full tabular-nums">
+                      {hotelCompliance.areaFilteredEntries.length} ሆቴሎች
+                    </span>
+                    {isLoadingComplianceDate && (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-100 text-amber-800 text-[11px] font-bold">
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                        በመጫን ላይ...
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-slate-500 font-medium mt-0.5">
+                    {hotelCompliance.selectedDateKey === hotelCompliance.todayKey
+                      ? `ዛሬ (${hotelCompliance.selectedDateKey})`
+                      : hotelCompliance.selectedDateKey === hotelCompliance.yesterdayKey
+                        ? `ትናንትና (${hotelCompliance.selectedDateKey})`
+                        : `ቀን ${hotelCompliance.selectedDateKey}`}{' '}
+                    ሪፖርት የላኩና ያልላኩ አልጋ ቤቶች — ክሊክ አድርገው ፎልደራቸውን ይመልከቱ
+                  </p>
                 </div>
-                <p className="text-xs text-slate-500 font-medium mt-0.5">
-                  ዛሬ ({hotelCompliance.todayKey}) ሪፖርት የላኩና ያልላኩ በክልልዎ የተመዘገቡ አልጋ ቤቶች — ፎልደራቸውን ለመክፈት ይንኩ
-                </p>
+
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setOverviewComplianceTab('not_reported')}
+                    className={cn(
+                      'px-3 py-1.5 rounded-xl text-xs font-extrabold border transition cursor-pointer tabular-nums',
+                      overviewComplianceTab === 'not_reported'
+                        ? 'bg-rose-600 text-white border-rose-600 shadow-xs'
+                        : 'bg-rose-50 text-rose-800 border-rose-200 hover:bg-rose-100'
+                    )}
+                  >
+                    ያልላኩ ({hotelCompliance.notReportedOnSelectedDate.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setOverviewComplianceTab('reported')}
+                    className={cn(
+                      'px-3 py-1.5 rounded-xl text-xs font-extrabold border transition cursor-pointer tabular-nums',
+                      overviewComplianceTab === 'reported'
+                        ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
+                        : 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+                    )}
+                  >
+                    የላኩ ({hotelCompliance.reportingOnSelectedDate.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setHotelDailyFilter(overviewComplianceTab === 'not_reported' ? 'not_reported' : 'reported');
+                      setHotelViewMode('folders');
+                      setSelectedHotelFolder(null);
+                      setActiveTab('hotels');
+                    }}
+                    className="px-3 py-1.5 rounded-xl text-xs font-bold bg-white hover:bg-slate-100 text-slate-800 border border-slate-200 transition cursor-pointer"
+                  >
+                    ፎልደሮችን ክፈት / Folders →
+                  </button>
+                </div>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => setOverviewComplianceTab('not_reported')}
-                  className={cn(
-                    'px-3 py-1.5 rounded-xl text-xs font-extrabold border transition cursor-pointer tabular-nums',
-                    overviewComplianceTab === 'not_reported'
-                      ? 'bg-rose-600 text-white border-rose-600 shadow-xs'
-                      : 'bg-rose-50 text-rose-800 border-rose-200 hover:bg-rose-100'
-                  )}
-                >
-                  ዛሬ ሪፖርት ያልላኩ ({hotelCompliance.notReportedToday.length})
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setOverviewComplianceTab('reported')}
-                  className={cn(
-                    'px-3 py-1.5 rounded-xl text-xs font-extrabold border transition cursor-pointer tabular-nums',
-                    overviewComplianceTab === 'reported'
-                      ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
-                      : 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
-                  )}
-                >
-                  ዛሬ ሪፖርት የላኩ ({hotelCompliance.reportingToday.length})
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setHotelDailyFilter(overviewComplianceTab === 'not_reported' ? 'not_reported' : 'reported');
-                    setHotelViewMode('folders');
-                    setSelectedHotelFolder(null);
-                    setActiveTab('hotels');
-                  }}
-                  className="px-3 py-1.5 rounded-xl text-xs font-bold bg-white hover:bg-slate-100 text-slate-800 border border-slate-200 transition cursor-pointer"
-                >
-                  ፎልደሮችን ክፈት / Folders →
-                </button>
+              {/* Date Selector (Today / Yesterday / Any Date) + Jurisdiction/Area Filter */}
+              <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-2.5 pt-2 border-t border-slate-200/70">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] font-bold text-slate-600 mr-1">ቀን / Date:</span>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedComplianceDate(hotelCompliance.todayKey)}
+                    className={cn(
+                      'px-2.5 py-1.5 rounded-xl text-xs font-bold border transition cursor-pointer',
+                      hotelCompliance.selectedDateKey === hotelCompliance.todayKey
+                        ? 'bg-amber-600 text-white border-amber-600 shadow-2xs'
+                        : 'bg-white text-slate-700 border-slate-200 hover:bg-amber-50'
+                    )}
+                  >
+                    ዛሬ / Today
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedComplianceDate(hotelCompliance.yesterdayKey)}
+                    className={cn(
+                      'px-2.5 py-1.5 rounded-xl text-xs font-bold border transition cursor-pointer',
+                      hotelCompliance.selectedDateKey === hotelCompliance.yesterdayKey
+                        ? 'bg-amber-600 text-white border-amber-600 shadow-2xs'
+                        : 'bg-white text-slate-700 border-slate-200 hover:bg-amber-50'
+                    )}
+                  >
+                    ትናንትና / Yesterday
+                  </button>
+                  <div className="inline-flex items-center gap-1 bg-white border border-slate-200 rounded-xl px-2 py-1">
+                    <Calendar className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                    <input
+                      type="date"
+                      max={hotelCompliance.todayKey}
+                      value={hotelCompliance.selectedDateKey}
+                      onChange={(e) => {
+                        if (e.target.value) {
+                          setSelectedComplianceDate(e.target.value);
+                        }
+                      }}
+                      aria-label="በየቀኑ ቀን ይምረጡ"
+                      className="text-xs font-bold text-slate-800 bg-transparent outline-none cursor-pointer tabular-nums"
+                    />
+                  </div>
+                </div>
+
+                {complianceAreaOptions.areas.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <MapPin className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                    <select
+                      value={complianceAreaFilter.area}
+                      onChange={(e) =>
+                        setComplianceAreaFilter({
+                          area: e.target.value,
+                          wereda: '',
+                          kebele: '',
+                        })
+                      }
+                      aria-label="ክልል / ከተማ / ዞን ማጣሪያ"
+                      className="px-2.5 py-1.5 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 outline-none focus:ring-2 focus:ring-amber-500 cursor-pointer"
+                    >
+                      <option value="">
+                        {profile?.role === 'regional_police'
+                          ? 'ሁሉም ክልል / All Region'
+                          : 'ሁሉም አድራሻ / All Area'}
+                      </option>
+                      {complianceAreaOptions.areas.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+
+                    {complianceAreaOptions.weredas.length > 0 && (
+                      <select
+                        value={complianceAreaFilter.wereda}
+                        onChange={(e) =>
+                          setComplianceAreaFilter((prev) => ({
+                            ...prev,
+                            wereda: e.target.value,
+                            kebele: '',
+                          }))
+                        }
+                        aria-label="ወረዳ ማጣሪያ"
+                        className="px-2.5 py-1.5 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 outline-none focus:ring-2 focus:ring-amber-500 cursor-pointer"
+                      >
+                        <option value="">ሁሉም ወረዳ / All Weredas</option>
+                        {complianceAreaOptions.weredas.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+
+                    {complianceAreaOptions.kebeles.length > 0 && (
+                      <select
+                        value={complianceAreaFilter.kebele}
+                        onChange={(e) =>
+                          setComplianceAreaFilter((prev) => ({
+                            ...prev,
+                            kebele: e.target.value,
+                          }))
+                        }
+                        aria-label="ቀበሌ ማጣሪያ"
+                        className="px-2.5 py-1.5 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 outline-none focus:ring-2 focus:ring-amber-500 cursor-pointer"
+                      >
+                        <option value="">ሁሉም ቀበሌ / All Kebeles</option>
+                        {complianceAreaOptions.kebeles.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+
+                    {(complianceAreaFilter.area ||
+                      complianceAreaFilter.wereda ||
+                      complianceAreaFilter.kebele) && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setComplianceAreaFilter({ area: '', wereda: '', kebele: '' })
+                        }
+                        className="px-2 py-1.5 rounded-xl text-[11px] font-bold bg-slate-200 hover:bg-slate-300 text-slate-800 transition cursor-pointer"
+                      >
+                        አጽዳ / Reset
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
 
             {(() => {
               const activeList =
                 overviewComplianceTab === 'not_reported'
-                  ? hotelCompliance.notReportedToday
-                  : hotelCompliance.reportingToday;
+                  ? hotelCompliance.notReportedOnSelectedDate
+                  : hotelCompliance.reportingOnSelectedDate;
+              const selectedDayDisplay =
+                hotelCompliance.selectedDateKey === hotelCompliance.todayKey
+                  ? 'ዛሬ'
+                  : hotelCompliance.selectedDateKey === hotelCompliance.yesterdayKey
+                    ? 'ትናንትና'
+                    : hotelCompliance.selectedDateKey;
 
-              if (scopedRegisteredHotels.length === 0) {
+              if (hotelCompliance.areaFilteredEntries.length === 0) {
                 return (
                   <div className="p-8 text-center text-xs text-slate-400 font-medium">
-                    በዚህ አድራሻ ውስጥ የተመዘገበ አልጋ ቤት የለም / No registered hotels in your jurisdiction yet.
+                    በዚህ አድራሻ ውስጥ የተመዘገበ አልጋ ቤት የለም / No registered hotels in your selected area.
                   </div>
                 );
               }
@@ -5353,19 +5919,23 @@ export const Dashboard: React.FC = () => {
                 return (
                   <div className="p-6 text-center text-xs font-semibold text-emerald-700 bg-emerald-50/40">
                     {overviewComplianceTab === 'not_reported'
-                      ? 'ሁሉም የተመዘገቡ አልጋ ቤቶች ዛሬ ሪፖርት ልከዋል! / All registered hotels have reported today.'
-                      : 'ዛሬ እስካሁን ሪፖርት የላከ አልጋ ቤት የለም / No hotel has submitted a report today yet.'}
+                      ? `${selectedDayDisplay} (${hotelCompliance.selectedDateKey}) ሁሉም የተመዘገቡ አልጋ ቤቶች ሪፖርት ልከዋል! / All registered hotels reported.`
+                      : `${selectedDayDisplay} (${hotelCompliance.selectedDateKey}) ሪፖርት የላከ አልጋ ቤት የለም / No hotel submitted a report on this day.`}
                   </div>
                 );
               }
 
               return (
-                <div className="p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 max-h-[340px] overflow-y-auto custom-scrollbar">
+                <div className="p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 max-h-[360px] overflow-y-auto custom-scrollbar">
                   {activeList.map((entry) => {
                     const openFolder = () => {
                       setSelectedHotelFolder(entry.hotel);
-                      setSelectedFolderDayFilter('all');
-                      setFolderDailyStatusFilter('all');
+                      setSelectedFolderDayFilter(
+                        entry.hasReportedOnSelectedDate ? hotelCompliance.selectedDateKey : 'all'
+                      );
+                      setFolderDailyStatusFilter(
+                        entry.hasReportedOnSelectedDate ? 'all' : 'missed'
+                      );
                       setShowAllFolderDays(false);
                       setActiveTab('hotels');
                     };
@@ -5385,7 +5955,7 @@ export const Dashboard: React.FC = () => {
                         }}
                         className={cn(
                           'text-left p-3.5 rounded-2xl border transition flex items-start justify-between gap-2.5 cursor-pointer group outline-none focus:ring-2 focus:ring-amber-500/40',
-                          entry.hasReportedToday
+                          entry.hasReportedOnSelectedDate
                             ? 'bg-emerald-50/40 border-emerald-200 hover:border-emerald-400 hover:bg-emerald-50/80'
                             : 'bg-rose-50/60 border-rose-200 hover:border-rose-400 hover:bg-rose-50'
                         )}
@@ -5394,7 +5964,7 @@ export const Dashboard: React.FC = () => {
                           <div
                             className={cn(
                               'w-9 h-9 rounded-xl flex items-center justify-center shrink-0',
-                              entry.hasReportedToday
+                              entry.hasReportedOnSelectedDate
                                 ? 'bg-emerald-100 text-emerald-700'
                                 : 'bg-rose-100 text-rose-700'
                             )}
@@ -5461,14 +6031,14 @@ export const Dashboard: React.FC = () => {
                         <span
                           className={cn(
                             'px-2 py-1 rounded-lg text-[10px] font-extrabold whitespace-nowrap shrink-0 tabular-nums',
-                            entry.hasReportedToday
+                            entry.hasReportedOnSelectedDate
                               ? 'bg-emerald-600 text-white'
                               : 'bg-rose-600 text-white'
                           )}
                         >
-                          {entry.hasReportedToday
-                            ? `ዛሬ ${entry.todayCount} ሪፖርት`
-                            : 'ሪፖርት ያልላከ'}
+                          {entry.hasReportedOnSelectedDate
+                            ? `የላከ (${entry.selectedDateCount})`
+                            : 'ያልላከ'}
                         </span>
                       </div>
                     );
@@ -5490,10 +6060,42 @@ export const Dashboard: React.FC = () => {
                 </h3>
               </div>
               <p className="text-xs text-slate-500 font-medium mt-0.5">
-                በየቀኑ (ዛሬንና የሚቀጥሉትን ቀናት ጨምሮ) ሪፖርት የተላከበትና ያልተላከበት ቀን በግልጽ ይታያል — ቀኑን በመንካት ዝርዝሩን ይመልከቱ
+                በየቀኑ (ዛሬን፣ ትናንትናንና ቀደም ያሉትን ጨምሮ) ሪፖርት የተላከበትና ያልተላከበት ቀን ይታያል — ቀኑን ክሊክ በማድረግ የላኩትንና ያልላኩትን ይመልከቱ
               </p>
             </div>
             <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedComplianceDate(hotelCompliance.todayKey);
+                  setSelectedDashboardDay(hotelCompliance.todayKey);
+                  setShowAllLiveRows(false);
+                }}
+                className={cn(
+                  'px-3 py-1.5 rounded-xl text-xs font-extrabold border transition cursor-pointer',
+                  activeDayKey === hotelCompliance.todayKey
+                    ? 'bg-amber-600 text-white border-amber-600'
+                    : 'bg-white text-slate-700 border-slate-200 hover:bg-amber-50'
+                )}
+              >
+                ዛሬ / Today
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedComplianceDate(hotelCompliance.yesterdayKey);
+                  setSelectedDashboardDay(hotelCompliance.yesterdayKey);
+                  setShowAllLiveRows(false);
+                }}
+                className={cn(
+                  'px-3 py-1.5 rounded-xl text-xs font-extrabold border transition cursor-pointer',
+                  activeDayKey === hotelCompliance.yesterdayKey
+                    ? 'bg-amber-600 text-white border-amber-600'
+                    : 'bg-white text-slate-700 border-slate-200 hover:bg-amber-50'
+                )}
+              >
+                ትናንትና / Yesterday
+              </button>
               <button
                 type="button"
                 onClick={() => {
@@ -5572,6 +6174,9 @@ export const Dashboard: React.FC = () => {
                       key={day.dateKey}
                       type="button"
                       onClick={() => {
+                        if (!isSelected) {
+                          setSelectedComplianceDate(day.dateKey);
+                        }
                         setSelectedDashboardDay(isSelected ? 'all' : day.dateKey);
                         setShowAllLiveRows(false);
                       }}
@@ -5658,6 +6263,9 @@ export const Dashboard: React.FC = () => {
                         <tr
                           key={day.dateKey}
                           onClick={() => {
+                            if (!isSelected) {
+                              setSelectedComplianceDate(day.dateKey);
+                            }
                             setSelectedDashboardDay(isSelected ? 'all' : day.dateKey);
                             setShowAllLiveRows(false);
                           }}
@@ -7470,9 +8078,12 @@ export const Dashboard: React.FC = () => {
 
     const searchLower = hotelSearchQuery.trim().toLowerCase();
     const filteredHotels = scopedRegisteredHotels.filter((h) => {
+      if (!matchesComplianceArea(h.hotelAddress)) return false;
       const comp = hotelCompliance.byUid.get(h.uid || h.id);
-      if (hotelDailyFilter === 'not_reported' && comp?.hasReportedToday) return false;
-      if (hotelDailyFilter === 'reported' && !comp?.hasReportedToday) return false;
+      if (hotelDailyFilter === 'not_reported' && (comp?.hasReportedOnSelectedDate || !comp?.wasRegisteredBySelectedDate)) {
+        return false;
+      }
+      if (hotelDailyFilter === 'reported' && !comp?.hasReportedOnSelectedDate) return false;
       if (!searchLower) return true;
       const haystack = [
         h.hotelName,
@@ -7487,6 +8098,13 @@ export const Dashboard: React.FC = () => {
         .toLowerCase();
       return haystack.includes(searchLower);
     });
+
+    const selectedDayLabelShort =
+      hotelCompliance.selectedDateKey === hotelCompliance.todayKey
+        ? 'ዛሬ'
+        : hotelCompliance.selectedDateKey === hotelCompliance.yesterdayKey
+          ? 'ትናንትና'
+          : hotelCompliance.selectedDateKey;
 
     // Group filtered hotels by Zone/City -> Sub-area for Folder View
     const groupedHotels: Record<string, Record<string, any[]>> = {};
@@ -7508,8 +8126,8 @@ export const Dashboard: React.FC = () => {
             </h3>
             <p className="text-xs text-slate-500 font-normal mt-0.5">
               {isRegionalAdmin
-                ? 'ሁሉም የተመዘገቡ ሆቴሎች፣ የዕለቱ ሪፖርት ሁኔታና የይለፍ መረጃዎቻቸው ይታያሉ'
-                : 'በስራ ክልልዎ ውስጥ የተመዘገቡ አልጋ ቤቶች፣ ዕለታዊ ሪፖርቶቻቸውና ዛሬ ሪፖርት ያልላኩ ሆቴሎች ይታያሉ'}
+                ? 'ሁሉም የተመዘገቡ ሆቴሎች፣ የዕለቱ (ዛሬ / ትናንትና / በየቀኑ) ሪፖርት የላኩና ያልላኩ በግልጽ ይታያሉ'
+                : 'በስራ ክልልዎ ውስጥ የተመዘገቡ አልጋ ቤቶች፣ ሪፖርት የላኩና ያልላኩ በቀን ይለያሉ'}
             </p>
           </div>
 
@@ -7541,8 +8159,8 @@ export const Dashboard: React.FC = () => {
           </div>
         </div>
 
-        {/* High-Visibility Alert for Non-Reporting Hotels Today */}
-        {hotelCompliance.notReportedToday.length > 0 && (
+        {/* High-Visibility Alert for Non-Reporting Hotels on Selected Date */}
+        {hotelCompliance.notReportedOnSelectedDate.length > 0 && (
           <div className="p-3.5 rounded-2xl bg-rose-50 border border-rose-300 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 shadow-2xs">
             <div className="flex items-center gap-2.5 min-w-0">
               <div className="w-9 h-9 rounded-xl bg-rose-600 text-white flex items-center justify-center shrink-0">
@@ -7550,15 +8168,15 @@ export const Dashboard: React.FC = () => {
               </div>
               <div className="min-w-0">
                 <p className="text-xs font-extrabold text-rose-900">
-                  ዛሬ ({hotelCompliance.todayKey}) ሪፖርት ያልላኩ {hotelCompliance.notReportedToday.length} አልጋ ቤቶች አሉ!
+                  {selectedDayLabelShort} ({hotelCompliance.selectedDateKey}) ሪፖርት ያልላኩ {hotelCompliance.notReportedOnSelectedDate.length} አልጋ ቤቶች አሉ!
                 </p>
                 <p className="text-[11px] text-rose-700 truncate">
-                  {hotelCompliance.notReportedToday
+                  {hotelCompliance.notReportedOnSelectedDate
                     .slice(0, 4)
                     .map((e) => e.hotel.hotelName || e.hotel.fullName)
                     .join('፣ ')}
-                  {hotelCompliance.notReportedToday.length > 4
-                    ? ` እና ${hotelCompliance.notReportedToday.length - 4} ሌሎች`
+                  {hotelCompliance.notReportedOnSelectedDate.length > 4
+                    ? ` እና ${hotelCompliance.notReportedOnSelectedDate.length - 4} ሌሎች`
                     : ''}
                 </p>
               </div>
@@ -7572,78 +8190,217 @@ export const Dashboard: React.FC = () => {
             >
               {hotelDailyFilter === 'not_reported'
                 ? 'ሁሉንም አሳይ / Show All'
-                : `ያልላኩትን ብቻ አሳይ (${hotelCompliance.notReportedToday.length})`}
+                : `ያልላኩትን ብቻ አሳይ (${hotelCompliance.notReportedOnSelectedDate.length})`}
             </button>
           </div>
         )}
 
-        {/* Search & Daily Reporting Filter */}
-        <div className="bg-white p-3.5 rounded-2xl border border-slate-200/90 shadow-xs flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3">
-          <div className="relative flex-1">
-            <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
-            <input
-              type="text"
-              placeholder={
-                isRegionalAdmin
-                  ? 'የሆቴል ስም፣ ኃላፊ፣ ስልክ፣ ዩዘርኔም ወይም አድራሻ ፈልግ...'
-                  : 'የሆቴል ስም፣ ኃላፊ፣ ስልክ ወይም አድራሻ ፈልግ...'
-              }
-              value={hotelSearchQuery}
-              onChange={(e) => setHotelSearchQuery(e.target.value)}
-              className="w-full pl-9 pr-8 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs outline-none focus:ring-2 focus:ring-amber-500 focus:bg-white transition"
-            />
-            {hotelSearchQuery && (
+        {/* Date Picker (Today / Yesterday / Daily) + Area Filter + Search & Status Filter */}
+        <div className="bg-white p-3.5 rounded-2xl border border-slate-200/90 shadow-xs space-y-3">
+          <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-2.5 pb-2.5 border-b border-slate-100">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] font-bold text-slate-600 mr-1">ቀን / Date:</span>
               <button
-                onClick={() => setHotelSearchQuery('')}
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                type="button"
+                onClick={() => setSelectedComplianceDate(hotelCompliance.todayKey)}
+                className={cn(
+                  'px-2.5 py-1.5 rounded-xl text-xs font-bold border transition cursor-pointer',
+                  hotelCompliance.selectedDateKey === hotelCompliance.todayKey
+                    ? 'bg-amber-600 text-white border-amber-600 shadow-2xs'
+                    : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-amber-50'
+                )}
               >
-                <X className="w-4 h-4" />
+                ዛሬ / Today
               </button>
+              <button
+                type="button"
+                onClick={() => setSelectedComplianceDate(hotelCompliance.yesterdayKey)}
+                className={cn(
+                  'px-2.5 py-1.5 rounded-xl text-xs font-bold border transition cursor-pointer',
+                  hotelCompliance.selectedDateKey === hotelCompliance.yesterdayKey
+                    ? 'bg-amber-600 text-white border-amber-600 shadow-2xs'
+                    : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-amber-50'
+                )}
+              >
+                ትናንትና / Yesterday
+              </button>
+              <div className="inline-flex items-center gap-1 bg-slate-50 border border-slate-200 rounded-xl px-2 py-1">
+                <Calendar className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                <input
+                  type="date"
+                  max={hotelCompliance.todayKey}
+                  value={hotelCompliance.selectedDateKey}
+                  onChange={(e) => {
+                    if (e.target.value) {
+                      setSelectedComplianceDate(e.target.value);
+                    }
+                  }}
+                  aria-label="በየቀኑ ቀን ይምረጡ"
+                  className="text-xs font-bold text-slate-800 bg-transparent outline-none cursor-pointer tabular-nums"
+                />
+              </div>
+              {isLoadingComplianceDate && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 text-amber-800 text-[11px] font-bold">
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                  በመጫን ላይ...
+                </span>
+              )}
+            </div>
+
+            {complianceAreaOptions.areas.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <MapPin className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                <select
+                  value={complianceAreaFilter.area}
+                  onChange={(e) =>
+                    setComplianceAreaFilter({
+                      area: e.target.value,
+                      wereda: '',
+                      kebele: '',
+                    })
+                  }
+                  aria-label="ክልል / ከተማ / ዞን ማጣሪያ"
+                  className="px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 outline-none focus:ring-2 focus:ring-amber-500 cursor-pointer"
+                >
+                  <option value="">
+                    {profile?.role === 'regional_police'
+                      ? 'ሁሉም ክልል / All Region'
+                      : 'ሁሉም አድራሻ / All Area'}
+                  </option>
+                  {complianceAreaOptions.areas.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+
+                {complianceAreaOptions.weredas.length > 0 && (
+                  <select
+                    value={complianceAreaFilter.wereda}
+                    onChange={(e) =>
+                      setComplianceAreaFilter((prev) => ({
+                        ...prev,
+                        wereda: e.target.value,
+                        kebele: '',
+                      }))
+                    }
+                    aria-label="ወረዳ ማጣሪያ"
+                    className="px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 outline-none focus:ring-2 focus:ring-amber-500 cursor-pointer"
+                  >
+                    <option value="">ሁሉም ወረዳ / All Weredas</option>
+                    {complianceAreaOptions.weredas.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                )}
+
+                {complianceAreaOptions.kebeles.length > 0 && (
+                  <select
+                    value={complianceAreaFilter.kebele}
+                    onChange={(e) =>
+                      setComplianceAreaFilter((prev) => ({
+                        ...prev,
+                        kebele: e.target.value,
+                      }))
+                    }
+                    aria-label="ቀበሌ ማጣሪያ"
+                    className="px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 outline-none focus:ring-2 focus:ring-amber-500 cursor-pointer"
+                  >
+                    <option value="">ሁሉም ቀበሌ / All Kebeles</option>
+                    {complianceAreaOptions.kebeles.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                )}
+
+                {(complianceAreaFilter.area ||
+                  complianceAreaFilter.wereda ||
+                  complianceAreaFilter.kebele) && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setComplianceAreaFilter({ area: '', wereda: '', kebele: '' })
+                    }
+                    className="px-2 py-1.5 rounded-xl text-[11px] font-bold bg-slate-200 hover:bg-slate-300 text-slate-800 transition cursor-pointer"
+                  >
+                    አጽዳ
+                  </button>
+                )}
+              </div>
             )}
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 justify-between lg:justify-end">
-            <div className="inline-flex items-center p-1 bg-slate-100 rounded-xl">
-              <button
-                type="button"
-                onClick={() => setHotelDailyFilter('all')}
-                className={cn(
-                  'px-2.5 py-1 rounded-lg text-[11px] font-semibold transition cursor-pointer tabular-nums',
-                  hotelDailyFilter === 'all'
-                    ? 'bg-white text-slate-900 shadow-2xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                )}
-              >
-                ሁሉም ({scopedRegisteredHotels.length})
-              </button>
-              <button
-                type="button"
-                onClick={() => setHotelDailyFilter('not_reported')}
-                className={cn(
-                  'px-2.5 py-1 rounded-lg text-[11px] font-bold transition cursor-pointer tabular-nums',
-                  hotelDailyFilter === 'not_reported'
-                    ? 'bg-rose-600 text-white shadow-2xs'
-                    : 'text-rose-700 hover:bg-rose-50'
-                )}
-              >
-                ያልላኩ ({hotelCompliance.notReportedToday.length})
-              </button>
-              <button
-                type="button"
-                onClick={() => setHotelDailyFilter('reported')}
-                className={cn(
-                  'px-2.5 py-1 rounded-lg text-[11px] font-bold transition cursor-pointer tabular-nums',
-                  hotelDailyFilter === 'reported'
-                    ? 'bg-emerald-600 text-white shadow-2xs'
-                    : 'text-emerald-700 hover:bg-emerald-50'
-                )}
-              >
-                ዛሬ የላኩ ({hotelCompliance.reportingToday.length})
-              </button>
+          <div className="flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3">
+            <div className="relative flex-1">
+              <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+              <input
+                type="text"
+                placeholder={
+                  isRegionalAdmin
+                    ? 'የሆቴል ስም፣ ኃላፊ፣ ስልክ፣ ዩዘርኔም ወይም አድራሻ ፈልግ...'
+                    : 'የሆቴል ስም፣ ኃላፊ፣ ስልክ ወይም አድራሻ ፈልግ...'
+                }
+                value={hotelSearchQuery}
+                onChange={(e) => setHotelSearchQuery(e.target.value)}
+                className="w-full pl-9 pr-8 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs outline-none focus:ring-2 focus:ring-amber-500 focus:bg-white transition"
+              />
+              {hotelSearchQuery && (
+                <button
+                  onClick={() => setHotelSearchQuery('')}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
             </div>
-            <span className="px-2.5 py-1 bg-amber-50 border border-amber-200 text-amber-900 rounded-lg text-[11px] font-semibold tabular-nums">
-              {filteredHotels.length} ሆቴሎች
-            </span>
+
+            <div className="flex flex-wrap items-center gap-2 justify-between lg:justify-end">
+              <div className="inline-flex items-center p-1 bg-slate-100 rounded-xl">
+                <button
+                  type="button"
+                  onClick={() => setHotelDailyFilter('all')}
+                  className={cn(
+                    'px-2.5 py-1 rounded-lg text-[11px] font-semibold transition cursor-pointer tabular-nums',
+                    hotelDailyFilter === 'all'
+                      ? 'bg-white text-slate-900 shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  )}
+                >
+                  ሁሉም ({hotelCompliance.areaFilteredEntries.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setHotelDailyFilter('not_reported')}
+                  className={cn(
+                    'px-2.5 py-1 rounded-lg text-[11px] font-bold transition cursor-pointer tabular-nums',
+                    hotelDailyFilter === 'not_reported'
+                      ? 'bg-rose-600 text-white shadow-2xs'
+                      : 'text-rose-700 hover:bg-rose-50'
+                  )}
+                >
+                  ያልላኩ ({hotelCompliance.notReportedOnSelectedDate.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setHotelDailyFilter('reported')}
+                  className={cn(
+                    'px-2.5 py-1 rounded-lg text-[11px] font-bold transition cursor-pointer tabular-nums',
+                    hotelDailyFilter === 'reported'
+                      ? 'bg-emerald-600 text-white shadow-2xs'
+                      : 'text-emerald-700 hover:bg-emerald-50'
+                  )}
+                >
+                  የላኩ ({hotelCompliance.reportingOnSelectedDate.length})
+                </button>
+              </div>
+              <span className="px-2.5 py-1 bg-amber-50 border border-amber-200 text-amber-900 rounded-lg text-[11px] font-semibold tabular-nums">
+                {filteredHotels.length} ሆቴሎች
+              </span>
+            </div>
           </div>
         </div>
 
@@ -7664,7 +8421,9 @@ export const Dashboard: React.FC = () => {
                       <th className="px-3 py-2.5">የሆቴሉ ስም / Hotel Name (A–Z)</th>
                       <th className="px-3 py-2.5">ኃላፊና ስልክ / Manager</th>
                       <th className="px-3 py-2.5">አድራሻ / Address</th>
-                      <th className="px-3 py-2.5 whitespace-nowrap">የዛሬ ሪፖርት / Today</th>
+                      <th className="px-3 py-2.5 whitespace-nowrap">
+                        {selectedDayLabelShort} ሪፖርት / Status
+                      </th>
                       {isRegionalAdmin && (
                         <>
                           <th className="px-3 py-2.5">ዩዘርኔም እና ኢሜል / Login ID</th>
@@ -7679,8 +8438,8 @@ export const Dashboard: React.FC = () => {
                       const hotelId = hotel.uid || hotel.id;
                       const comp = hotelCompliance.byUid.get(hotelId);
                       const folderCount = comp?.totalCount || 0;
-                      const todayCount = comp?.todayCount || 0;
-                      const hasReportedToday = todayCount > 0;
+                      const selectedCount = comp?.selectedDateCount || 0;
+                      const hasReportedSelected = selectedCount > 0;
                       const pw = isRegionalAdmin ? (hotel.password || hotel.initialPassword || '') : '';
                       const isPwShown = !!showClearPasswordMap[hotelId];
 
@@ -7689,13 +8448,15 @@ export const Dashboard: React.FC = () => {
                           key={hotel.id}
                           onClick={() => {
                             setSelectedHotelFolder(hotel);
-                            setSelectedFolderDayFilter('all');
-                            setFolderDailyStatusFilter('all');
+                            setSelectedFolderDayFilter(
+                              hasReportedSelected ? hotelCompliance.selectedDateKey : 'all'
+                            );
+                            setFolderDailyStatusFilter(hasReportedSelected ? 'all' : 'missed');
                             setShowAllFolderDays(false);
                           }}
                           className={cn(
                             'transition-colors cursor-pointer',
-                            !hasReportedToday ? 'bg-rose-50/35 hover:bg-rose-50/70' : 'hover:bg-amber-50/40'
+                            !hasReportedSelected ? 'bg-rose-50/35 hover:bg-rose-50/70' : 'hover:bg-amber-50/40'
                           )}
                         >
                           <td className="px-3 py-2.5 text-slate-400 tabular-nums">{index + 1}</td>
@@ -7704,7 +8465,7 @@ export const Dashboard: React.FC = () => {
                               <div
                                 className={cn(
                                   'w-7 h-7 rounded-lg flex items-center justify-center shrink-0',
-                                  hasReportedToday ? 'bg-emerald-100 text-emerald-700' : 'bg-rose-100 text-rose-700'
+                                  hasReportedSelected ? 'bg-emerald-100 text-emerald-700' : 'bg-rose-100 text-rose-700'
                                 )}
                               >
                                 <Hotel className="w-3.5 h-3.5" />
@@ -7757,13 +8518,13 @@ export const Dashboard: React.FC = () => {
                           </td>
                           <td className="px-3 py-2.5 whitespace-nowrap">
                             <div className="space-y-0.5">
-                              {hasReportedToday ? (
+                              {hasReportedSelected ? (
                                 <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-800 text-[11px] font-bold tabular-nums">
-                                  ዛሬ {todayCount} ልኳል
+                                  የላከ ({selectedCount})
                                 </span>
                               ) : (
                                 <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-rose-100 border border-rose-300 text-rose-800 text-[11px] font-extrabold">
-                                  ዛሬ ያልላከ
+                                  ያልላከ
                                 </span>
                               )}
                               <div className="text-[10px] text-slate-600 tabular-nums">
@@ -7828,8 +8589,10 @@ export const Dashboard: React.FC = () => {
                                 type="button"
                                 onClick={() => {
                                   setSelectedHotelFolder(hotel);
-                                  setSelectedFolderDayFilter('all');
-                                  setFolderDailyStatusFilter('all');
+                                  setSelectedFolderDayFilter(
+                                    hasReportedSelected ? hotelCompliance.selectedDateKey : 'all'
+                                  );
+                                  setFolderDailyStatusFilter(hasReportedSelected ? 'all' : 'missed');
                                   setShowAllFolderDays(false);
                                 }}
                                 className="inline-flex items-center px-2.5 py-1 rounded-lg bg-slate-900 text-white hover:bg-slate-800 text-[11px] font-semibold transition cursor-pointer"
@@ -7880,20 +8643,22 @@ export const Dashboard: React.FC = () => {
                           const hotelId = hotel.uid || hotel.id;
                           const comp = hotelCompliance.byUid.get(hotelId);
                           const folderCount = comp?.totalCount || 0;
-                          const todayCount = comp?.todayCount || 0;
-                          const hasReportedToday = todayCount > 0;
+                          const selectedCount = comp?.selectedDateCount || 0;
+                          const hasReportedSelected = selectedCount > 0;
                           return (
                             <div
                               key={hotel.id}
                               onClick={() => {
                                 setSelectedHotelFolder(hotel);
-                                setSelectedFolderDayFilter('all');
-                                setFolderDailyStatusFilter('all');
+                                setSelectedFolderDayFilter(
+                                  hasReportedSelected ? hotelCompliance.selectedDateKey : 'all'
+                                );
+                                setFolderDailyStatusFilter(hasReportedSelected ? 'all' : 'missed');
                                 setShowAllFolderDays(false);
                               }}
                               className={cn(
                                 'flex items-center justify-between p-2.5 rounded-xl transition-all shadow-2xs border cursor-pointer',
-                                hasReportedToday
+                                hasReportedSelected
                                   ? 'bg-white hover:bg-emerald-50/40 border-slate-200/80 hover:border-emerald-300'
                                   : 'bg-rose-50/60 hover:bg-rose-50 border-rose-200 border-l-4 border-l-rose-600'
                               )}
@@ -7902,7 +8667,7 @@ export const Dashboard: React.FC = () => {
                                 <FolderClosed
                                   className={cn(
                                     'w-4 h-4 mr-2 shrink-0',
-                                    hasReportedToday ? 'text-emerald-600' : 'text-rose-600'
+                                    hasReportedSelected ? 'text-emerald-600' : 'text-rose-600'
                                   )}
                                 />
                                 <div className="min-w-0">
@@ -7943,12 +8708,14 @@ export const Dashboard: React.FC = () => {
                                     <span
                                       className={cn(
                                         'px-1.5 py-0.5 rounded text-[10px] font-extrabold tabular-nums',
-                                        hasReportedToday
+                                        hasReportedSelected
                                           ? 'bg-emerald-100 text-emerald-800'
                                           : 'bg-rose-600 text-white'
                                       )}
                                     >
-                                      {hasReportedToday ? `ዛሬ ${todayCount} ሪፖርት` : 'ዛሬ ሪፖርት ያልላከ'}
+                                      {hasReportedSelected
+                                        ? `${selectedDayLabelShort} የላከ (${selectedCount})`
+                                        : `${selectedDayLabelShort} ያልላከ`}
                                     </span>
                                     <span className="text-[11px] text-slate-600 font-normal tabular-nums">
                                       የላኩበት: <strong className="text-emerald-700">{comp?.reportedDaysCount ?? 0}ቀን</strong> · ያልላኩበት: <strong className={cn((comp?.missedDaysCount ?? 0) > 0 ? 'text-rose-700' : 'text-slate-600')}>{comp?.missedDaysCount ?? 0}ቀን</strong>
@@ -8194,8 +8961,21 @@ export const Dashboard: React.FC = () => {
       },
     ];
 
+    const reportsTodayKey = currentDayKey || getEthiopiaDayKey(getAccurateNow());
     const filteredReports = reports
       .filter((report) => {
+        if (
+          profile?.role === 'regional_police' &&
+          reportFeedMode === 'today' &&
+          !reportSearchQuery.trim() &&
+          !arrivalDateRange.from &&
+          !arrivalDateRange.to
+        ) {
+          if (!report.createdAt || getEthiopiaDayKey(report.createdAt) !== reportsTodayKey) {
+            return false;
+          }
+        }
+
         // 1. Search by Name, Identification Number, Phone, Hotel, Room, or Address
         if (reportSearchQuery.trim()) {
           const q = reportSearchQuery.toLowerCase().trim();
@@ -8444,6 +9224,8 @@ export const Dashboard: React.FC = () => {
                   onClick={() => {
                     allArchiveLoadedRef.current = false;
                     allArchiveMapRef.current.clear();
+                    fetchedDayKeysRef.current.clear();
+                    fetchedDateRangesRef.current.clear();
                     setArchiveSyncTrigger((n) => n + 1);
                     void flushPendingOutbox({ ignorePause: true });
                     void syncStatsDailyFromCounts();
