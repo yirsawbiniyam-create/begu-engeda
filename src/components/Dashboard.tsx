@@ -459,7 +459,8 @@ export const Dashboard: React.FC = () => {
   const prevStatsTotalRef = React.useRef<number | null>(null);
   const deltaFetchTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const regionalDeltaSyncRef = React.useRef<() => void>(() => {});
-  const scopedRefreshRef = React.useRef<() => void>(() => {});
+  const scopedRefreshRef = React.useRef<(trigger?: 'manual' | 'stats') => void>(() => {});
+  const scopedUsersRefreshRef = React.useRef<(trigger?: 'manual' | 'auto') => void>(() => {});
   const dailyStatsTotalRef = React.useRef<number | null>(null);
   const lastScopedStatsTotalRef = React.useRef<number | null>(null);
   const lastArchiveSyncTriggerHandledRef = React.useRef(0);
@@ -1152,7 +1153,11 @@ export const Dashboard: React.FC = () => {
       );
     if (profile?.role === 'regional_police') return registered;
     return registered.filter((h) =>
-      doesAddressMatchJurisdiction(h.hotelAddress, profile?.role, profile?.policeJurisdiction)
+      doesAddressMatchJurisdiction(
+        h.hotelAddress,
+        profile?.role,
+        profile?.policeJurisdiction || profile?.jurisdiction
+      )
     );
   }, [allUsers, profile]);
 
@@ -2368,6 +2373,10 @@ export const Dashboard: React.FC = () => {
         }
       }
 
+      if (cachedReportsSnap?.statsTotalAtSync !== undefined && cachedReportsSnap?.statsTotalAtSync !== null) {
+        lastScopedStatsTotalRef.current = cachedReportsSnap.statsTotalAtSync;
+      }
+
       if ((cachedReportsSnap?.reports?.length || pendingOutboxReports.length > 0) && !fullSyncCompleted) {
         cacheMetaRef.current = {
           newestCreatedAt: cachedReportsSnap?.newestCreatedAt || '',
@@ -2470,70 +2479,224 @@ export const Dashboard: React.FC = () => {
         newestCreatedAt,
         lastStaySyncAt: nextStaySync,
         fullSyncAt: nextFullSync,
+        statsTotalAtSync: dailyStatsTotalRef.current,
       });
     };
 
-    // Scoped Reports (Receptionist / Local Police): converted from live onSnapshot -> TTL-cached getDocs + where + limit
-    let scopedInterval: ReturnType<typeof setInterval> | null = null;
-    if (profile.role !== 'regional_police') {
-      let reportsQuery: Query<DocumentData> | null = null;
-      if (profile.role === 'receptionist') {
-        reportsQuery = query(
-          collection(db, 'reports'),
-          where('receptionistUid', '==', user?.uid),
-          limit(250)
-        );
-      } else {
-        const jur = profile.policeJurisdiction || {};
-        let jurisdictionKey = '';
-        let jurisdictionValue = '';
+    // Track scoped hotel users so kebele_police discovers all matching kebele strings & newly registered hotels
+    let latestScopedHotelUsers: any[] = [];
+    const localJur = profile.policeJurisdiction || profile.jurisdiction || {};
 
-        if (profile.role === 'zone_police') {
-          jurisdictionKey = 'hotelAddress.zone';
-          jurisdictionValue = jur.zone;
-        } else if (profile.role === 'city_police') {
-          jurisdictionKey = 'hotelAddress.city';
-          jurisdictionValue = jur.city;
-        } else if (profile.role === 'kebele_police') {
-          jurisdictionKey = 'hotelAddress.kebele';
-          jurisdictionValue = jur.kebele;
-        } else if (profile.role === 'wereda_police') {
-          if (jur.city) {
-            jurisdictionKey = 'hotelAddress.city';
-            jurisdictionValue = jur.city;
-          } else if (jur.zone) {
-            jurisdictionKey = 'hotelAddress.zone';
-            jurisdictionValue = jur.zone;
-          } else if (jur.wereda) {
-            jurisdictionKey = 'hotelAddress.wereda';
-            jurisdictionValue = jur.wereda;
-          }
-        }
-
-        if (!jurisdictionKey || !jurisdictionValue) {
-          setReports([]);
+    const syncOfficerContactDoc = (officer: any) => {
+      const uid = officer?.uid || officer?.id;
+      if (
+        !uid ||
+        !['zone_police', 'city_police', 'wereda_police', 'kebele_police'].includes(officer?.role)
+      ) {
+        return;
+      }
+      const cleanName = (officer.fullName || 'Police Officer').trim().slice(0, 100);
+      const cleanPhone = (officer.phoneNumber || '').trim().slice(0, 30);
+      const jur = officer.policeJurisdiction || officer.jurisdiction || {};
+      const sig = `${cleanName}|${cleanPhone}|${officer.role}|${JSON.stringify(jur)}`;
+      if (syncedPoliceContactKeysRef.current[uid] === sig) return;
+      if (isServerWriteQuotaPaused()) return;
+      syncedPoliceContactKeysRef.current[uid] = sig;
+      setDoc(
+        doc(db, 'police_contacts', uid),
+        {
+          uid,
+          fullName: cleanName,
+          phoneNumber: cleanPhone,
+          role: officer.role,
+          policeJurisdiction: jur,
+          updatedAt: new Date().toISOString(),
+        },
+        { merge: true }
+      ).catch((err) => {
+        delete syncedPoliceContactKeysRef.current[uid];
+        if (isQuotaExceededError(err)) {
+          markServerWriteQuotaPaused();
           return;
         }
+        console.warn('police_contacts sync error:', err);
+      });
+    };
 
-        reportsQuery = query(
-          collection(db, 'reports'),
-          where(jurisdictionKey, '==', jurisdictionValue),
-          limit(400)
-        );
+    if (
+      user?.uid &&
+      ['zone_police', 'city_police', 'wereda_police', 'kebele_police'].includes(profile.role)
+    ) {
+      syncOfficerContactDoc({ uid: user.uid, ...profile, policeJurisdiction: localJur });
+    }
+
+    // Users list: TTL-cached paginated getDocs (single-field index only; no composite index required)
+    let scopedUsersReadyPromise: Promise<any[]> = Promise.resolve([]);
+    if (profile.role === 'regional_police') {
+      void (async () => {
+        const { cachedUsersSnap } = await cacheHydrationPromise;
+        if (isEffectCancelled) return;
+        if (cachedUsersSnap?.users?.length && isTimestampFresh(cachedUsersSnap.updatedAt, USERS_CACHE_TTL_MS)) {
+          return;
+        }
+        if (!canRunOptionalReadSync(profile.role)) return;
+        if (!claimQueryCooldown(`users_fetch_${scopeKey}`, 60_000)) return;
+        try {
+          const snapshot = await getDocs(query(collection(db, 'users'), limit(500)));
+          if (isEffectCancelled) return;
+          recordFirestoreReads(snapshot.size);
+          const usersData = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }));
+          setAllUsers(usersData);
+          void saveCachedUsersSnapshot(scopeKey, usersData);
+          const officers = usersData.filter((u: any) =>
+            ['zone_police', 'city_police', 'wereda_police', 'kebele_police'].includes(u.role)
+          );
+          setPoliceUsers(officers);
+          officers.forEach(syncOfficerContactDoc);
+        } catch (error) {
+          handleReadErrorSafely(error, OperationType.LIST, 'users');
+        }
+      })();
+    } else if (['zone_police', 'city_police', 'wereda_police', 'kebele_police'].includes(profile.role)) {
+      let userJurKey = '';
+      let userJurVal = '';
+
+      if (profile.role === 'zone_police') {
+        userJurKey = 'hotelAddress.zone';
+        userJurVal = String(localJur.zone || '').trim();
+      } else if (profile.role === 'city_police') {
+        userJurKey = 'hotelAddress.city';
+        userJurVal = String(localJur.city || '').trim();
+      } else if (profile.role === 'wereda_police' || profile.role === 'kebele_police') {
+        if (localJur.city) {
+          userJurKey = 'hotelAddress.city';
+          userJurVal = String(localJur.city).trim();
+        } else if (localJur.zone) {
+          userJurKey = 'hotelAddress.zone';
+          userJurVal = String(localJur.zone).trim();
+        } else if (profile.role === 'kebele_police' && localJur.kebele) {
+          userJurKey = 'hotelAddress.kebele';
+          userJurVal = String(localJur.kebele).trim();
+        } else if (localJur.wereda) {
+          userJurKey = 'hotelAddress.wereda';
+          userJurVal = String(localJur.wereda).trim();
+        }
       }
 
-      const fetchScopedReportsOnce = async (trigger: 'initial' | 'background' | 'manual' = 'initial') => {
-        if (!reportsQuery || isEffectCancelled) return;
+      const fetchScopedUsersOnce = async (trigger: 'initial' | 'auto' | 'manual' = 'initial'): Promise<any[]> => {
+        if (isEffectCancelled) return latestScopedHotelUsers;
+        const { cachedUsersSnap } = await cacheHydrationPromise;
+        if (isEffectCancelled) return latestScopedHotelUsers;
+        if (cachedUsersSnap?.users?.length && latestScopedHotelUsers.length === 0) {
+          latestScopedHotelUsers = cachedUsersSnap.users;
+        }
+        if (!userJurKey || !userJurVal) {
+          setAllUsers([]);
+          return [];
+        }
+        if (trigger === 'initial') {
+          if (cachedUsersSnap?.users?.length && isTimestampFresh(cachedUsersSnap.updatedAt, USERS_CACHE_TTL_MS)) {
+            return cachedUsersSnap.users;
+          }
+          if (!canRunOptionalReadSync(profile.role)) return latestScopedHotelUsers;
+          if (!claimQueryCooldown(`users_fetch_${scopeKey}`, 45_000)) return latestScopedHotelUsers;
+        } else if (trigger === 'auto') {
+          if (!canRunAutoSync(profile.role)) return latestScopedHotelUsers;
+          if (!claimQueryCooldown(`users_auto_${scopeKey}`, 60_000)) return latestScopedHotelUsers;
+        } else if (trigger === 'manual') {
+          if (!canRunOptionalReadSync(profile.role)) return latestScopedHotelUsers;
+        }
+
+        try {
+          const collectedDocs: any[] = [];
+          let lastDoc: QueryDocumentSnapshot<DocumentData> | null = null;
+          const MAX_USER_PAGES = 3;
+          for (let page = 0; page < MAX_USER_PAGES; page += 1) {
+            if (page > 0 && !canRunOptionalReadSync(profile.role)) break;
+            const q = lastDoc
+              ? query(collection(db, 'users'), where(userJurKey, '==', userJurVal), startAfter(lastDoc), limit(250))
+              : query(collection(db, 'users'), where(userJurKey, '==', userJurVal), limit(250));
+            const snapshot = await getDocs(q);
+            if (isEffectCancelled) return latestScopedHotelUsers;
+            recordFirestoreReads(snapshot.size);
+            snapshot.docs.forEach((d) => collectedDocs.push({ id: d.id, ...d.data() }));
+            if (snapshot.docs.length < 250) break;
+            lastDoc = snapshot.docs[snapshot.docs.length - 1];
+          }
+
+          const usersData = collectedDocs.filter(
+            (u: any) =>
+              u.role === 'receptionist' &&
+              doesAddressMatchJurisdiction(u.hotelAddress, profile.role, localJur)
+          );
+          latestScopedHotelUsers = usersData;
+          setAllUsers(usersData);
+          void saveCachedUsersSnapshot(scopeKey, usersData);
+          return usersData;
+        } catch (error) {
+          handleReadErrorSafely(error, OperationType.LIST, 'users');
+          return latestScopedHotelUsers;
+        }
+      };
+
+      scopedUsersRefreshRef.current = (trigger = 'auto') => {
+        void fetchScopedUsersOnce(trigger);
+      };
+      scopedUsersReadyPromise = fetchScopedUsersOnce('initial');
+    }
+
+    // Scoped Reports (Receptionist / Local Police): paginated getDocs + where + limit, triggered on login & stats/daily updates
+    let scopedInterval: ReturnType<typeof setInterval> | null = null;
+    if (profile.role !== 'regional_police') {
+      const fetchPaginatedByField = async (
+        field: string,
+        value: string,
+        maxPages = 4
+      ): Promise<any[]> => {
+        const docs: any[] = [];
+        let cursor: QueryDocumentSnapshot<DocumentData> | null = null;
+        for (let page = 0; page < maxPages; page += 1) {
+          if (page > 0 && !canRunOptionalReadSync(profile.role)) break;
+          const pageQuery = cursor
+            ? query(collection(db, 'reports'), where(field, '==', value), startAfter(cursor), limit(400))
+            : query(collection(db, 'reports'), where(field, '==', value), limit(400));
+          const snap = await getDocs(pageQuery);
+          if (isEffectCancelled) break;
+          recordFirestoreReads(snap.size);
+          snap.docs.forEach((d) =>
+            docs.push({
+              id: d.id,
+              _hasPendingWrites: false,
+              ...d.data(),
+            })
+          );
+          if (snap.docs.length < 400) break;
+          cursor = snap.docs[snap.docs.length - 1];
+        }
+        return docs;
+      };
+
+      const fetchScopedReportsOnce = async (trigger: 'initial' | 'background' | 'manual' | 'stats' = 'initial') => {
+        if (isEffectCancelled) return;
         const { cachedReportsSnap } = await cacheHydrationPromise;
         if (isEffectCancelled) return;
 
         if (trigger === 'initial') {
-          if (cachedReportsSnap?.reports?.length && isTimestampFresh(cachedReportsSnap.fullSyncAt, SCOPED_REPORTS_TTL_MS)) {
+          const hasFreshCache = Boolean(
+            cachedReportsSnap?.reports?.length &&
+              isTimestampFresh(cachedReportsSnap.fullSyncAt, SCOPED_REPORTS_TTL_MS)
+          );
+          const statsHasNewerReports =
+            dailyStatsTotalRef.current !== null &&
+            (cachedReportsSnap?.statsTotalAtSync === undefined ||
+              cachedReportsSnap?.statsTotalAtSync === null ||
+              dailyStatsTotalRef.current > cachedReportsSnap.statsTotalAtSync);
+          if (hasFreshCache && !statsHasNewerReports) {
             return;
           }
           if (!canRunOptionalReadSync(profile.role)) return;
-          if (!claimQueryCooldown(`scoped_reports_${scopeKey}`, 30_000)) return;
-        } else if (trigger === 'background') {
+          if (!claimQueryCooldown(`scoped_reports_${scopeKey}`, 20_000)) return;
+        } else if (trigger === 'background' || trigger === 'stats') {
           if (!canRunAutoSync(profile.role)) return;
           if (
             dailyStatsTotalRef.current !== null &&
@@ -2542,7 +2705,14 @@ export const Dashboard: React.FC = () => {
           ) {
             return;
           }
-          if (!claimQueryCooldown(`scoped_reports_bg_${scopeKey}`, 120_000)) return;
+          if (
+            !claimQueryCooldown(
+              trigger === 'stats' ? `scoped_reports_stats_${scopeKey}` : `scoped_reports_bg_${scopeKey}`,
+              trigger === 'stats' ? 45_000 : 120_000
+            )
+          ) {
+            return;
+          }
         } else if (trigger === 'manual') {
           if (!canRunOptionalReadSync(profile.role)) {
             setSparkQuotaNotice(
@@ -2553,26 +2723,117 @@ export const Dashboard: React.FC = () => {
         }
 
         try {
-          const snapshot = await getDocs(reportsQuery);
+          let rawData: any[] = [];
+          if (profile.role === 'receptionist') {
+            if (!user?.uid) return;
+            rawData = await fetchPaginatedByField('receptionistUid', user.uid, 4);
+          } else if (profile.role === 'kebele_police') {
+            const knownHotels = await Promise.race([
+              scopedUsersReadyPromise,
+              new Promise<any[]>((resolve) => setTimeout(() => resolve(latestScopedHotelUsers), 1500)),
+            ]);
+            const rawKebele = String(localJur.kebele || '').trim();
+            const canonicalKebele = canonicalizeKebeleInput(rawKebele);
+            const hasVariantKebeleHotel = knownHotels.some((h: any) => {
+              const hk = String(h?.hotelAddress?.kebele || '').trim();
+              return (
+                hk &&
+                hk !== rawKebele &&
+                doesAddressMatchJurisdiction(h.hotelAddress, 'kebele_police', localJur)
+              );
+            });
+
+            if (!rawKebele && !localJur.city && !localJur.zone) {
+              setReports([]);
+              return;
+            }
+
+            const dedupMap = new Map<string, any>();
+            if (rawKebele) {
+              const docs = await fetchPaginatedByField('hotelAddress.kebele', rawKebele, 4);
+              docs.forEach((d) => {
+                if (d?.id) dedupMap.set(d.id, d);
+              });
+            }
+
+            let scopedMatches = Array.from(dedupMap.values()).filter((r: any) =>
+              doesAddressMatchJurisdiction(r.hotelAddress, profile.role, localJur)
+            );
+
+            // Fallback by city/zone (rules-compliant) if kebele naming differs across hotels/officer or returned empty
+            const needsCityZoneFallback =
+              (localJur.city || localJur.zone) &&
+              canRunOptionalReadSync(profile.role) &&
+              (scopedMatches.length === 0 ||
+                hasVariantKebeleHotel ||
+                (Boolean(canonicalKebele) && canonicalKebele !== rawKebele));
+            if (needsCityZoneFallback) {
+              const fallbackField = localJur.city ? 'hotelAddress.city' : 'hotelAddress.zone';
+              const fallbackVal = String(localJur.city || localJur.zone).trim();
+              if (fallbackVal) {
+                const fallbackDocs = await fetchPaginatedByField(fallbackField, fallbackVal, 4);
+                fallbackDocs.forEach((d) => {
+                  if (d?.id) dedupMap.set(d.id, d);
+                });
+                scopedMatches = Array.from(dedupMap.values()).filter((r: any) =>
+                  doesAddressMatchJurisdiction(r.hotelAddress, profile.role, localJur)
+                );
+              }
+            }
+            rawData = scopedMatches;
+          } else {
+            let jurisdictionKey = '';
+            let jurisdictionValue = '';
+            if (profile.role === 'zone_police') {
+              jurisdictionKey = 'hotelAddress.zone';
+              jurisdictionValue = String(localJur.zone || '').trim();
+            } else if (profile.role === 'city_police') {
+              jurisdictionKey = 'hotelAddress.city';
+              jurisdictionValue = String(localJur.city || '').trim();
+            } else if (profile.role === 'wereda_police') {
+              if (localJur.city) {
+                jurisdictionKey = 'hotelAddress.city';
+                jurisdictionValue = String(localJur.city).trim();
+              } else if (localJur.zone) {
+                jurisdictionKey = 'hotelAddress.zone';
+                jurisdictionValue = String(localJur.zone).trim();
+              } else if (localJur.wereda) {
+                jurisdictionKey = 'hotelAddress.wereda';
+                jurisdictionValue = String(localJur.wereda).trim();
+              }
+            }
+
+            if (!jurisdictionKey || !jurisdictionValue) {
+              setReports([]);
+              return;
+            }
+
+            rawData = await fetchPaginatedByField(jurisdictionKey, jurisdictionValue, 4);
+          }
+
           if (isEffectCancelled) return;
-          recordFirestoreReads(snapshot.size);
           if (dailyStatsTotalRef.current !== null) {
             lastScopedStatsTotalRef.current = dailyStatsTotalRef.current;
           }
           fullSyncCompleted = true;
 
-          const rawData = snapshot.docs.map((d: any) => ({
-            id: d.id,
-            _hasPendingWrites: false,
-            ...d.data(),
-          }));
-
           const scopedData =
             profile.role === 'receptionist'
               ? rawData
               : rawData.filter((r: any) =>
-                  doesAddressMatchJurisdiction(r.hotelAddress, profile.role, profile.policeJurisdiction)
+                  doesAddressMatchJurisdiction(r.hotelAddress, profile.role, localJur)
                 );
+
+          // If a report arrived from a newly registered hotel missing from cached users, refresh scoped hotels
+          if (profile.role !== 'receptionist' && scopedData.length > 0) {
+            const knownHotelUids = new Set(latestScopedHotelUsers.map((u: any) => u.uid || u.id));
+            const hasUnknownHotel = scopedData.some(
+              (r: any) => r.receptionistUid && r.receptionistUid !== user?.uid && !knownHotelUids.has(r.receptionistUid)
+            );
+            if (hasUnknownHotel) {
+              scopedUsersRefreshRef.current('auto');
+            }
+          }
 
           const lightData = ingestLightReports(scopedData);
           const sortedData = lightData.sort((a: any, b: any) =>
@@ -2629,8 +2890,11 @@ export const Dashboard: React.FC = () => {
         }
       };
 
-      scopedRefreshRef.current = () => {
-        void fetchScopedReportsOnce('manual');
+      scopedRefreshRef.current = (trigger = 'manual') => {
+        if (trigger === 'manual') {
+          scopedUsersRefreshRef.current('manual');
+        }
+        void fetchScopedReportsOnce(trigger);
       };
       void fetchScopedReportsOnce('initial');
       if (profile.role !== 'receptionist') {
@@ -2685,134 +2949,7 @@ export const Dashboard: React.FC = () => {
       }
     })();
 
-    const syncOfficerContactDoc = (officer: any) => {
-      const uid = officer?.uid || officer?.id;
-      if (
-        !uid ||
-        !['zone_police', 'city_police', 'wereda_police', 'kebele_police'].includes(officer?.role)
-      ) {
-        return;
-      }
-      const cleanName = (officer.fullName || 'Police Officer').trim().slice(0, 100);
-      const cleanPhone = (officer.phoneNumber || '').trim().slice(0, 30);
-      const jur = officer.policeJurisdiction || {};
-      const sig = `${cleanName}|${cleanPhone}|${officer.role}|${JSON.stringify(jur)}`;
-      if (syncedPoliceContactKeysRef.current[uid] === sig) return;
-      if (isServerWriteQuotaPaused()) return;
-      syncedPoliceContactKeysRef.current[uid] = sig;
-      setDoc(
-        doc(db, 'police_contacts', uid),
-        {
-          uid,
-          fullName: cleanName,
-          phoneNumber: cleanPhone,
-          role: officer.role,
-          policeJurisdiction: jur,
-          updatedAt: new Date().toISOString(),
-        },
-        { merge: true }
-      ).catch((err) => {
-        delete syncedPoliceContactKeysRef.current[uid];
-        if (isQuotaExceededError(err)) {
-          markServerWriteQuotaPaused();
-          return;
-        }
-        console.warn('police_contacts sync error:', err);
-      });
-    };
-
-    if (
-      user?.uid &&
-      ['zone_police', 'city_police', 'wereda_police', 'kebele_police'].includes(profile.role)
-    ) {
-      syncOfficerContactDoc({ uid: user.uid, ...profile });
-    }
-
-    // Users list: TTL-cached getDocs + limit(500) instead of permanent onSnapshot
-    if (profile.role === 'regional_police') {
-      void (async () => {
-        const { cachedUsersSnap } = await cacheHydrationPromise;
-        if (isEffectCancelled) return;
-        if (cachedUsersSnap?.users?.length && isTimestampFresh(cachedUsersSnap.updatedAt, USERS_CACHE_TTL_MS)) {
-          return;
-        }
-        if (!canRunOptionalReadSync(profile.role)) return;
-        if (!claimQueryCooldown(`users_fetch_${scopeKey}`, 60_000)) return;
-        try {
-          const snapshot = await getDocs(query(collection(db, 'users'), limit(500)));
-          if (isEffectCancelled) return;
-          recordFirestoreReads(snapshot.size);
-          const usersData = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }));
-          setAllUsers(usersData);
-          void saveCachedUsersSnapshot(scopeKey, usersData);
-          const officers = usersData.filter((u: any) =>
-            ['zone_police', 'city_police', 'wereda_police', 'kebele_police'].includes(u.role)
-          );
-          setPoliceUsers(officers);
-          officers.forEach(syncOfficerContactDoc);
-        } catch (error) {
-          handleReadErrorSafely(error, OperationType.LIST, 'users');
-        }
-      })();
-    } else if (['zone_police', 'city_police', 'wereda_police', 'kebele_police'].includes(profile.role)) {
-      const jur = profile.policeJurisdiction || {};
-      let jurKey = '';
-      let jurVal = '';
-
-      if (profile.role === 'zone_police') {
-        jurKey = 'hotelAddress.zone';
-        jurVal = jur.zone;
-      } else if (profile.role === 'city_police') {
-        jurKey = 'hotelAddress.city';
-        jurVal = jur.city;
-      } else if (profile.role === 'kebele_police') {
-        jurKey = 'hotelAddress.kebele';
-        jurVal = jur.kebele;
-      } else if (profile.role === 'wereda_police') {
-        if (jur.city) {
-          jurKey = 'hotelAddress.city';
-          jurVal = jur.city;
-        } else if (jur.zone) {
-          jurKey = 'hotelAddress.zone';
-          jurVal = jur.zone;
-        } else if (jur.wereda) {
-          jurKey = 'hotelAddress.wereda';
-          jurVal = jur.wereda;
-        }
-      }
-
-      if (!jurKey || !jurVal) {
-        setAllUsers([]);
-      } else {
-        void (async () => {
-          const { cachedUsersSnap } = await cacheHydrationPromise;
-          if (isEffectCancelled) return;
-          if (cachedUsersSnap?.users?.length && isTimestampFresh(cachedUsersSnap.updatedAt, USERS_CACHE_TTL_MS)) {
-            return;
-          }
-          if (!canRunOptionalReadSync(profile.role)) return;
-          if (!claimQueryCooldown(`users_fetch_${scopeKey}`, 60_000)) return;
-          try {
-            const snapshot = await getDocs(
-              query(collection(db, 'users'), where(jurKey, '==', jurVal), limit(250))
-            );
-            if (isEffectCancelled) return;
-            recordFirestoreReads(snapshot.size);
-            const usersData = snapshot.docs
-              .map((d) => ({ id: d.id, ...d.data() }))
-              .filter(
-                (u: any) =>
-                  u.role === 'receptionist' &&
-                  doesAddressMatchJurisdiction(u.hotelAddress, profile.role, profile.policeJurisdiction)
-              );
-            setAllUsers(usersData);
-            void saveCachedUsersSnapshot(scopeKey, usersData);
-          } catch (error) {
-            handleReadErrorSafely(error, OperationType.LIST, 'users');
-          }
-        })();
-      }
-    }
+    // Pre-registered users: TTL-cached getDocs + limit(500)
 
     // Pre-registered users: TTL-cached getDocs + limit(500)
     if (profile.role === 'regional_police') {
@@ -3044,18 +3181,29 @@ export const Dashboard: React.FC = () => {
             loaded: true,
           });
           if (
-            profile.role === 'regional_police' &&
             !isFromCache &&
             prevStatsTotalRef.current !== null &&
             nextTotal > prevStatsTotalRef.current &&
             canRunOptionalReadSync(profile.role)
           ) {
-            if (deltaFetchTimerRef.current) {
-              clearTimeout(deltaFetchTimerRef.current);
+            if (profile.role === 'regional_police') {
+              if (deltaFetchTimerRef.current) {
+                clearTimeout(deltaFetchTimerRef.current);
+              }
+              deltaFetchTimerRef.current = setTimeout(() => {
+                regionalDeltaSyncRef.current();
+              }, 650);
+            } else if (
+              ['zone_police', 'city_police', 'wereda_police', 'kebele_police'].includes(profile.role) &&
+              canRunAutoSync(profile.role)
+            ) {
+              if (deltaFetchTimerRef.current) {
+                clearTimeout(deltaFetchTimerRef.current);
+              }
+              deltaFetchTimerRef.current = setTimeout(() => {
+                scopedRefreshRef.current('stats');
+              }, 900);
             }
-            deltaFetchTimerRef.current = setTimeout(() => {
-              regionalDeltaSyncRef.current();
-            }, 650);
           }
           if (!isFromCache) {
             prevStatsTotalRef.current = nextTotal;
@@ -3113,6 +3261,7 @@ export const Dashboard: React.FC = () => {
     return () => {
       isEffectCancelled = true;
       scopedRefreshRef.current = () => {};
+      scopedUsersRefreshRef.current = () => {};
       if (scopedInterval) clearInterval(scopedInterval);
       clearInterval(annInterval);
       if (deltaFetchTimerRef.current) {
@@ -4319,12 +4468,18 @@ export const Dashboard: React.FC = () => {
       kebele: '',
     };
     const rawHotelAddress = isPoliceRecorder
-      ? selectedHotelObj?.hotelAddress || profile?.policeJurisdiction
+      ? selectedHotelObj?.hotelAddress || profile?.policeJurisdiction || profile?.jurisdiction
       : profile?.hotelAddress;
-    const resolvedHotelAddress =
+    const baseHotelAddress =
       rawHotelAddress && typeof rawHotelAddress === 'object'
         ? rawHotelAddress
         : fallbackHotelAddress;
+    const resolvedHotelAddress = {
+      ...baseHotelAddress,
+      kebele:
+        canonicalizeKebeleInput(baseHotelAddress.kebele) ||
+        String(baseHotelAddress.kebele || '').trim(),
+    };
 
     const resolvedReceptionistUid = isPoliceRecorder
       ? selectedHotelObj
@@ -7538,7 +7693,10 @@ export const Dashboard: React.FC = () => {
 
   const openHotelCredentialsModal = (hotel: any, startInEdit = false) => {
     if (profile?.role !== 'regional_police') return;
-    const ha = hotel?.hotelAddress || {};
+    const ha =
+      (hotel?.role === 'receptionist'
+        ? hotel?.hotelAddress
+        : hotel?.policeJurisdiction || hotel?.jurisdiction) || {};
     setSelectedHotelCredentials(hotel);
     setEditingPasswordMode(false);
     setNewPasswordInput('');
@@ -10634,10 +10792,17 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
       return;
     }
 
+    const isPoliceTarget = ['zone_police', 'city_police', 'wereda_police', 'kebele_police'].includes(
+      targetUser.role
+    );
     let normalizedAddress: StructuredAddress | undefined;
-    if (isReceptionistTarget) {
+    if (isReceptionistTarget || isPoliceTarget) {
       const ha = hotelEditForm.hotelAddress;
       const isZoneAddr = ha.locationType === 'zone';
+      const isCityOrZonePolice =
+        targetUser.role === 'city_police' || targetUser.role === 'zone_police';
+      const isWeredaPolice = targetUser.role === 'wereda_police';
+      const isKebelePolice = targetUser.role === 'kebele_police';
       if (!isZoneAddr && !ha.city.trim()) {
         setHotelEditFeedback({ type: 'error', text: 'እባክዎ ከተማ አስተዳደር ይምረጡ / Please select a City Administration.' });
         return;
@@ -10646,12 +10811,16 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
         setHotelEditFeedback({ type: 'error', text: 'እባክዎ ዞን ይምረጡ / Please select a Zone.' });
         return;
       }
-      if (isWeredaRequiredForAddress(ha) && !ha.wereda.trim()) {
+      if (
+        (isReceptionistTarget || isWeredaPolice || isKebelePolice) &&
+        isWeredaRequiredForAddress(ha) &&
+        !ha.wereda.trim()
+      ) {
         setHotelEditFeedback({ type: 'error', text: 'እባክዎ ወረዳውን ይምረጡ ወይም ይጻፉ / Please enter Wereda.' });
         return;
       }
       const normalizedKebele = canonicalizeKebeleInput(ha.kebele);
-      if (!normalizedKebele) {
+      if ((isReceptionistTarget || isKebelePolice) && !normalizedKebele) {
         setHotelEditFeedback({ type: 'error', text: 'እባክዎ ቀበሌውን ይምረጡ ወይም ይጻፉ / Please enter Kebele.' });
         return;
       }
@@ -10660,8 +10829,8 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
         locationType: ha.locationType || (isZoneAddr ? 'zone' : 'city_admin'),
         zone: isZoneAddr ? ha.zone.trim() : '',
         city: !isZoneAddr ? ha.city.trim() : '',
-        wereda: ha.wereda.trim(),
-        kebele: normalizedKebele,
+        wereda: isCityOrZonePolice ? '' : ha.wereda.trim(),
+        kebele: isReceptionistTarget || isKebelePolice ? normalizedKebele : '',
       };
     }
 
@@ -10684,6 +10853,8 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
       if (isReceptionistTarget && normalizedAddress) {
         updatePayload.hotelName = cleanHotelName;
         updatePayload.hotelAddress = normalizedAddress;
+      } else if (isPoliceTarget && normalizedAddress) {
+        updatePayload.policeJurisdiction = normalizedAddress;
       }
 
       if (targetUser.isPreRegistered) {
@@ -10722,16 +10893,13 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
             updatedAt: nowIso,
           });
         }
-        if (
-          !isReceptionistTarget &&
-          ['zone_police', 'city_police', 'wereda_police', 'kebele_police'].includes(targetUser.role)
-        ) {
+        if (!isReceptionistTarget && isPoliceTarget) {
           const contactPatch = {
             uid: targetUid,
             fullName: cleanFullName.slice(0, 100),
             phoneNumber: cleanPhone.slice(0, 30),
             role: targetUser.role,
-            policeJurisdiction: targetUser.policeJurisdiction || targetUser.jurisdiction || {},
+            policeJurisdiction: normalizedAddress || targetUser.policeJurisdiction || targetUser.jurisdiction || {},
             updatedAt: nowIso,
           };
           await setDoc(
@@ -13300,10 +13468,15 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                       </div>
                     </div>
 
-                    {selectedHotelCredentials.role === 'receptionist' && (
+                    {(selectedHotelCredentials.role === 'receptionist' ||
+                      ['zone_police', 'city_police', 'wereda_police', 'kebele_police'].includes(
+                        selectedHotelCredentials.role
+                      )) && (
                       <div className="pt-2 border-t border-slate-200">
                         <label className="text-xs font-semibold text-slate-700 block mb-2">
-                          የሆቴሉ አድራሻ (Hotel Address)
+                          {selectedHotelCredentials.role === 'receptionist'
+                            ? 'የሆቴሉ አድራሻ (Hotel Address)'
+                            : 'የፖሊስ የስራ ክልል (Police Jurisdiction)'}
                         </label>
                         <AddressSelector
                           value={hotelEditForm.hotelAddress}
@@ -13311,6 +13484,21 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                             setHotelEditForm((prev) => ({ ...prev, hotelAddress: nextAddr }))
                           }
                           theme="light"
+                          hideSubLevels={
+                            selectedHotelCredentials.role === 'city_police' ||
+                            selectedHotelCredentials.role === 'zone_police'
+                          }
+                          hideKebele={selectedHotelCredentials.role === 'wereda_police'}
+                          requireWereda={
+                            (selectedHotelCredentials.role === 'receptionist' ||
+                              selectedHotelCredentials.role === 'wereda_police' ||
+                              selectedHotelCredentials.role === 'kebele_police') &&
+                            isWeredaRequiredForAddress(hotelEditForm.hotelAddress)
+                          }
+                          requireKebele={
+                            selectedHotelCredentials.role === 'receptionist' ||
+                            selectedHotelCredentials.role === 'kebele_police'
+                          }
                         />
                       </div>
                     )}

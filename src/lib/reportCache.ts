@@ -9,6 +9,7 @@ export interface CachedReportSnapshot {
   newestCreatedAt: string;
   lastStaySyncAt: string;
   fullSyncAt: number;
+  statsTotalAtSync?: number | null;
   updatedAt: number;
 }
 
@@ -79,7 +80,7 @@ export function buildReportScopeKey(uid: string | undefined, profile: any): stri
   if (role === 'receptionist') {
     return `${uid || 'rec'}::receptionist`;
   }
-  const jur = profile.policeJurisdiction || {};
+  const jur = profile.policeJurisdiction || profile.jurisdiction || {};
   const jurSig = [jur.region, jur.zone, jur.city, jur.wereda, jur.kebele]
     .map((v) => String(v || '').trim())
     .join('|');

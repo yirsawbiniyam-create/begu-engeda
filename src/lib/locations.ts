@@ -114,12 +114,14 @@ export function normalizeLocationToken(val?: string | null): string {
   if (!val) return '';
   const trimmed = val.trim().toLowerCase();
 
-  // Map legacy bilingual strings to canonical Amharic values
+  // Map legacy bilingual / spelling variants to canonical Amharic values
   const legacyMap: Record<string, string> = {
     'assosa zone / አሶሳ ዞን': 'አሶሳ ዞን',
     'assosa zone': 'አሶሳ ዞን',
+    'asosa zone': 'አሶሳ ዞን',
     'assosa city / አሶሳ ከተማ': 'አሶሳ ከተማ',
     'assosa city': 'አሶሳ ከተማ',
+    'asosa city': 'አሶሳ ከተማ',
     'bambasi city': 'ባምባሲ ከተማ',
     'gilgel beles city': 'ግልገል በለስ ከተማ',
     'kamashi city': 'ከማሽ ከተማ',
@@ -128,12 +130,20 @@ export function normalizeLocationToken(val?: string | null): string {
     'mao-komo special wereda': 'ማዖና ኮሞ ልዩ ወረዳ',
     'wereda 01': 'ወረዳ አንድ',
     'wereda 1': 'ወረዳ አንድ',
+    'woreda 01': 'ወረዳ አንድ',
+    'woreda 1': 'ወረዳ አንድ',
+    'wereda one': 'ወረዳ አንድ',
     'ወረዳ 1': 'ወረዳ አንድ',
     'ወረዳ 01': 'ወረዳ አንድ',
+    'ወረዳ ፩': 'ወረዳ አንድ',
     'wereda 02': 'ወረዳ ሁለት',
     'wereda 2': 'ወረዳ ሁለት',
+    'woreda 02': 'ወረዳ ሁለት',
+    'woreda 2': 'ወረዳ ሁለት',
+    'wereda two': 'ወረዳ ሁለት',
     'ወረዳ 2': 'ወረዳ ሁለት',
     'ወረዳ 02': 'ወረዳ ሁለት',
+    'ወረዳ ፪': 'ወረዳ ሁለት',
   };
 
   if (legacyMap[trimmed]) {
@@ -143,11 +153,38 @@ export function normalizeLocationToken(val?: string | null): string {
   return trimmed.replace(/\s+/g, ' ');
 }
 
+function normalizeWeredaComparisonToken(val?: string | null): string {
+  const token = normalizeLocationToken(val);
+  if (!token) return '';
+  if (token === 'ወረዳ አንድ' || token === 'ወረዳ ሁለት') return token;
+  return token.replace(/\s*(?:ወረዳ|wereda|woreda)$/i, '').trim();
+}
+
+function replaceEthiopicKebeleDigits(input: string): string {
+  const ethiopicMap: Record<string, string> = {
+    '፩': '1',
+    '፪': '2',
+    '፫': '3',
+    '፬': '4',
+    '፭': '5',
+    '፮': '6',
+    '፯': '7',
+    '፰': '8',
+    '፱': '9',
+    '፲': '10',
+  };
+  return input.replace(/[፩-፲]/g, (ch) => ethiopicMap[ch] || ch);
+}
+
 export function normalizeKebele(val?: string | null): string {
   if (!val) return '';
-  const cleaned = val.trim().toLowerCase().replace(/\s+/g, ' ');
-  // Normalize "01", "1", "kebele 01", "ቀበሌ 1", "ቀበሌ 11", etc.
-  const match = cleaned.match(/^(?:ቀበሌ|kebele)?\s*0*([1-9]\d*)$/);
+  const cleaned = replaceEthiopicKebeleDigits(val.trim().toLowerCase())
+    .replace(/[-_:]+/g, ' ')
+    .replace(/\s+/g, ' ');
+  // Normalize "01", "1", "kebele 01", "k 01", "ቀበሌ 1", "01 ቀበሌ", etc.
+  const match =
+    cleaned.match(/^(?:ቀበሌ|kebele|k|ቀ)?\s*0*([1-9]\d*)$/) ||
+    cleaned.match(/^0*([1-9]\d*)\s*(?:ቀበሌ|kebele)$/);
   if (match) {
     const num = match[1].padStart(2, '0');
     return `ቀበሌ ${num}`;
@@ -161,8 +198,11 @@ export function normalizeKebele(val?: string | null): string {
  */
 export function canonicalizeKebeleInput(val?: string | null): string {
   if (!val) return '';
-  const trimmed = val.trim().replace(/\s+/g, ' ');
-  const match = trimmed.toLowerCase().match(/^(?:ቀበሌ|kebele)?\s*0*([1-9]\d*)$/);
+  const trimmed = replaceEthiopicKebeleDigits(val.trim()).replace(/\s+/g, ' ');
+  const cleaned = trimmed.toLowerCase().replace(/[-_:]+/g, ' ').replace(/\s+/g, ' ');
+  const match =
+    cleaned.match(/^(?:ቀበሌ|kebele|k|ቀ)?\s*0*([1-9]\d*)$/) ||
+    cleaned.match(/^0*([1-9]\d*)\s*(?:ቀበሌ|kebele)$/);
   if (match) {
     return `ቀበሌ ${match[1].padStart(2, '0')}`;
   }
@@ -192,12 +232,12 @@ export function doesAddressMatchJurisdiction(
 
   const hZone = normalizeLocationToken(hotelAddress.zone);
   const hCity = normalizeLocationToken(hotelAddress.city);
-  const hWereda = normalizeLocationToken(hotelAddress.wereda);
+  const hWereda = normalizeWeredaComparisonToken(hotelAddress.wereda);
   const hKebele = normalizeKebele(hotelAddress.kebele);
 
   const pZone = normalizeLocationToken(jurisdiction.zone);
   const pCity = normalizeLocationToken(jurisdiction.city);
-  const pWereda = normalizeLocationToken(jurisdiction.wereda);
+  const pWereda = normalizeWeredaComparisonToken(jurisdiction.wereda);
   const pKebele = normalizeKebele(jurisdiction.kebele);
 
   if (policeRole === 'zone_police') {
@@ -210,16 +250,23 @@ export function doesAddressMatchJurisdiction(
 
   if (policeRole === 'kebele_police') {
     if (!pKebele || hKebele !== pKebele) return false;
+    const requiresWereda = isWeredaRequiredForAddress(jurisdiction);
 
     if (pCity) {
       if (hCity !== pCity) return false;
-      if (pWereda && hWereda !== pWereda) return false;
+      if (pWereda) {
+        if (requiresWereda) return hWereda === pWereda;
+        if (hWereda && hWereda !== pWereda) return false;
+      }
       return true;
     }
 
     if (pZone) {
       if (hZone !== pZone) return false;
-      if (pWereda && hWereda !== pWereda) return false;
+      if (pWereda) {
+        if (requiresWereda) return hWereda === pWereda;
+        if (hWereda && hWereda !== pWereda) return false;
+      }
       return true;
     }
 

@@ -45,7 +45,11 @@ service cloud.firestore {
       return hotelAddr is map && (
         (role == 'zone_police' && jur.get('zone', '') != '' && hotelAddr.get('zone', '') == jur.get('zone', '')) ||
         (role == 'city_police' && jur.get('city', '') != '' && hotelAddr.get('city', '') == jur.get('city', '')) ||
-        (role == 'kebele_police' && jur.get('kebele', '') != '' && hotelAddr.get('kebele', '') == jur.get('kebele', '')) ||
+        (role == 'kebele_police' && (
+          (jur.get('kebele', '') != '' && hotelAddr.get('kebele', '') == jur.get('kebele', '')) ||
+          (jur.get('city', '') != '' && hotelAddr.get('city', '') == jur.get('city', '')) ||
+          (jur.get('zone', '') != '' && hotelAddr.get('zone', '') == jur.get('zone', ''))
+        )) ||
         (role == 'wereda_police' && (
           (jur.get('city', '') != '' && hotelAddr.get('city', '') == jur.get('city', '')) ||
           (jur.get('zone', '') != '' && hotelAddr.get('zone', '') == jur.get('zone', '')) ||
@@ -82,7 +86,7 @@ service cloud.firestore {
              (!('username' in data) || (data.username is string && data.username.size() <= 60)) &&
              (!('phoneNumber' in data) || (data.phoneNumber is string && data.phoneNumber.size() <= 30)) &&
              (!('hotelName' in data) || (data.hotelName is string && data.hotelName.size() <= 100)) &&
-             (!('hotelAddress' in data) || data.hotelAddress is map) &&
+             (!('hotelAddress' in data) || (data.hotelAddress is map && data.role in ['receptionist', 'regional_police'])) &&
              (!('policeJurisdiction' in data) || data.policeJurisdiction is map) &&
              (!('initialPassword' in data) || (data.initialPassword is string && data.initialPassword.size() <= 128)) &&
              (!('password' in data) || (data.password is string && data.password.size() <= 128)) &&
@@ -247,8 +251,8 @@ service cloud.firestore {
       allow list: if isAuthenticated() && (
         isRegionalPolice() ||
         (isPolice() &&
-         resource.data.role == 'receptionist' &&
-         matchesPoliceScope(resource.data.get('hotelAddress', {})))
+         'hotelAddress' in resource.data &&
+         matchesPoliceScope(resource.data.hotelAddress))
       );
 
       // Self-registration is strictly limited to the 'receptionist' role;
