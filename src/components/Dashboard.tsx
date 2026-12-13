@@ -613,6 +613,8 @@ export const Dashboard: React.FC = () => {
   const [selectedMessagePeerUid, setSelectedMessagePeerUid] = useState<string | null>(null);
   const [realtimeMsgToast, setRealtimeMsgToast] = useState<DirectMessageRecord | null>(null);
   const [showAnnouncementPopup, setShowAnnouncementPopup] = useState(false);
+  const [showStrictWarningModal, setShowStrictWarningModal] = useState(true);
+  const lastStrictWarningUidRef = React.useRef<string | null>(null);
   const [bannerAnnouncementDismissed, setBannerAnnouncementDismissed] = useState(false);
   const [acknowledgedAnnouncements, setAcknowledgedAnnouncements] = useState<Record<string, string>>({});
   const [nowTimestampMs, setNowTimestampMs] = useState(() => getAccurateNowMs());
@@ -2133,6 +2135,15 @@ export const Dashboard: React.FC = () => {
       setAcknowledgedAnnouncements({});
     }
   }, [myCommUid]);
+
+  React.useEffect(() => {
+    const uid = user?.uid || null;
+    if (!uid) return;
+    if (lastStrictWarningUidRef.current && lastStrictWarningUidRef.current !== uid) {
+      setShowStrictWarningModal(true);
+    }
+    lastStrictWarningUidRef.current = uid;
+  }, [user?.uid]);
 
   const acknowledgeAnnouncement = React.useCallback(
     (ann: AnnouncementRecord) => {
@@ -11858,28 +11869,6 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
               )}
             </AnimatePresence>
 
-            {/* Strict Warning Message (shown on Overview only, removed from Reports & Hotel Folders) */}
-            {activeTab === 'overview' && (
-              <div className="mb-8 bg-rose-50/80 border-l-4 border-rose-600 p-5 rounded-r-3xl shadow-sm">
-                <div className="flex items-start">
-                  <div className="w-10 h-10 rounded-xl bg-rose-100 border border-rose-200 flex items-center justify-center mr-4 shrink-0 text-rose-700">
-                    <ShieldAlert className="w-6 h-6" />
-                  </div>
-                  <div>
-                    <h4 className="text-rose-900 font-extrabold text-sm mb-1 uppercase tracking-widest flex items-center">
-                      ጥብቅ ማሳሰቢያ / STRICT WARNING
-                    </h4>
-                    <p className="text-rose-800 text-sm md:text-base leading-relaxed font-bold mb-1.5">
-                      በሆቴሉ ወይም አልጋ ቤት ውስጥ አልጋ የያዙ እንግዶችን ሳይመዘግብ የቀረ እና መረጃውን ሞልቶ ለፖሊስ ያልላከ ሪሴፕሽን ተጠያቂ ይሆናል፤ እንግዳው ለሚፈጥረው ለእያንዳንዱ ነገር ኃላፊነቱን የሚወስድ ይሆናል፡፡
-                    </p>
-                    <p className="text-rose-700 text-xs leading-relaxed font-medium italic opacity-90">
-                      Any receptionist who fails to register guests staying in the hotel or guest house and fails to send the information to the police will be held accountable; they will be responsible for everything the guest creates.
-                    </p>
-                  </div>
-                </div>
-              </div>
-            )}
-
             {activeTab === 'overview' && renderOverview()}
             {activeTab === 'users' && renderUserManagement()}
             {activeTab === 'hotels' && renderHotelDirectory()}
@@ -13636,9 +13625,85 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
         )}
       </AnimatePresence>
 
+      {/* Automatic Strict Warning Startup Notice Modal for All Users */}
+      <AnimatePresence>
+        {showStrictWarningModal && (
+          <div className="fixed inset-0 z-[120] flex items-center justify-center p-4 no-print">
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              className="absolute inset-0 bg-slate-950/75 backdrop-blur-md"
+            />
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95, y: 18 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.95, y: 18 }}
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="strict-warning-modal-title"
+              className="relative w-full max-w-xl bg-white rounded-3xl shadow-2xl border border-rose-300 overflow-hidden max-h-[90dvh] flex flex-col"
+            >
+              <div className="p-4 sm:p-5 bg-gradient-to-r from-rose-950 via-rose-900 to-slate-950 text-white flex items-center justify-between gap-3 shrink-0">
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-10 h-10 rounded-xl bg-rose-500 text-white flex items-center justify-center shrink-0 shadow-md">
+                    <ShieldAlert className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <h3
+                      id="strict-warning-modal-title"
+                      className="text-sm sm:text-base font-black text-rose-100 uppercase tracking-wider truncate"
+                    >
+                      ጥብቅ ማሳሰቢያ / STRICT WARNING
+                    </h3>
+                    <p className="text-[11px] text-rose-200/85 truncate">
+                      የቤንሻንጉል ጉሙዝ ክልል ፖሊስ ኮሚሽን · የግዴታ ማስታወቂያ
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowStrictWarningModal(false)}
+                  aria-label="ዝጋ / Close"
+                  className="p-1.5 rounded-lg text-rose-200 hover:text-white hover:bg-white/10 cursor-pointer transition"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <div className="p-5 sm:p-6 overflow-y-auto">
+                <div className="bg-rose-50/90 border-l-4 border-rose-600 p-4 sm:p-5 rounded-r-2xl space-y-3">
+                  <p className="text-rose-900 text-sm sm:text-base leading-relaxed font-extrabold">
+                    በሆቴሉ ወይም አልጋ ቤት ውስጥ አልጋ የያዙ እንግዶችን ሳይመዘግብ የቀረ እና መረጃውን ሞልቶ ለፖሊስ ያልላከ ሪሴፕሽን ተጠያቂ ይሆናል፤ እንግዳው ለሚፈጥረው ለእያንዳንዱ ነገር ኃላፊነቱን የሚወስድ ይሆናል፡፡
+                  </p>
+                  <p className="text-rose-700 text-xs sm:text-sm leading-relaxed font-semibold italic">
+                    Any receptionist who fails to register guests staying in the hotel or guest house and fails to send the information to the police will be held accountable; they will be responsible for everything the guest creates.
+                  </p>
+                </div>
+              </div>
+
+              <div className="p-4 sm:px-6 bg-slate-50 border-t border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shrink-0">
+                <p className="text-xs font-medium text-slate-600">
+                  ማሳሰቢያውን አንብበው ከጨረሱ በኋላ ዘግተው ወደ ሲስተሙ ይግቡ።
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setShowStrictWarningModal(false)}
+                  className="px-5 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs sm:text-sm font-extrabold inline-flex items-center justify-center gap-2 shadow-sm cursor-pointer transition shrink-0"
+                >
+                  <Check className="w-4 h-4" />
+                  <span>አንብቤያለሁ · ዝግተህ ግባ / Close &amp; Enter</span>
+                </button>
+              </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
       {/* Automatic On-Screen Announcement Modal Popup on Login / New Admin Broadcast */}
       <AnimatePresence>
-        {showAnnouncementPopup &&
+        {!showStrictWarningModal &&
+          showAnnouncementPopup &&
           profile?.role !== 'regional_police' &&
           unackActiveAnnouncements.length > 0 && (
             <div className="fixed inset-0 z-[115] flex items-center justify-center p-4 no-print">
