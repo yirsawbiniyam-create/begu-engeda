@@ -6,19 +6,19 @@ const SERVER_WRITE_PAUSE_KEY = 'begu_server_write_pause_until_v1';
 export const SPARK_FREE_DAILY_READ_LIMIT = 50_000;
 export const SPARK_PROJECT_SAFETY_TARGET = 45_000;
 
-// Per-device daily budgets calibrated so all concurrent hotels, local police, and regional admins
-// combined stay safely below Firebase Spark's 50,000 reads/day project limit.
+// Per-device daily budget enforced on the Regional Admin account so Spark's 50,000 reads/day
+// limit is tracked centrally while receptionists and local police operate uninterrupted.
 export const SPARK_DAILY_SOFT_CAP_BY_ROLE: Record<string, number> = {
-  regional_police: 8_000,
-  zone_police: 1_000,
-  city_police: 1_000,
-  wereda_police: 1_000,
-  kebele_police: 1_000,
-  receptionist: 300,
-  default: 400,
+  regional_police: 45_000,
+  zone_police: 45_000,
+  city_police: 45_000,
+  wereda_police: 45_000,
+  kebele_police: 45_000,
+  receptionist: 45_000,
+  default: 45_000,
 };
 
-const AUTO_SYNC_RATIO = 0.75; // Pause background/auto reads at 75%, reserving 25% for user-triggered actions
+const AUTO_SYNC_RATIO = 0.85; // Keep 15% headroom for user-triggered actions on Admin account
 
 interface DailyReadCounterState {
   dayKey: string;
@@ -73,8 +73,13 @@ function writeDailyState(state: DailyReadCounterState) {
   }
 }
 
-export function recordFirestoreReads(docCount: number): DailyReadCounterState {
+export function recordFirestoreReads(docCount: number, role?: string): DailyReadCounterState {
   const current = readDailyState();
+  // Read counting & local budget tracking applies strictly to Admin (regional_police);
+  // hotels and local police are not locally metered/throttled when sending or viewing reports.
+  if (role !== 'regional_police') {
+    return current;
+  }
   // Even an empty Firestore query counts as 1 minimum read when executed on the server
   const billable = Math.max(1, Math.floor(Number(docCount) || 0));
   const next: DailyReadCounterState = {
@@ -190,14 +195,15 @@ export function getDailyReadBudgetStatus(role?: string): {
     (role && SPARK_DAILY_SOFT_CAP_BY_ROLE[role]) || SPARK_DAILY_SOFT_CAP_BY_ROLE.default;
   const autoSyncCap = Math.floor(softCap * AUTO_SYNC_RATIO);
   const serverReadPaused = isServerReadQuotaPaused();
+  const enforceLocalCap = role === 'regional_police';
   return {
-    readsToday: current.reads,
+    readsToday: enforceLocalCap ? current.reads : 0,
     softCap,
     autoSyncCap,
-    remainingReads: Math.max(0, softCap - current.reads),
-    isAutoSyncPaused: serverReadPaused || current.reads >= autoSyncCap,
-    isNearCap: serverReadPaused || current.reads >= autoSyncCap,
-    isOverCap: serverReadPaused || current.reads >= softCap,
+    remainingReads: enforceLocalCap ? Math.max(0, softCap - current.reads) : softCap,
+    isAutoSyncPaused: serverReadPaused || (enforceLocalCap && current.reads >= autoSyncCap),
+    isNearCap: serverReadPaused || (enforceLocalCap && current.reads >= autoSyncCap),
+    isOverCap: serverReadPaused || (enforceLocalCap && current.reads >= softCap),
     isServerReadPaused: serverReadPaused,
   };
 }

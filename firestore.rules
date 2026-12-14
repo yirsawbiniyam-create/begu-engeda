@@ -147,12 +147,13 @@ service cloud.firestore {
     }
 
     function isValidDailyStats(data) {
-      let allowedFields = ['totalReports', 'lastDate', 'dailyCounts', 'updatedAt', 'seededAt'];
+      let allowedFields = ['totalReports', 'lastDate', 'dailyCounts', 'scopeCounts', 'updatedAt', 'seededAt'];
       return data.keys().hasAll(['totalReports']) &&
              data.keys().hasOnly(allowedFields) &&
              data.totalReports is int && data.totalReports >= 0 &&
              (!('lastDate' in data) || (data.lastDate is string && data.lastDate.size() == 10 && data.lastDate.matches('^\\d{4}-\\d{2}-\\d{2}$'))) &&
              (!('dailyCounts' in data) || (data.dailyCounts is map && data.dailyCounts.size() <= 1500)) &&
+             (!('scopeCounts' in data) || (data.scopeCounts is map && data.scopeCounts.size() <= 5000)) &&
              (!('updatedAt' in data) || isValidDateString(data.updatedAt)) &&
              (!('seededAt' in data) || isValidDateString(data.seededAt));
     }
@@ -363,7 +364,7 @@ service cloud.firestore {
       allow update: if isValidId(statId) && statId == 'daily' && isAuthenticated() &&
                     isValidDailyStats(request.resource.data) && (
                       isRegionalPolice() ||
-                      (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['totalReports', 'lastDate', 'dailyCounts', 'updatedAt']) &&
+                      (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['totalReports', 'lastDate', 'dailyCounts', 'scopeCounts', 'updatedAt']) &&
                        request.resource.data.totalReports == resource.data.get('totalReports', 0) + 1)
                     );
       allow delete: if isValidId(statId) && isRegionalPolice();

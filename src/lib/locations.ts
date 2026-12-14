@@ -153,7 +153,7 @@ export function normalizeLocationToken(val?: string | null): string {
   return trimmed.replace(/\s+/g, ' ');
 }
 
-function normalizeWeredaComparisonToken(val?: string | null): string {
+export function normalizeWeredaComparisonToken(val?: string | null): string {
   const token = normalizeLocationToken(val);
   if (!token) return '';
   if (token === 'ወረዳ አንድ' || token === 'ወረዳ ሁለት') return token;

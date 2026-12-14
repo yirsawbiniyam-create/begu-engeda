@@ -74,6 +74,7 @@
         "totalReports": { "type": "integer", "description": "Cumulative total reports submitted across the system" },
         "lastDate": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
         "dailyCounts": { "type": "object", "description": "Map of YYYY-MM-DD Ethiopia date key to daily submission count" },
+        "scopeCounts": { "type": "object", "description": "Map of scope key to per-jurisdiction report counters" },
         "updatedAt": { "type": "string", "format": "date-time" },
         "seededAt": { "type": "string", "format": "date-time" }
       },

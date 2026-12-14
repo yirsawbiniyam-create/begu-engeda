@@ -97,6 +97,7 @@ import {
   increment,
   writeBatch,
   deleteField,
+  documentId,
   type Query,
   type DocumentData,
   type QueryDocumentSnapshot
@@ -164,6 +165,7 @@ import {
   isWeredaRequiredForAddress,
   canonicalizeKebeleInput,
   normalizeLocationToken,
+  normalizeWeredaComparisonToken,
   normalizeKebele,
 } from '../lib/locations';
 import {
@@ -427,6 +429,96 @@ const compareReportsChronological = (
   return order === 'desc' ? idB.localeCompare(idA) : idA.localeCompare(idB);
 };
 
+const PHOTO_CHECKED_STORAGE_KEY = 'begu_photo_checked_v1';
+
+const loadPersistedPhotoCheckedSet = (): Set<string> => {
+  if (typeof window === 'undefined') return new Set();
+  try {
+    const raw = window.localStorage.getItem(PHOTO_CHECKED_STORAGE_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? new Set(parsed.map(String)) : new Set();
+  } catch {
+    return new Set();
+  }
+};
+
+const persistPhotoCheckedId = (reportId: string) => {
+  if (typeof window === 'undefined' || !reportId) return;
+  try {
+    const set = loadPersistedPhotoCheckedSet();
+    if (set.has(reportId)) return;
+    set.add(reportId);
+    const trimmed = Array.from(set).slice(-4000);
+    window.localStorage.setItem(PHOTO_CHECKED_STORAGE_KEY, JSON.stringify(trimmed));
+  } catch {
+    // Ignore storage errors
+  }
+};
+
+const sanitizeStatKeyToken = (val: unknown): string =>
+  String(val || '')
+    .trim()
+    .replace(/[.~*/[\]]+/g, '_');
+
+const buildScopeStatKeys = (
+  hotelAddress: Partial<StructuredAddress> | undefined | null,
+  receptionistUid?: string
+): string[] => {
+  const keys = new Set<string>();
+  const uidClean = sanitizeStatKeyToken(receptionistUid);
+  if (uidClean) keys.add(`u:${uidClean}`);
+  if (!hotelAddress || typeof hotelAddress !== 'object') return Array.from(keys);
+
+  const z = sanitizeStatKeyToken(normalizeLocationToken(hotelAddress.zone));
+  const c = sanitizeStatKeyToken(normalizeLocationToken(hotelAddress.city));
+  const w = sanitizeStatKeyToken(normalizeWeredaComparisonToken(hotelAddress.wereda));
+  const k = sanitizeStatKeyToken(normalizeKebele(hotelAddress.kebele));
+
+  if (z) keys.add(`z:${z}`);
+  if (c) keys.add(`c:${c}`);
+  if (w) keys.add(`w:${c || z}|${w}`);
+  if (k) keys.add(`k:${c || z}|${k}`);
+  return Array.from(keys);
+};
+
+const getUserScopeStatKey = (profile: any, uid?: string): string => {
+  if (!profile) return '';
+  if (profile.role === 'receptionist') {
+    const u = sanitizeStatKeyToken(uid);
+    return u ? `u:${u}` : '';
+  }
+  const jur = profile.policeJurisdiction || profile.jurisdiction || {};
+  const z = sanitizeStatKeyToken(normalizeLocationToken(jur.zone));
+  const c = sanitizeStatKeyToken(normalizeLocationToken(jur.city));
+  const w = sanitizeStatKeyToken(normalizeWeredaComparisonToken(jur.wereda));
+  const k = sanitizeStatKeyToken(normalizeKebele(jur.kebele));
+  if (profile.role === 'zone_police') return z ? `z:${z}` : '';
+  if (profile.role === 'city_police') return c ? `c:${c}` : '';
+  if (profile.role === 'wereda_police') return w ? `w:${c || z}|${w}` : c ? `c:${c}` : z ? `z:${z}` : '';
+  if (profile.role === 'kebele_police') return k ? `k:${c || z}|${k}` : '';
+  return '';
+};
+
+const computeSafeTailCursorId = (lastDocId: string, prevCursorId?: string): string => {
+  if (!lastDocId) return prevCursorId || '';
+  if (lastDocId.startsWith('zzz_')) {
+    const parts = lastDocId.split('_');
+    const tsMs = parts[1] ? parseInt(parts[1], 36) : NaN;
+    if (Number.isFinite(tsMs) && tsMs > 120_000) {
+      const safeId = `zzz_${(tsMs - 120_000).toString(36).padStart(9, '0')}`;
+      if (prevCursorId && prevCursorId.startsWith('zzz_') && safeId < prevCursorId) {
+        return prevCursorId;
+      }
+      return safeId;
+    }
+  }
+  if (prevCursorId && prevCursorId.startsWith('zzz_') && !lastDocId.startsWith('zzz_')) {
+    return prevCursorId;
+  }
+  return lastDocId;
+};
+
 // --- Main Dashboard ---
 
 export const Dashboard: React.FC = () => {
@@ -477,6 +569,28 @@ export const Dashboard: React.FC = () => {
     lastDate: string;
     loaded: boolean;
   }>({ totalReports: 0, dailyCounts: {}, lastDate: '', loaded: false });
+  const [exactTotalCount, setExactTotalCount] = useState<number | null>(null);
+  const exactTotalCountRef = React.useRef<number | null>(null);
+  const contiguousTailCreatedAtRef = React.useRef<string>('');
+  const totalCountVerifiedUidRef = React.useRef<string | null>(null);
+  const scopedTailCursorIdsRef = React.useRef<Record<string, string>>({});
+  const scopedArchiveCompleteRef = React.useRef<boolean>(false);
+  const prevScopeStatCountRef = React.useRef<number | null>(null);
+  const lastSyncedScopeStatCountRef = React.useRef<number | null>(null);
+  const currentScopeStatCountRef = React.useRef<number | null>(null);
+  const updateExactTotalCount = React.useCallback((count: number | null) => {
+    if (count === null || !Number.isFinite(count) || count < 0) return;
+    const clean = Math.floor(count);
+    exactTotalCountRef.current = clean;
+    setExactTotalCount(clean);
+    if (typeof window !== 'undefined' && activeScopeKeyRef.current) {
+      try {
+        window.localStorage.setItem(`begu_exact_total_${activeScopeKeyRef.current}`, String(clean));
+      } catch {
+        // Ignore storage quota errors
+      }
+    }
+  }, []);
   const [isSyncingStatsCounter, setIsSyncingStatsCounter] = useState(false);
   const statsBootstrapAttemptedRef = React.useRef(false);
   const isFlushingOutboxRef = React.useRef(false);
@@ -790,7 +904,11 @@ export const Dashboard: React.FC = () => {
     }
 
     // Never re-query Firestore for reports without deferred photo or already checked once
-    if (!report._hasDeferredPhoto || photoResolvedCheckedRef.current.has(reportId)) {
+    if (
+      !report._hasDeferredPhoto ||
+      photoResolvedCheckedRef.current.has(reportId) ||
+      loadPersistedPhotoCheckedSet().has(reportId)
+    ) {
       return null;
     }
     if (!canRunOptionalReadSync(profile?.role)) {
@@ -798,9 +916,10 @@ export const Dashboard: React.FC = () => {
     }
 
     photoResolvedCheckedRef.current.add(reportId);
+    persistPhotoCheckedId(reportId);
     try {
       const snap = await getDoc(doc(db, 'reports', reportId));
-      recordFirestoreReads(1);
+      recordFirestoreReads(1, profile?.role);
       const fetchedUrl = snap.exists() ? snap.data()?.idCardUrl : null;
       if (fetchedUrl && isSafeImageSrc(fetchedUrl)) {
         reportPhotoMapRef.current.set(reportId, fetchedUrl);
@@ -848,6 +967,14 @@ export const Dashboard: React.FC = () => {
             newestCreatedAt: cacheMetaRef.current.newestCreatedAt || copy[0]?.createdAt || nowIso,
             lastStaySyncAt: cacheMetaRef.current.lastStaySyncAt || nowIso,
             fullSyncAt: cacheMetaRef.current.fullSyncAt || Date.now(),
+            contiguousTailCreatedAt: contiguousTailCreatedAtRef.current,
+            exactTotalCount: exactTotalCountRef.current,
+            archiveComplete:
+              profile?.role === 'regional_police'
+                ? allArchiveLoadedRef.current
+                : scopedArchiveCompleteRef.current,
+            scopedTailCursorIds: { ...scopedTailCursorIdsRef.current },
+            scopeCountAtSync: lastSyncedScopeStatCountRef.current,
           });
         }
         return copy;
@@ -899,12 +1026,21 @@ export const Dashboard: React.FC = () => {
               }
             }
             await setDoc(doc(db, 'reports', item.id), payloadToWrite);
+            const scopeKeys = buildScopeStatKeys(
+              payloadToWrite?.hotelAddress,
+              payloadToWrite?.receptionistUid
+            );
+            const scopeCountsPatch: Record<string, any> = {};
+            scopeKeys.forEach((k) => {
+              scopeCountsPatch[k] = increment(1);
+            });
             await setDoc(
               doc(db, 'stats', 'daily'),
               {
                 totalReports: increment(1),
                 lastDate: item.reportDateKey,
                 dailyCounts: { [item.reportDateKey]: increment(1) },
+                ...(scopeKeys.length > 0 ? { scopeCounts: scopeCountsPatch } : {}),
                 updatedAt: new Date().toISOString(),
               },
               { merge: true }
@@ -2125,6 +2261,17 @@ export const Dashboard: React.FC = () => {
     return { reportsByDay, dailyGroupsMap, overviewEarliestMs };
   }, [reports, scopedRegisteredHotels, profile?.role, profile?.createdAt]);
 
+  const displayTotalReportsCount = React.useMemo(() => {
+    if (profile?.role === 'regional_police') {
+      return Math.max(
+        dailyStatsDoc.loaded ? dailyStatsDoc.totalReports : 0,
+        exactTotalCount ?? 0,
+        reports.length
+      );
+    }
+    return Math.max(exactTotalCount ?? 0, reports.length);
+  }, [profile?.role, dailyStatsDoc.loaded, dailyStatsDoc.totalReports, exactTotalCount, reports.length]);
+
   const myCommUid =
     profile?.role === 'regional_police' ? ADMIN_DESK_UID : user?.uid || '';
 
@@ -2338,9 +2485,34 @@ export const Dashboard: React.FC = () => {
       allArchiveLoadedRef.current = false;
       prevStatsTotalRef.current = null;
       lastScopedStatsTotalRef.current = null;
+      exactTotalCountRef.current = null;
+      setExactTotalCount(null);
+      contiguousTailCreatedAtRef.current = '';
+      statsBootstrapAttemptedRef.current = false;
+      totalCountVerifiedUidRef.current = null;
+      scopedTailCursorIdsRef.current = {};
+      scopedArchiveCompleteRef.current = false;
+      prevScopeStatCountRef.current = null;
+      lastSyncedScopeStatCountRef.current = null;
+      currentScopeStatCountRef.current = null;
       cacheMetaRef.current = { newestCreatedAt: '', lastStaySyncAt: '', fullSyncAt: 0 };
       setRealtimeToast(null);
       setLiveAlertReports([]);
+    }
+
+    if (typeof window !== 'undefined') {
+      try {
+        const savedTotalRaw = window.localStorage.getItem(`begu_exact_total_${scopeKey}`);
+        if (savedTotalRaw !== null) {
+          const parsedTotal = Number(savedTotalRaw);
+          if (Number.isFinite(parsedTotal) && parsedTotal >= 0) {
+            exactTotalCountRef.current = Math.floor(parsedTotal);
+            setExactTotalCount(Math.floor(parsedTotal));
+          }
+        }
+      } catch {
+        // Ignore storage parse failures
+      }
     }
 
     let fullSyncCompleted = false;
@@ -2375,6 +2547,28 @@ export const Dashboard: React.FC = () => {
 
       if (cachedReportsSnap?.statsTotalAtSync !== undefined && cachedReportsSnap?.statsTotalAtSync !== null) {
         lastScopedStatsTotalRef.current = cachedReportsSnap.statsTotalAtSync;
+      }
+      if (cachedReportsSnap?.scopeCountAtSync !== undefined && cachedReportsSnap?.scopeCountAtSync !== null) {
+        lastSyncedScopeStatCountRef.current = cachedReportsSnap.scopeCountAtSync;
+      }
+      if (cachedReportsSnap?.scopedTailCursorIds && typeof cachedReportsSnap.scopedTailCursorIds === 'object') {
+        scopedTailCursorIdsRef.current = { ...cachedReportsSnap.scopedTailCursorIds };
+      }
+      if (cachedReportsSnap?.archiveComplete) {
+        if (profile.role === 'regional_police') {
+          allArchiveLoadedRef.current = true;
+        } else {
+          scopedArchiveCompleteRef.current = true;
+        }
+      }
+      if (cachedReportsSnap?.exactTotalCount !== undefined && cachedReportsSnap?.exactTotalCount !== null) {
+        const cachedExact = Number(cachedReportsSnap.exactTotalCount);
+        if (Number.isFinite(cachedExact) && cachedExact >= 0 && cachedExact > (exactTotalCountRef.current ?? -1)) {
+          updateExactTotalCount(cachedExact);
+        }
+      }
+      if (cachedReportsSnap?.contiguousTailCreatedAt && !contiguousTailCreatedAtRef.current) {
+        contiguousTailCreatedAtRef.current = cachedReportsSnap.contiguousTailCreatedAt;
       }
 
       if ((cachedReportsSnap?.reports?.length || pendingOutboxReports.length > 0) && !fullSyncCompleted) {
@@ -2475,11 +2669,15 @@ export const Dashboard: React.FC = () => {
         fullSyncAt: nextFullSync,
       };
       saveCachedReportSnapshot(scopeKey, {
-        reports: sortedData.slice(0, 1500),
+        reports: sortedData,
         newestCreatedAt,
         lastStaySyncAt: nextStaySync,
         fullSyncAt: nextFullSync,
         statsTotalAtSync: dailyStatsTotalRef.current,
+        exactTotalCount: exactTotalCountRef.current,
+        archiveComplete: scopedArchiveCompleteRef.current,
+        scopedTailCursorIds: { ...scopedTailCursorIdsRef.current },
+        scopeCountAtSync: lastSyncedScopeStatCountRef.current,
       });
     };
 
@@ -2544,7 +2742,7 @@ export const Dashboard: React.FC = () => {
         try {
           const snapshot = await getDocs(query(collection(db, 'users'), limit(500)));
           if (isEffectCancelled) return;
-          recordFirestoreReads(snapshot.size);
+          recordFirestoreReads(snapshot.size, profile.role);
           const usersData = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }));
           setAllUsers(usersData);
           void saveCachedUsersSnapshot(scopeKey, usersData);
@@ -2618,7 +2816,7 @@ export const Dashboard: React.FC = () => {
               : query(collection(db, 'users'), where(userJurKey, '==', userJurVal), limit(250));
             const snapshot = await getDocs(q);
             if (isEffectCancelled) return latestScopedHotelUsers;
-            recordFirestoreReads(snapshot.size);
+            recordFirestoreReads(snapshot.size, profile.role);
             snapshot.docs.forEach((d) => collectedDocs.push({ id: d.id, ...d.data() }));
             if (snapshot.docs.length < 250) break;
             lastDoc = snapshot.docs[snapshot.docs.length - 1];
@@ -2651,18 +2849,44 @@ export const Dashboard: React.FC = () => {
       const fetchPaginatedByField = async (
         field: string,
         value: string,
-        maxPages = 4
-      ): Promise<any[]> => {
+        maxPages = 25,
+        startAfterDocId?: string
+      ): Promise<{ docs: any[]; hitPageLimit: boolean }> => {
         const docs: any[] = [];
+        const queryKey = `${field}::${value}`;
         let cursor: QueryDocumentSnapshot<DocumentData> | null = null;
+        let hitPageLimit = false;
+        let lastFetchedDocId = '';
         for (let page = 0; page < maxPages; page += 1) {
-          if (page > 0 && !canRunOptionalReadSync(profile.role)) break;
+          if (page > 0 && !canRunOptionalReadSync(profile.role)) {
+            hitPageLimit = true;
+            break;
+          }
           const pageQuery = cursor
-            ? query(collection(db, 'reports'), where(field, '==', value), startAfter(cursor), limit(400))
-            : query(collection(db, 'reports'), where(field, '==', value), limit(400));
+            ? query(
+                collection(db, 'reports'),
+                where(field, '==', value),
+                orderBy(documentId()),
+                startAfter(cursor),
+                limit(400)
+              )
+            : startAfterDocId
+              ? query(
+                  collection(db, 'reports'),
+                  where(field, '==', value),
+                  orderBy(documentId()),
+                  startAfter(startAfterDocId),
+                  limit(400)
+                )
+              : query(
+                  collection(db, 'reports'),
+                  where(field, '==', value),
+                  orderBy(documentId()),
+                  limit(400)
+                );
           const snap = await getDocs(pageQuery);
           if (isEffectCancelled) break;
-          recordFirestoreReads(snap.size);
+          recordFirestoreReads(snap.size, profile.role);
           snap.docs.forEach((d) =>
             docs.push({
               id: d.id,
@@ -2670,10 +2894,22 @@ export const Dashboard: React.FC = () => {
               ...d.data(),
             })
           );
+          if (snap.docs.length > 0) {
+            lastFetchedDocId = snap.docs[snap.docs.length - 1].id;
+          }
           if (snap.docs.length < 400) break;
+          if (page === maxPages - 1) {
+            hitPageLimit = true;
+          }
           cursor = snap.docs[snap.docs.length - 1];
         }
-        return docs;
+        if (lastFetchedDocId) {
+          scopedTailCursorIdsRef.current[queryKey] = computeSafeTailCursorId(
+            lastFetchedDocId,
+            scopedTailCursorIdsRef.current[queryKey]
+          );
+        }
+        return { docs, hitPageLimit };
       };
 
       const fetchScopedReportsOnce = async (trigger: 'initial' | 'background' | 'manual' | 'stats' = 'initial') => {
@@ -2681,52 +2917,90 @@ export const Dashboard: React.FC = () => {
         const { cachedReportsSnap } = await cacheHydrationPromise;
         if (isEffectCancelled) return;
 
+        const hasCompleteArchive = Boolean(
+          scopedArchiveCompleteRef.current || cachedReportsSnap?.archiveComplete
+        );
+        const myScopeKey = getUserScopeStatKey(profile, user?.uid);
+        const serverScopeCount = currentScopeStatCountRef.current;
+        const scopeChangedSinceSync =
+          serverScopeCount !== null
+            ? lastSyncedScopeStatCountRef.current === null ||
+              serverScopeCount > lastSyncedScopeStatCountRef.current
+            : dailyStatsTotalRef.current !== null &&
+              (lastScopedStatsTotalRef.current === null ||
+                dailyStatsTotalRef.current > lastScopedStatsTotalRef.current);
+
         if (trigger === 'initial') {
           const hasFreshCache = Boolean(
             cachedReportsSnap?.reports?.length &&
-              isTimestampFresh(cachedReportsSnap.fullSyncAt, SCOPED_REPORTS_TTL_MS)
+              (hasCompleteArchive ||
+                isTimestampFresh(cachedReportsSnap.fullSyncAt, SCOPED_REPORTS_TTL_MS))
           );
           const statsHasNewerReports =
             dailyStatsTotalRef.current !== null &&
             (cachedReportsSnap?.statsTotalAtSync === undefined ||
               cachedReportsSnap?.statsTotalAtSync === null ||
               dailyStatsTotalRef.current > cachedReportsSnap.statsTotalAtSync);
-          if (hasFreshCache && !statsHasNewerReports) {
+          if (hasFreshCache && !statsHasNewerReports && !scopeChangedSinceSync) {
             return;
           }
           if (!canRunOptionalReadSync(profile.role)) return;
-          if (!claimQueryCooldown(`scoped_reports_${scopeKey}`, 20_000)) return;
+          if (!claimQueryCooldown(`scoped_reports_${scopeKey}`, 10_000)) return;
         } else if (trigger === 'background' || trigger === 'stats') {
           if (!canRunAutoSync(profile.role)) return;
-          if (
-            dailyStatsTotalRef.current !== null &&
-            lastScopedStatsTotalRef.current !== null &&
-            dailyStatsTotalRef.current <= lastScopedStatsTotalRef.current
-          ) {
+          if (hasCompleteArchive && !scopeChangedSinceSync) {
             return;
           }
           if (
             !claimQueryCooldown(
               trigger === 'stats' ? `scoped_reports_stats_${scopeKey}` : `scoped_reports_bg_${scopeKey}`,
-              trigger === 'stats' ? 45_000 : 120_000
+              trigger === 'stats' ? 5_000 : 120_000
             )
           ) {
             return;
           }
         } else if (trigger === 'manual') {
-          if (!canRunOptionalReadSync(profile.role)) {
-            setSparkQuotaNotice(
-              'የዛሬው የነጻ 50,000 Read ገደብ ጥበቃ ላይ ስለሆነ በተቀመጠው መረጃ እየሰራ ነው።'
-            );
-            return;
-          }
+          if (!canRunOptionalReadSync(profile.role)) return;
         }
+
+        const useIncrementalCursor =
+          hasCompleteArchive && trigger !== 'manual' && reportsMapRef.current.size > 0;
 
         try {
           let rawData: any[] = [];
+          let hitPaginationCap = false;
+
+          // Verify exact lifetime total count via 1-read aggregation for unambiguous scopes
+          const verifyScopedExactCount = async (field: string, value: string) => {
+            if (!field || !value || !canRunOptionalReadSync(profile.role)) return;
+            try {
+              const aggSnap = await getCountFromServer(
+                query(collection(db, 'reports'), where(field, '==', value))
+              );
+              if (isEffectCancelled) return;
+              const serverCount = aggSnap.data().count || 0;
+              recordFirestoreReads(Math.max(1, Math.ceil(serverCount / 1000)), profile.role);
+              updateExactTotalCount(serverCount);
+            } catch {
+              // Non-fatal; fallback to full paginated length
+            }
+          };
+
           if (profile.role === 'receptionist') {
             if (!user?.uid) return;
-            rawData = await fetchPaginatedByField('receptionistUid', user.uid, 4);
+            const cursorId = useIncrementalCursor
+              ? scopedTailCursorIdsRef.current[`receptionistUid::${user.uid}`]
+              : undefined;
+            const [res] = await Promise.all([
+              fetchPaginatedByField('receptionistUid', user.uid, 25, cursorId),
+              totalCountVerifiedUidRef.current !== user.uid || trigger !== 'initial'
+                ? verifyScopedExactCount('receptionistUid', user.uid).then(() => {
+                    totalCountVerifiedUidRef.current = user.uid;
+                  })
+                : Promise.resolve(),
+            ]);
+            rawData = res.docs;
+            hitPaginationCap = res.hitPageLimit;
           } else if (profile.role === 'kebele_police') {
             const knownHotels = await Promise.race([
               scopedUsersReadyPromise,
@@ -2750,8 +3024,17 @@ export const Dashboard: React.FC = () => {
 
             const dedupMap = new Map<string, any>();
             if (rawKebele) {
-              const docs = await fetchPaginatedByField('hotelAddress.kebele', rawKebele, 4);
-              docs.forEach((d) => {
+              const cursorId = useIncrementalCursor
+                ? scopedTailCursorIdsRef.current[`hotelAddress.kebele::${rawKebele}`]
+                : undefined;
+              const res = await fetchPaginatedByField(
+                'hotelAddress.kebele',
+                rawKebele,
+                25,
+                cursorId
+              );
+              hitPaginationCap = hitPaginationCap || res.hitPageLimit;
+              res.docs.forEach((d) => {
                 if (d?.id) dedupMap.set(d.id, d);
               });
             }
@@ -2771,8 +3054,17 @@ export const Dashboard: React.FC = () => {
               const fallbackField = localJur.city ? 'hotelAddress.city' : 'hotelAddress.zone';
               const fallbackVal = String(localJur.city || localJur.zone).trim();
               if (fallbackVal) {
-                const fallbackDocs = await fetchPaginatedByField(fallbackField, fallbackVal, 4);
-                fallbackDocs.forEach((d) => {
+                const fbCursorId = useIncrementalCursor
+                  ? scopedTailCursorIdsRef.current[`${fallbackField}::${fallbackVal}`]
+                  : undefined;
+                const fallbackRes = await fetchPaginatedByField(
+                  fallbackField,
+                  fallbackVal,
+                  25,
+                  fbCursorId
+                );
+                hitPaginationCap = hitPaginationCap || fallbackRes.hitPageLimit;
+                fallbackRes.docs.forEach((d) => {
                   if (d?.id) dedupMap.set(d.id, d);
                 });
                 scopedMatches = Array.from(dedupMap.values()).filter((r: any) =>
@@ -2808,12 +3100,35 @@ export const Dashboard: React.FC = () => {
               return;
             }
 
-            rawData = await fetchPaginatedByField(jurisdictionKey, jurisdictionValue, 4);
+            const shouldCheckExactAgg =
+              (profile.role === 'zone_police' || profile.role === 'city_police') &&
+              (totalCountVerifiedUidRef.current !== (user?.uid || profile.role) || trigger !== 'initial');
+
+            const cursorId = useIncrementalCursor
+              ? scopedTailCursorIdsRef.current[`${jurisdictionKey}::${jurisdictionValue}`]
+              : undefined;
+
+            const [res] = await Promise.all([
+              fetchPaginatedByField(jurisdictionKey, jurisdictionValue, 25, cursorId),
+              shouldCheckExactAgg
+                ? verifyScopedExactCount(jurisdictionKey, jurisdictionValue).then(() => {
+                    totalCountVerifiedUidRef.current = user?.uid || profile.role;
+                  })
+                : Promise.resolve(),
+            ]);
+            rawData = res.docs;
+            hitPaginationCap = res.hitPageLimit;
           }
 
           if (isEffectCancelled) return;
           if (dailyStatsTotalRef.current !== null) {
             lastScopedStatsTotalRef.current = dailyStatsTotalRef.current;
+          }
+          if (myScopeKey && currentScopeStatCountRef.current !== null) {
+            lastSyncedScopeStatCountRef.current = currentScopeStatCountRef.current;
+          }
+          if (!hitPaginationCap) {
+            scopedArchiveCompleteRef.current = true;
           }
           fullSyncCompleted = true;
 
@@ -2836,24 +3151,33 @@ export const Dashboard: React.FC = () => {
           }
 
           const lightData = ingestLightReports(scopedData);
-          const sortedData = lightData.sort((a: any, b: any) =>
-            compareReportsChronological(a, b, 'desc')
-          );
-
           const nextMap = new Map<string, any>();
-          // Preserve any locally queued outbox entries until flushed to server
-          reportsMapRef.current.forEach((existingVal, existingId) => {
-            if (existingVal?._hasPendingWrites) {
-              nextMap.set(existingId, existingVal);
-            }
-          });
-          sortedData.forEach((r: any) => {
+          if (useIncrementalCursor) {
+            // Merge new delta records on top of already-cached read-once records
+            reportsMapRef.current.forEach((existingVal, existingId) => {
+              if (existingId && existingVal) {
+                nextMap.set(existingId, existingVal);
+              }
+            });
+          } else {
+            // Preserve any locally queued outbox entries until flushed to server
+            reportsMapRef.current.forEach((existingVal, existingId) => {
+              if (existingVal?._hasPendingWrites) {
+                nextMap.set(existingId, existingVal);
+              }
+            });
+          }
+          lightData.forEach((r: any) => {
             if (r?.id) nextMap.set(r.id, r);
           });
           const mergedSorted = Array.from(nextMap.values()).sort((a: any, b: any) =>
             compareReportsChronological(a, b, 'desc')
           );
           reportsMapRef.current = nextMap;
+
+          if (!hitPaginationCap && (exactTotalCountRef.current === null || mergedSorted.length > exactTotalCountRef.current)) {
+            updateExactTotalCount(mergedSorted.length);
+          }
 
           const newlyAdded = isFirstLoad.current
             ? []
@@ -2918,7 +3242,7 @@ export const Dashboard: React.FC = () => {
       try {
         const snap = await getDocs(query(collection(db, 'wanted_persons'), limit(150)));
         if (isEffectCancelled) return;
-        recordFirestoreReads(snap.size);
+        recordFirestoreReads(snap.size, profile.role);
         const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
         setWantedPersons(list);
         void saveCachedCollectionSnapshot('wanted_persons', list);
@@ -2940,7 +3264,7 @@ export const Dashboard: React.FC = () => {
       try {
         const snap = await getDocs(query(collection(db, 'police_contacts'), limit(150)));
         if (isEffectCancelled) return;
-        recordFirestoreReads(snap.size);
+        recordFirestoreReads(snap.size, profile.role);
         const contacts = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
         setPoliceContacts(contacts);
         void saveCachedCollectionSnapshot('police_contacts', contacts);
@@ -2965,7 +3289,7 @@ export const Dashboard: React.FC = () => {
         try {
           const snapshot = await getDocs(query(collection(db, 'pre_registered_users'), limit(500)));
           if (isEffectCancelled) return;
-          recordFirestoreReads(snapshot.size);
+          recordFirestoreReads(snapshot.size, profile.role);
           const preData = snapshot.docs.map((d) => ({ id: d.id, isPreRegistered: true, ...d.data() }));
           setPreRegisteredList(preData);
           void saveCachedCollectionSnapshot('pre_registered_users', preData);
@@ -3005,11 +3329,11 @@ export const Dashboard: React.FC = () => {
           if (!snapshot.metadata?.fromCache && !snapshot.metadata?.hasPendingWrites) {
             if (isFirstDmServerSnap) {
               isFirstDmServerSnap = false;
-              recordFirestoreReads(snapshot.size || 1);
+              recordFirestoreReads(snapshot.size || 1, profile.role);
             } else {
               const changeCount = snapshot.docChanges().length;
               if (changeCount > 0) {
-                recordFirestoreReads(changeCount);
+                recordFirestoreReads(changeCount, profile.role);
               }
             }
           }
@@ -3133,7 +3457,7 @@ export const Dashboard: React.FC = () => {
         if (profile.role === 'regional_police') {
           const snap = await getDocs(query(collection(db, 'announcements'), limit(30)));
           if (isEffectCancelled) return;
-          recordFirestoreReads(snap.size);
+          recordFirestoreReads(snap.size, profile.role);
           mergedList = snap.docs.map((d) => ({ id: d.id, ...(d.data() as any) }));
         } else {
           const roleAudience = profile.role === 'receptionist' ? 'hotels' : 'police';
@@ -3142,7 +3466,7 @@ export const Dashboard: React.FC = () => {
             getDocs(query(collection(db, 'announcements'), where('targetAudience', '==', roleAudience), limit(20))),
           ]);
           if (isEffectCancelled) return;
-          recordFirestoreReads(allSnap.size + roleSnap.size);
+          recordFirestoreReads(allSnap.size + roleSnap.size, profile.role);
           const map = new Map<string, AnnouncementRecord>();
           allSnap.docs.forEach((d) => map.set(d.id, { id: d.id, ...(d.data() as any) }));
           roleSnap.docs.forEach((d) => map.set(d.id, { id: d.id, ...(d.data() as any) }));
@@ -3161,18 +3485,30 @@ export const Dashboard: React.FC = () => {
       void fetchAnnouncementsOnce('background');
     }, ANNOUNCEMENTS_CACHE_TTL_MS);
 
-    // Single-document summary counter listener (1 Read total; triggers delta getDocs for regional_police when new reports arrive)
+    // Single-document summary counter listener (1 Read total; triggers delta getDocs for regional_police or affected local scope)
+    const myScopeStatKey = getUserScopeStatKey(profile, user?.uid);
     const unsubDailyStats = onSnapshot(
       doc(db, 'stats', 'daily'),
       (statSnap) => {
         if (isEffectCancelled) return;
         const isFromCache = Boolean(statSnap.metadata?.fromCache);
         if (!isFromCache) {
-          recordFirestoreReads(1);
+          recordFirestoreReads(1, profile.role);
         }
         if (statSnap.exists()) {
           const data = statSnap.data() || {};
           const nextTotal = Number(data.totalReports || 0);
+          const scopeCountsObj =
+            data.scopeCounts && typeof data.scopeCounts === 'object' ? data.scopeCounts : null;
+          const hasMyScopeKey =
+            Boolean(myScopeStatKey) &&
+            Boolean(scopeCountsObj) &&
+            Object.prototype.hasOwnProperty.call(scopeCountsObj, myScopeStatKey);
+          const nextScopeCount = hasMyScopeKey ? Number(scopeCountsObj[myScopeStatKey] || 0) : null;
+          if (!isFromCache && nextScopeCount !== null) {
+            currentScopeStatCountRef.current = nextScopeCount;
+          }
+
           setDailyStatsDoc({
             totalReports: nextTotal,
             dailyCounts:
@@ -3182,11 +3518,13 @@ export const Dashboard: React.FC = () => {
           });
           if (
             !isFromCache &&
-            prevStatsTotalRef.current !== null &&
-            nextTotal > prevStatsTotalRef.current &&
             canRunOptionalReadSync(profile.role)
           ) {
-            if (profile.role === 'regional_police') {
+            if (
+              profile.role === 'regional_police' &&
+              prevStatsTotalRef.current !== null &&
+              nextTotal > prevStatsTotalRef.current
+            ) {
               if (deltaFetchTimerRef.current) {
                 clearTimeout(deltaFetchTimerRef.current);
               }
@@ -3197,23 +3535,89 @@ export const Dashboard: React.FC = () => {
               ['zone_police', 'city_police', 'wereda_police', 'kebele_police'].includes(profile.role) &&
               canRunAutoSync(profile.role)
             ) {
-              if (deltaFetchTimerRef.current) {
-                clearTimeout(deltaFetchTimerRef.current);
+              const shouldTriggerScopedSync =
+                nextScopeCount !== null
+                  ? (prevScopeStatCountRef.current !== null &&
+                      nextScopeCount > prevScopeStatCountRef.current) ||
+                    (prevScopeStatCountRef.current === null &&
+                      lastSyncedScopeStatCountRef.current !== null &&
+                      nextScopeCount > lastSyncedScopeStatCountRef.current)
+                  : prevStatsTotalRef.current !== null && nextTotal > prevStatsTotalRef.current;
+
+              if (shouldTriggerScopedSync) {
+                if (deltaFetchTimerRef.current) {
+                  clearTimeout(deltaFetchTimerRef.current);
+                }
+                deltaFetchTimerRef.current = setTimeout(() => {
+                  scopedRefreshRef.current('stats');
+                }, 650);
               }
-              deltaFetchTimerRef.current = setTimeout(() => {
-                scopedRefreshRef.current('stats');
-              }, 900);
             }
           }
           if (!isFromCache) {
             prevStatsTotalRef.current = nextTotal;
             dailyStatsTotalRef.current = nextTotal;
+            if (nextScopeCount !== null) {
+              prevScopeStatCountRef.current = nextScopeCount;
+            }
             if (lastScopedStatsTotalRef.current === null) {
               lastScopedStatsTotalRef.current = nextTotal;
+            }
+            if (
+              profile.role === 'regional_police' &&
+              totalCountVerifiedUidRef.current !== (user?.uid || 'regional') &&
+              canRunOptionalReadSync(profile.role)
+            ) {
+              totalCountVerifiedUidRef.current = user?.uid || 'regional';
+              void (async () => {
+                try {
+                  const todayKey = getEthiopiaDayKey(getAccurateNow());
+                  const { startIso, endIso } = getEthiopiaDayUtcRange(todayKey);
+                  const [totalAgg, todayAgg] = await Promise.all([
+                    getCountFromServer(collection(db, 'reports')),
+                    getCountFromServer(
+                      query(
+                        collection(db, 'reports'),
+                        where('createdAt', '>=', startIso),
+                        where('createdAt', '<=', endIso)
+                      )
+                    ),
+                  ]);
+                  const serverTotal = totalAgg.data().count || 0;
+                  const serverToday = todayAgg.data().count || 0;
+                  recordFirestoreReads(Math.max(1, Math.ceil(serverTotal / 1000)) + 1, profile.role);
+                  updateExactTotalCount(serverTotal);
+
+                  const existingTodayCount = Number(data.dailyCounts?.[todayKey] || 0);
+                  if (
+                    serverTotal > nextTotal ||
+                    serverToday > existingTodayCount ||
+                    !data.seededAt
+                  ) {
+                    const nowIso = getAccurateNow().toISOString();
+                    await setDoc(
+                      doc(db, 'stats', 'daily'),
+                      {
+                        totalReports: Math.max(serverTotal, nextTotal),
+                        lastDate: todayKey,
+                        dailyCounts: { [todayKey]: Math.max(serverToday, existingTodayCount) },
+                        seededAt: data.seededAt || nowIso,
+                        updatedAt: nowIso,
+                      },
+                      { merge: true }
+                    );
+                  }
+                } catch (reconcileErr) {
+                  if (isQuotaExceededError(reconcileErr)) {
+                    markServerReadQuotaPaused();
+                  }
+                }
+              })();
             }
           }
         } else if (!isFromCache && profile.role === 'regional_police' && !statsBootstrapAttemptedRef.current) {
           statsBootstrapAttemptedRef.current = true;
+          totalCountVerifiedUidRef.current = user?.uid || 'regional';
           void (async () => {
             try {
               const todayKey = getEthiopiaDayKey(getAccurateNow());
@@ -3228,9 +3632,10 @@ export const Dashboard: React.FC = () => {
                   )
                 ),
               ]);
-              recordFirestoreReads(2);
               const totalCount = totalAgg.data().count || 0;
               const todayCount = todayAgg.data().count || 0;
+              recordFirestoreReads(Math.max(1, Math.ceil(totalCount / 1000)) + 1, profile.role);
+              updateExactTotalCount(totalCount);
               const nowIso = getAccurateNow().toISOString();
               await setDoc(
                 doc(db, 'stats', 'daily'),
@@ -3294,9 +3699,10 @@ export const Dashboard: React.FC = () => {
           )
         ),
       ]);
-      recordFirestoreReads(2);
       const totalCount = totalAgg.data().count || 0;
       const todayCount = todayAgg.data().count || 0;
+      recordFirestoreReads(Math.max(1, Math.ceil(totalCount / 1000)) + 1, profile.role);
+      updateExactTotalCount(totalCount);
       const nowIso = getAccurateNow().toISOString();
       await setDoc(
         doc(db, 'stats', 'daily'),
@@ -3340,6 +3746,13 @@ export const Dashboard: React.FC = () => {
         setReports(merged);
         setNotifications(merged.filter((r: any) => !r.isReadByPolice && r.isWantedMatch));
         setHasMoreReports(false);
+        if (
+          dailyStatsTotalRef.current !== null &&
+          dailyStatsTotalRef.current > merged.length &&
+          cacheMetaRef.current.newestCreatedAt
+        ) {
+          regionalDeltaSyncRef.current();
+        }
         return;
       }
 
@@ -3386,26 +3799,18 @@ export const Dashboard: React.FC = () => {
 
           const scopeKey = buildReportScopeKey(user?.uid, profile);
           const BATCH_SIZE = 250;
-          const MAX_ARCHIVE_DOCS_PER_RUN = 2500;
-          let fetchedInThisRun = 0;
-          let cursor: QueryDocumentSnapshot<DocumentData> | null = null;
-          let oldestCachedCreatedAt = '';
-
-          if (!forceRefresh && allArchiveMapRef.current.size > 0) {
-            const cachedSorted = Array.from(allArchiveMapRef.current.values()).sort((a: any, b: any) =>
-              compareReportsChronological(a, b, 'desc')
-            );
-            const oldestItem = cachedSorted[cachedSorted.length - 1];
-            if (oldestItem?.createdAt) {
-              oldestCachedCreatedAt = String(oldestItem.createdAt);
-            }
-          }
+          let cursor: QueryDocumentSnapshot<DocumentData> | null = forceRefresh
+            ? null
+            : oldestReportCursorRef.current;
+          const oldestCachedCreatedAt =
+            !forceRefresh && !cursor ? contiguousTailCreatedAtRef.current : '';
 
           let keepGoing = true;
+          let batchesLoaded = 0;
           while (keepGoing) {
-            if (!canRunOptionalReadSync(profile.role) || fetchedInThisRun >= MAX_ARCHIVE_DOCS_PER_RUN) {
+            if (!canRunOptionalReadSync(profile.role)) {
               setSparkQuotaNotice(
-                'የዕለቱን ነጻ 50,000 Spark Read ገደብ ለመጠበቅ ተጨማሪ የቆየ መዝገብ መጫን ተገድቧል፤ የተጫኑት መዝገቦች በሙሉ ይሰራሉ።'
+                'የዕለቱን ነጻ 50,000 Spark Read ገደብ ለመጠበቅ ተጨማሪ የቆየ መዝገብ መጫን ለዛሬ ተገድቧል፤ የተጫኑት መዝገቦች በሙሉ ተቀምጠዋል።'
               );
               break;
             }
@@ -3430,8 +3835,7 @@ export const Dashboard: React.FC = () => {
                   );
 
             const snap = await getDocs(batchQuery);
-            recordFirestoreReads(snap.size);
-            fetchedInThisRun += snap.size;
+            recordFirestoreReads(snap.size, profile.role);
             if (snap.empty) {
               keepGoing = false;
               break;
@@ -3462,6 +3866,25 @@ export const Dashboard: React.FC = () => {
 
             cursor = snap.docs[snap.docs.length - 1];
             oldestReportCursorRef.current = cursor;
+            const tailCreatedAt = String(cursor.data()?.createdAt || '');
+            if (tailCreatedAt) {
+              contiguousTailCreatedAtRef.current = tailCreatedAt;
+            }
+            batchesLoaded += 1;
+
+            if (batchesLoaded % 4 === 0 && sortedBatch.length > 0) {
+              const nowIso = new Date().toISOString();
+              void saveCachedReportSnapshot(scopeKey, {
+                reports: sortedBatch,
+                newestCreatedAt: sortedBatch[0]?.createdAt || nowIso,
+                lastStaySyncAt: nowIso,
+                fullSyncAt: Date.now(),
+                contiguousTailCreatedAt: contiguousTailCreatedAtRef.current,
+                exactTotalCount: exactTotalCountRef.current,
+                archiveComplete: false,
+              });
+            }
+
             if (snap.docs.length < BATCH_SIZE) {
               keepGoing = false;
             }
@@ -3477,14 +3900,20 @@ export const Dashboard: React.FC = () => {
             compareReportsChronological(a, b, 'desc')
           );
           if (finalSorted.length > 0) {
+            if (!keepGoing && (exactTotalCountRef.current === null || finalSorted.length > exactTotalCountRef.current)) {
+              updateExactTotalCount(finalSorted.length);
+            }
             const newest = finalSorted[0]?.createdAt || new Date().toISOString();
             const nowIso = new Date().toISOString();
             cacheMetaRef.current = { newestCreatedAt: newest, lastStaySyncAt: nowIso, fullSyncAt: Date.now() };
             void saveCachedReportSnapshot(scopeKey, {
-              reports: finalSorted.slice(0, 3000),
+              reports: finalSorted,
               newestCreatedAt: newest,
               lastStaySyncAt: nowIso,
               fullSyncAt: Date.now(),
+              contiguousTailCreatedAt: contiguousTailCreatedAtRef.current,
+              exactTotalCount: exactTotalCountRef.current,
+              archiveComplete: allArchiveLoadedRef.current,
             });
           }
         } catch (err) {
@@ -3560,10 +3989,13 @@ export const Dashboard: React.FC = () => {
         fullSyncAt: cacheMetaRef.current.fullSyncAt || Date.now(),
       };
       void saveCachedReportSnapshot(scopeKey, {
-        reports: sorted.slice(0, 1500),
+        reports: sorted,
         newestCreatedAt,
         lastStaySyncAt: nowIso,
         fullSyncAt: Date.now(),
+        contiguousTailCreatedAt: contiguousTailCreatedAtRef.current,
+        exactTotalCount: exactTotalCountRef.current,
+        archiveComplete: allArchiveLoadedRef.current,
       });
     };
 
@@ -3582,7 +4014,7 @@ export const Dashboard: React.FC = () => {
             limit(50)
           )
         );
-        recordFirestoreReads(deltaSnap.size);
+        recordFirestoreReads(deltaSnap.size, profile.role);
         if (cancelled || deltaSnap.empty) return;
         const rawDocs = deltaSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
         const lightDocs = stripAndCacheBatch(rawDocs);
@@ -3649,9 +4081,19 @@ export const Dashboard: React.FC = () => {
 
         const shouldFetchToday =
           isExplicitForceSync ||
-          (!alreadyFetchedCurrentToday && claimQueryCooldown(`regional_today_${todayKey}`, 45_000));
+          (!allArchiveLoadedRef.current &&
+            !alreadyFetchedCurrentToday &&
+            claimQueryCooldown(`regional_today_${todayKey}`, 45_000));
 
         if (!shouldFetchToday) {
+          if (
+            allArchiveLoadedRef.current &&
+            dailyStatsTotalRef.current !== null &&
+            dailyStatsTotalRef.current > reportsMapRef.current.size &&
+            cacheMetaRef.current.newestCreatedAt
+          ) {
+            void runDeltaSyncFromStats();
+          }
           setHasMoreReports(false);
           return;
         }
@@ -3673,7 +4115,7 @@ export const Dashboard: React.FC = () => {
               limit(250)
             )
           );
-          recordFirestoreReads(todaySnap.size);
+          recordFirestoreReads(todaySnap.size, profile.role);
           if (cancelled) return;
           const rawDocs = todaySnap.docs.map((d) => ({ id: d.id, ...d.data() }));
           const lightDocs = stripAndCacheBatch(rawDocs);
@@ -3737,7 +4179,7 @@ export const Dashboard: React.FC = () => {
                 )
               : Promise.resolve(null),
           ]);
-          recordFirestoreReads(newSnap.size + (staySnap ? staySnap.size : 0));
+          recordFirestoreReads(newSnap.size + (staySnap ? staySnap.size : 0), profile.role);
           if (cancelled) return;
 
           const newRaw = newSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
@@ -3781,13 +4223,19 @@ export const Dashboard: React.FC = () => {
             limit(REPORTS_FETCH_LIMIT)
           )
         );
-        recordFirestoreReads(snap.size);
+        recordFirestoreReads(snap.size, profile.role);
         if (cancelled) return;
         const rawDocs = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
         const lightDocs = stripAndCacheBatch(rawDocs);
         if (!hasLoadedMorePagesRef.current && !allArchiveLoadedRef.current) {
           oldestReportCursorRef.current =
             snap.docs.length > 0 ? snap.docs[snap.docs.length - 1] : null;
+          if (oldestReportCursorRef.current) {
+            const tailCreatedAt = String(oldestReportCursorRef.current.data()?.createdAt || '');
+            if (tailCreatedAt) {
+              contiguousTailCreatedAtRef.current = tailCreatedAt;
+            }
+          }
           setHasMoreReports(snap.docs.length >= REPORTS_FETCH_LIMIT);
         }
         const nextMap = new Map<string, any>();
@@ -3891,10 +4339,14 @@ export const Dashboard: React.FC = () => {
       }
 
       const pageSnap = await getDocs(pageQuery);
-      recordFirestoreReads(pageSnap.size);
+      recordFirestoreReads(pageSnap.size, profile.role);
       if (!pageSnap.empty) {
         hasLoadedMorePagesRef.current = true;
         oldestReportCursorRef.current = pageSnap.docs[pageSnap.docs.length - 1];
+        const tailCreatedAt = String(oldestReportCursorRef.current.data()?.createdAt || '');
+        if (tailCreatedAt) {
+          contiguousTailCreatedAtRef.current = tailCreatedAt;
+        }
         const photoBatch: { id: string; idCardUrl: string }[] = [];
         pageSnap.docs.forEach((d) => {
           const raw = { id: d.id, ...d.data() };
@@ -3918,10 +4370,13 @@ export const Dashboard: React.FC = () => {
         setNotifications(sortedAll.filter((r: any) => !r.isReadByPolice && r.isWantedMatch));
         if (activeScopeKeyRef.current) {
           void saveCachedReportSnapshot(activeScopeKeyRef.current, {
-            reports: sortedAll.slice(0, 1500),
+            reports: sortedAll,
             newestCreatedAt: sortedAll[0]?.createdAt || new Date().toISOString(),
             lastStaySyncAt: new Date().toISOString(),
             fullSyncAt: Date.now(),
+            contiguousTailCreatedAt: contiguousTailCreatedAtRef.current,
+            exactTotalCount: exactTotalCountRef.current,
+            archiveComplete: allArchiveLoadedRef.current,
           });
         }
       }
@@ -3970,7 +4425,7 @@ export const Dashboard: React.FC = () => {
     getDocs(rangeQuery)
       .then((snap) => {
         if (cancelled) return;
-        recordFirestoreReads(snap.size);
+        recordFirestoreReads(snap.size, profile.role);
         fetchedDateRangesRef.current.add(rangeKey);
         const photoBatch: { id: string; idCardUrl: string }[] = [];
         snap.docs.forEach((d) => {
@@ -4099,7 +4554,7 @@ export const Dashboard: React.FC = () => {
             limit(250)
           )
         );
-        recordFirestoreReads(snap.size);
+        recordFirestoreReads(snap.size, profile.role);
         if (cancelled) return;
 
         const photoBatch: { id: string; idCardUrl: string }[] = [];
@@ -4138,10 +4593,15 @@ export const Dashboard: React.FC = () => {
         if (activeScopeKeyRef.current) {
           const nowIso = new Date().toISOString();
           void saveCachedReportSnapshot(activeScopeKeyRef.current, {
-            reports: sortedAll.slice(0, 1500),
+            reports: sortedAll,
             newestCreatedAt: sortedAll[0]?.createdAt || cacheMetaRef.current.newestCreatedAt || nowIso,
             lastStaySyncAt: cacheMetaRef.current.lastStaySyncAt || nowIso,
             fullSyncAt: cacheMetaRef.current.fullSyncAt || Date.now(),
+            contiguousTailCreatedAt: contiguousTailCreatedAtRef.current,
+            exactTotalCount: exactTotalCountRef.current,
+            archiveComplete: allArchiveLoadedRef.current,
+            scopedTailCursorIds: { ...scopedTailCursorIdsRef.current },
+            scopeCountAtSync: lastSyncedScopeStatCountRef.current,
           });
         }
       } catch (err) {
@@ -4499,7 +4959,14 @@ export const Dashboard: React.FC = () => {
 
       const isCurrentlyOffline = typeof navigator !== 'undefined' && !navigator.onLine;
       const canTryImmediateServerWrite = !isCurrentlyOffline && !isServerWriteQuotaPaused();
-      const newReportRef = doc(collection(db, 'reports'));
+      // Stamp exact server-calibrated UTC/Ethiopia timestamp right at report dispatch (never stall on slow HEAD)
+      const submissionTime = await Promise.race([
+        getAccurateSubmissionDate().catch(() => getAccurateNow()),
+        new Promise<Date>((resolve) => setTimeout(() => resolve(getAccurateNow()), 600)),
+      ]);
+      const tsPart = Math.max(0, Math.floor(submissionTime.getTime())).toString(36).padStart(9, '0');
+      const randPart = Math.random().toString(36).slice(2, 10).padEnd(8, '0');
+      const newReportRef = doc(collection(db, 'reports'), `zzz_${tsPart}_${randPart}`);
 
       // Keep local photo cached immediately & try fast Storage upload only when online and quota allows
       let finalIdCardUrl = formData.idCardUrl;
@@ -4527,11 +4994,6 @@ export const Dashboard: React.FC = () => {
         }
       }
 
-      // Stamp exact server-calibrated UTC/Ethiopia timestamp right at report dispatch (never stall on slow HEAD)
-      const submissionTime = await Promise.race([
-        getAccurateSubmissionDate().catch(() => getAccurateNow()),
-        new Promise<Date>((resolve) => setTimeout(() => resolve(getAccurateNow()), 600)),
-      ]);
       const checkInIso = submissionTime.toISOString();
       const reportDateKey = getEthiopiaDayKey(submissionTime);
       const plannedDays = Math.max(1, Math.min(365, Math.floor(Number(formData.stayDays) || 1)));
@@ -4582,12 +5044,18 @@ export const Dashboard: React.FC = () => {
       let queuedLocally = !canTryImmediateServerWrite;
       if (canTryImmediateServerWrite) {
         const writePromise = setDoc(newReportRef, reportPayload);
+        const scopeKeys = buildScopeStatKeys(resolvedHotelAddress, resolvedReceptionistUid);
+        const scopeCountsPatch: Record<string, any> = {};
+        scopeKeys.forEach((k) => {
+          scopeCountsPatch[k] = increment(1);
+        });
         const statsIncrementPromise = setDoc(
           doc(db, 'stats', 'daily'),
           {
             totalReports: increment(1),
             lastDate: reportDateKey,
             dailyCounts: { [reportDateKey]: increment(1) },
+            ...(scopeKeys.length > 0 ? { scopeCounts: scopeCountsPatch } : {}),
             updatedAt: checkInIso,
           },
           { merge: true }
@@ -4656,6 +5124,11 @@ export const Dashboard: React.FC = () => {
       if (profile?.role !== 'receptionist' && lightReport.isWantedMatch) {
         setNotifications((prev) => [lightReport, ...prev.filter((n) => n.id !== lightReport.id)]);
       }
+      if (exactTotalCountRef.current !== null) {
+        updateExactTotalCount(exactTotalCountRef.current + 1);
+      } else {
+        updateExactTotalCount(updatedList.length);
+      }
       if (queuedLocally) {
         setDailyStatsDoc((prev) => ({
           ...prev,
@@ -4671,10 +5144,18 @@ export const Dashboard: React.FC = () => {
       if (activeScopeKeyRef.current) {
         cacheMetaRef.current.newestCreatedAt = updatedList[0]?.createdAt || checkInIso;
         void saveCachedReportSnapshot(activeScopeKeyRef.current, {
-          reports: updatedList.slice(0, 1500),
+          reports: updatedList,
           newestCreatedAt: cacheMetaRef.current.newestCreatedAt,
           lastStaySyncAt: cacheMetaRef.current.lastStaySyncAt || checkInIso,
           fullSyncAt: cacheMetaRef.current.fullSyncAt || Date.now(),
+          contiguousTailCreatedAt: contiguousTailCreatedAtRef.current,
+          exactTotalCount: exactTotalCountRef.current,
+          archiveComplete:
+            profile?.role === 'regional_police'
+              ? allArchiveLoadedRef.current
+              : scopedArchiveCompleteRef.current,
+          scopedTailCursorIds: { ...scopedTailCursorIdsRef.current },
+          scopeCountAtSync: lastSyncedScopeStatCountRef.current,
         });
       }
 
@@ -5169,7 +5650,7 @@ export const Dashboard: React.FC = () => {
     const overviewStartDate = Number.isFinite(overviewEarliestMs)
       ? new Date(overviewEarliestMs)
       : shiftEthiopiaDays(todayDate, -6);
-    const allCalendarDays = enumerateCalendarDaysDescending(overviewStartDate, todayDate, 365);
+    const allCalendarDays = enumerateCalendarDaysDescending(overviewStartDate, todayDate, 3650);
 
     const hasComplianceAreaScope = Boolean(
       complianceAreaFilter.area || complianceAreaFilter.wereda || complianceAreaFilter.kebele
@@ -5315,14 +5796,12 @@ export const Dashboard: React.FC = () => {
             label="Total Reports / አጠቃላይ የተላከ ሪፖርት" 
             value={
               <span className="tabular-nums">
-                {profile?.role === 'regional_police' && dailyStatsDoc.loaded
-                  ? dailyStatsDoc.totalReports.toLocaleString()
-                  : reports.length.toLocaleString()}
+                {displayTotalReportsCount.toLocaleString()}
               </span>
             }
             subtext={
-              profile?.role === 'regional_police'
-                ? `ሁሉንም ለማየት ይጫኑ · የተጫኑ: ${reports.length}`
+              displayTotalReportsCount > reports.length
+                ? `ሁሉንም ለማየት ይጫኑ · የተጫኑ: ${reports.length.toLocaleString()}`
                 : 'ሁሉንም ለማየት ይጫኑ'
             }
             icon={FileText} 
@@ -5345,7 +5824,7 @@ export const Dashboard: React.FC = () => {
             value={
               <span className="tabular-nums text-amber-700">
                 {profile?.role === 'regional_police' && dailyStatsDoc.loaded
-                  ? Number(dailyStatsDoc.dailyCounts?.[todayKey] || 0).toLocaleString()
+                  ? Math.max(Number(dailyStatsDoc.dailyCounts?.[todayKey] || 0), todayEntries).toLocaleString()
                   : todayEntries.toLocaleString()}
               </span>
             }
@@ -6639,8 +7118,8 @@ export const Dashboard: React.FC = () => {
                     >
                       የዛሬ / Today (
                       {dailyStatsDoc.loaded
-                        ? Number(dailyStatsDoc.dailyCounts?.[todayKey] || 0)
-                        : todayEntries}
+                        ? Math.max(Number(dailyStatsDoc.dailyCounts?.[todayKey] || 0), todayEntries).toLocaleString()
+                        : todayEntries.toLocaleString()}
                       )
                     </button>
                     <button
@@ -6663,8 +7142,7 @@ export const Dashboard: React.FC = () => {
                       {isLoadingAllReports && reportFeedMode === 'all' && (
                         <Loader2 className="w-3.5 h-3.5 animate-spin" />
                       )}
-                      ሁሉም ሪፖርቶች / All Reports
-                      {dailyStatsDoc.loaded ? ` (${dailyStatsDoc.totalReports.toLocaleString()})` : ''}
+                      ሁሉም ሪፖርቶች / All Reports ({displayTotalReportsCount.toLocaleString()})
                     </button>
                   </>
                 ) : (
@@ -6682,7 +7160,7 @@ export const Dashboard: React.FC = () => {
                           : "bg-white text-slate-700 border-slate-200 hover:bg-slate-50"
                       )}
                     >
-                      ሁሉም ሪፖርቶች / All Reports ({reports.length})
+                      ሁሉም ሪፖርቶች / All Reports ({displayTotalReportsCount.toLocaleString()})
                     </button>
                     <button
                       type="button"
@@ -9333,8 +9811,8 @@ export const Dashboard: React.FC = () => {
             </div>
             <p className="text-[11px] text-slate-500 font-normal">
               {profile?.role === 'regional_police' && dailyStatsDoc.loaded
-                ? `የሚታዩ: ${filteredReports.length.toLocaleString()} · አጠቃላይ የተላኩ: ${dailyStatsDoc.totalReports.toLocaleString()} · የዛሬ: ${Number(dailyStatsDoc.dailyCounts?.[currentDayKey] || 0).toLocaleString()}`
-                : `በቀን ቅደም ተከተል የተደረደሩ ሪፖርቶች · ለማየት የፈለጉትን ክሊክ ያድርጉ (${filteredReports.length})`}
+                ? `የሚታዩ: ${filteredReports.length.toLocaleString()} · አጠቃላይ የተላኩ: ${displayTotalReportsCount.toLocaleString()} · የዛሬ: ${Number(dailyStatsDoc.dailyCounts?.[currentDayKey] || 0).toLocaleString()}`
+                : `በቀን ቅደም ተከተል የተደረደሩ ሪፖርቶች · የሚታዩ: ${filteredReports.length.toLocaleString()} · አጠቃላይ የተላኩ: ${displayTotalReportsCount.toLocaleString()}`}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 no-print">

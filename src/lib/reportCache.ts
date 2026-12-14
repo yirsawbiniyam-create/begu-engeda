@@ -10,6 +10,11 @@ export interface CachedReportSnapshot {
   lastStaySyncAt: string;
   fullSyncAt: number;
   statsTotalAtSync?: number | null;
+  contiguousTailCreatedAt?: string;
+  exactTotalCount?: number | null;
+  archiveComplete?: boolean;
+  scopedTailCursorIds?: Record<string, string>;
+  scopeCountAtSync?: number | null;
   updatedAt: number;
 }
 
