@@ -334,7 +334,7 @@ export async function getCachedDayReports(
   dateKey: string
 ): Promise<CachedCollectionSnapshot<any> | null> {
   if (!scopeKey || !dateKey) return null;
-  return getCachedCollectionSnapshot<any>(`day_reports::${scopeKey}::${dateKey}`);
+  return getCachedCollectionSnapshot<any>(`day_reports_12to12::${scopeKey}::${dateKey}`);
 }
 
 export async function saveCachedDayReports(
@@ -343,7 +343,7 @@ export async function saveCachedDayReports(
   reports: any[]
 ): Promise<void> {
   if (!scopeKey || !dateKey) return;
-  return saveCachedCollectionSnapshot<any>(`day_reports::${scopeKey}::${dateKey}`, reports);
+  return saveCachedCollectionSnapshot<any>(`day_reports_12to12::${scopeKey}::${dateKey}`, reports);
 }
 
 export interface PendingReportOutboxItem {

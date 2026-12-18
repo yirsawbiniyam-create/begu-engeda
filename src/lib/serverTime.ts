@@ -75,8 +75,18 @@ export async function getAccurateSubmissionDate(): Promise<Date> {
   return getAccurateNow();
 }
 
+const ETHIOPIA_UTC_OFFSET_MS = 3 * 3600_000;
+const ETHIOPIA_DAY_START_HOUR_EAT = 6; // ጠዋት 12:00 ሰዓት = 06:00:00 EAT (03:00:00 UTC)
+export const ETHIOPIA_OPERATIONAL_DAY_WINDOW_LABEL = 'ጠዋት 12:00 – ንጋት 12:00 (በኢትዮጵያ አቆጣጠር)';
+
 function toValidDate(input: Date | string | number | null | undefined): Date | null {
   if (input === null || input === undefined || input === '') return null;
+  if (typeof input === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(input.trim())) {
+    const parts = input.trim().split('-').map(Number);
+    if (parts.length === 3 && parts.every(Number.isInteger)) {
+      return new Date(Date.UTC(parts[0], parts[1] - 1, parts[2], 12, 0, 0, 0));
+    }
+  }
   if (typeof (input as any)?.toMillis === 'function') {
     const ms = Number((input as any).toMillis());
     if (!Number.isFinite(ms)) return null;
@@ -116,21 +126,6 @@ const etShortDateFormatter = new Intl.DateTimeFormat('en-US', {
   day: '2-digit',
 });
 
-const etTimeFormatter = new Intl.DateTimeFormat('en-GB', {
-  timeZone: ETHIOPIA_TIMEZONE,
-  hour: '2-digit',
-  minute: '2-digit',
-  hour12: false,
-});
-
-const etTimeSecFormatter = new Intl.DateTimeFormat('en-GB', {
-  timeZone: ETHIOPIA_TIMEZONE,
-  hour: '2-digit',
-  minute: '2-digit',
-  second: '2-digit',
-  hour12: false,
-});
-
 const etWeekdayFormatter = new Intl.DateTimeFormat('en-US', {
   timeZone: ETHIOPIA_TIMEZONE,
   weekday: 'long',
@@ -168,9 +163,50 @@ function parseYmdParts(dayKey: string): { yy: number; mm: number; dd: number } |
   return { yy, mm, dd };
 }
 
+function toEthiopianOperationalShiftDate(d: Date): Date {
+  // Operational day starts at ጠዋት 12:00 (06:00 EAT) and ends at ንጋት 12:00 next morning (05:59:59.999 EAT).
+  // Subtracting 6 hours aligns [06:00 EAT Day D .. 05:59:59.999 EAT Day D+1] onto Day D.
+  return new Date(d.getTime() - ETHIOPIA_DAY_START_HOUR_EAT * 3600_000);
+}
+
+function getEthiopianTimeComponents(d: Date): {
+  hour24: number;
+  etHour: number;
+  minute: number;
+  second: number;
+  periodAmharic: string;
+} {
+  const eatInstant = new Date(d.getTime() + ETHIOPIA_UTC_OFFSET_MS);
+  const hour24 = eatInstant.getUTCHours();
+  const minute = eatInstant.getUTCMinutes();
+  const second = eatInstant.getUTCSeconds();
+  const etHour = ((hour24 + 6) % 12) || 12;
+
+  let periodAmharic = 'ቀን';
+  if (hour24 >= 6 && hour24 < 12) {
+    periodAmharic = 'ጠዋት';
+  } else if (hour24 >= 12 && hour24 < 14) {
+    periodAmharic = 'ቀን';
+  } else if (hour24 >= 14 && hour24 < 18) {
+    periodAmharic = 'ከሰዓት';
+  } else if (hour24 >= 18 && hour24 < 23) {
+    periodAmharic = 'ምሽት';
+  } else if (hour24 >= 23 || hour24 < 5) {
+    periodAmharic = 'ሌሊት';
+  } else {
+    periodAmharic = 'ንጋት';
+  }
+
+  return { hour24, etHour, minute, second, periodAmharic };
+}
+
 export function getEthiopiaDayKey(input: Date | string | number | null | undefined): string {
+  if (typeof input === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(input.trim())) {
+    return input.trim();
+  }
   const d = toValidDate(input);
-  return safeFormat(etDayKeyFormatter, d, '');
+  if (!d) return '';
+  return safeFormat(etDayKeyFormatter, toEthiopianOperationalShiftDate(d), '');
 }
 
 export function formatEthiopiaDate(input: Date | string | number | null | undefined): string {
@@ -183,12 +219,49 @@ export function formatEthiopiaShortDate(input: Date | string | number | null | u
   return safeFormat(etShortDateFormatter, d, '—');
 }
 
+export function formatEthiopiaDayKeyDate(dayKey: string): string {
+  const parsed = parseYmdParts(dayKey);
+  if (!parsed) return dayKey || '—';
+  return safeFormat(
+    etDateFormatter,
+    new Date(Date.UTC(parsed.yy, parsed.mm - 1, parsed.dd, 12, 0, 0, 0)),
+    dayKey
+  );
+}
+
+export function formatEthiopiaDayKeyShortDate(dayKey: string): string {
+  const parsed = parseYmdParts(dayKey);
+  if (!parsed) return dayKey || '—';
+  return safeFormat(
+    etShortDateFormatter,
+    new Date(Date.UTC(parsed.yy, parsed.mm - 1, parsed.dd, 12, 0, 0, 0)),
+    dayKey
+  );
+}
+
+export function getEthiopiaDayKeyWeekday(dayKey: string): string {
+  const parsed = parseYmdParts(dayKey);
+  if (!parsed) return '';
+  return safeFormat(
+    etWeekdayFormatter,
+    new Date(Date.UTC(parsed.yy, parsed.mm - 1, parsed.dd, 12, 0, 0, 0)),
+    ''
+  );
+}
+
 export function formatEthiopiaTime(
   input: Date | string | number | null | undefined,
   includeSeconds = false
 ): string {
   const d = toValidDate(input);
-  return safeFormat(includeSeconds ? etTimeSecFormatter : etTimeFormatter, d, '--:--');
+  if (!d) return '--:--';
+  const { etHour, minute, second, periodAmharic } = getEthiopianTimeComponents(d);
+  const hh = String(etHour).padStart(2, '0');
+  const mm = String(minute).padStart(2, '0');
+  const ss = String(second).padStart(2, '0');
+  return includeSeconds
+    ? `${periodAmharic} ${hh}:${mm}:${ss}`
+    : `${periodAmharic} ${hh}:${mm}`;
 }
 
 export function formatEthiopiaDateTime(
@@ -197,7 +270,7 @@ export function formatEthiopiaDateTime(
 ): string {
   const d = toValidDate(input);
   if (!d) return '—';
-  const sep = opts?.separator ?? ' ';
+  const sep = opts?.separator ?? ' · ';
   const datePart = safeFormat(etDateFormatter, d, '—');
   const timePart = formatEthiopiaTime(d, Boolean(opts?.includeSeconds));
   return `${datePart}${sep}${timePart}`;
@@ -208,8 +281,8 @@ export function formatEthiopiaCsvDateTime(
 ): string {
   const d = toValidDate(input);
   if (!d) return '';
-  const dayPart = safeFormat(etDayKeyFormatter, d, '');
-  const timePart = safeFormat(etTimeFormatter, d, '');
+  const dayPart = getEthiopiaDayKey(d);
+  const timePart = formatEthiopiaTime(d, false);
   return dayPart && timePart ? `${dayPart} ${timePart}` : dayPart;
 }
 
@@ -217,9 +290,11 @@ export function formatEthiopiaCsvFileStamp(
   input: Date | string | number | null | undefined
 ): string {
   const d = toValidDate(input) ?? getAccurateNow();
-  const dayPart = safeFormat(etDayKeyFormatter, d, 'export');
-  const timePart = safeFormat(etTimeFormatter, d, '0000').replace(':', '');
-  return `${dayPart}-${timePart}`;
+  const dayPart = getEthiopiaDayKey(d) || 'export';
+  const eatInstant = new Date(d.getTime() + ETHIOPIA_UTC_OFFSET_MS);
+  const hh = String(eatInstant.getUTCHours()).padStart(2, '0');
+  const mm = String(eatInstant.getUTCMinutes()).padStart(2, '0');
+  return `${dayPart}-${hh}${mm}`;
 }
 
 export function getEthiopiaWeekday(
@@ -255,12 +330,21 @@ export function getEthiopiaMonthBounds(
   };
 }
 
+export function getEthiopiaDayStartMs(dayKey: string): number {
+  const parsed = parseYmdParts(dayKey);
+  if (!parsed) {
+    return getAccurateNowMs();
+  }
+  // ጠዋት 12:00 EAT (06:00:00.000 EAT) = 03:00:00.000 UTC on that operational date.
+  return Date.UTC(parsed.yy, parsed.mm - 1, parsed.dd, 3, 0, 0, 0);
+}
+
 export function getEthiopiaDayEndMs(dayKey: string): number {
   const parsed = parseYmdParts(dayKey);
   if (!parsed) {
     return getAccurateNowMs();
   }
-  // Ethiopia (Africa/Addis_Ababa) is permanently UTC+3 (no DST):
-  // 23:59:59.999 EAT equals 20:59:59.999 UTC on that calendar date.
-  return Date.UTC(parsed.yy, parsed.mm - 1, parsed.dd, 20, 59, 59, 999);
+  // ንጋት 12:00 EAT next morning (05:59:59.999 EAT Day+1) = 02:59:59.999 UTC on Day+1.
+  return Date.UTC(parsed.yy, parsed.mm - 1, parsed.dd + 1, 2, 59, 59, 999);
 }
+

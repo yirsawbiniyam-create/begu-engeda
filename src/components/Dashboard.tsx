@@ -176,6 +176,8 @@ import {
   getEthiopiaDayKey,
   formatEthiopiaDate,
   formatEthiopiaShortDate,
+  formatEthiopiaDayKeyDate,
+  getEthiopiaDayKeyWeekday,
   formatEthiopiaTime,
   formatEthiopiaDateTime,
   formatEthiopiaCsvDateTime,
@@ -183,7 +185,9 @@ import {
   getEthiopiaWeekday,
   shiftEthiopiaDays,
   getEthiopiaMonthBounds,
+  getEthiopiaDayStartMs,
   getEthiopiaDayEndMs,
+  ETHIOPIA_OPERATIONAL_DAY_WINDOW_LABEL,
 } from '../lib/serverTime';
 
 const SystemDocumentation = React.lazy(() =>
@@ -360,8 +364,8 @@ const getEthiopiaDayUtcRange = (fromKey: string, toKey?: string) => {
   const fallback = getEthiopiaDayKey(getAccurateNow());
   const startKey = fromKey || toKey || fallback;
   const endKey = toKey || fromKey || fallback;
+  const startMs = getEthiopiaDayStartMs(startKey);
   const endMs = getEthiopiaDayEndMs(endKey);
-  const startMs = getEthiopiaDayEndMs(startKey) - 86399999;
   return {
     startIso: new Date(startMs).toISOString(),
     endIso: new Date(endMs).toISOString(),
@@ -505,8 +509,8 @@ const computeSafeTailCursorId = (lastDocId: string, prevCursorId?: string): stri
   if (lastDocId.startsWith('zzz_')) {
     const parts = lastDocId.split('_');
     const tsMs = parts[1] ? parseInt(parts[1], 36) : NaN;
-    if (Number.isFinite(tsMs) && tsMs > 120_000) {
-      const safeId = `zzz_${(tsMs - 120_000).toString(36).padStart(9, '0')}`;
+    if (Number.isFinite(tsMs) && tsMs > 1_800_000) {
+      const safeId = `zzz_${(tsMs - 1_800_000).toString(36).padStart(9, '0')}`;
       if (prevCursorId && prevCursorId.startsWith('zzz_') && safeId < prevCursorId) {
         return prevCursorId;
       }
@@ -540,6 +544,7 @@ export const Dashboard: React.FC = () => {
   const [hasMoreReports, setHasMoreReports] = useState(false);
   const [isLoadingMoreReports, setIsLoadingMoreReports] = useState(false);
   const [isLoadingAllReports, setIsLoadingAllReports] = useState(false);
+  const [isSyncingScopedReports, setIsSyncingScopedReports] = useState(false);
   const [isFetchingDateFilter, setIsFetchingDateFilter] = useState(false);
   const [archiveSyncTrigger, setArchiveSyncTrigger] = useState(0);
   const [sparkQuotaNotice, setSparkQuotaNotice] = useState<string | null>(null);
@@ -551,8 +556,9 @@ export const Dashboard: React.FC = () => {
   const prevStatsTotalRef = React.useRef<number | null>(null);
   const deltaFetchTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const regionalDeltaSyncRef = React.useRef<() => void>(() => {});
-  const scopedRefreshRef = React.useRef<(trigger?: 'manual' | 'stats') => void>(() => {});
+  const scopedRefreshRef = React.useRef<(trigger?: 'manual' | 'stats' | 'wake') => void>(() => {});
   const scopedUsersRefreshRef = React.useRef<(trigger?: 'manual' | 'auto') => void>(() => {});
+  const lastWakeSyncAtRef = React.useRef<number>(0);
   const dailyStatsTotalRef = React.useRef<number | null>(null);
   const lastScopedStatsTotalRef = React.useRef<number | null>(null);
   const lastArchiveSyncTriggerHandledRef = React.useRef(0);
@@ -602,6 +608,7 @@ export const Dashboard: React.FC = () => {
   const folderReportsTopRef = React.useRef<HTMLDivElement | null>(null);
   const liveReportsTopRef = React.useRef<HTMLDivElement | null>(null);
   const dailyCompliancePanelRef = React.useRef<HTMLDivElement | null>(null);
+  const dailyBreakdownRef = React.useRef<HTMLDivElement | null>(null);
   const [wantedPersons, setWantedPersons] = useState<any[]>([]);
   const [notifications, setNotifications] = useState<any[]>([]);
   const [isSidebarOpen, setIsSidebarOpen] = useState(() =>
@@ -746,6 +753,9 @@ export const Dashboard: React.FC = () => {
   const [chartRange, setChartRange] = useState<'7d' | '14d' | '30d'>('14d');
   const [chartType, setChartType] = useState<'area' | 'bar'>('area');
   const [selectedDashboardDay, setSelectedDashboardDay] = useState<string>('all');
+  const [dailyBreakdownTab, setDailyBreakdownTab] = useState<'all_guests' | 'wanted' | 'reported_hotels' | 'missed_hotels'>('all_guests');
+  const [dailyBreakdownSearch, setDailyBreakdownSearch] = useState<string>('');
+  const [dailySelectedHotelUid, setDailySelectedHotelUid] = useState<string>('all');
   const [showAllDashboardDays, setShowAllDashboardDays] = useState(false);
   const [showAllLiveRows, setShowAllLiveRows] = useState(false);
   const [reportSortOrder, setReportSortOrder] = useState<'desc' | 'asc'>('desc');
@@ -2071,8 +2081,8 @@ export const Dashboard: React.FC = () => {
         } else {
           dayMap.set(dKey, {
             dateKey: dKey,
-            displayDate: formatEthiopiaDate(parsed),
-            relativeLabel: getEthiopiaWeekday(parsed),
+            displayDate: formatEthiopiaDayKeyDate(dKey),
+            relativeLabel: getEthiopiaDayKeyWeekday(dKey),
             count: 1,
             wantedCount: r.isWantedMatch ? 1 : 0,
             reports: [r],
@@ -2849,7 +2859,7 @@ export const Dashboard: React.FC = () => {
       const fetchPaginatedByField = async (
         field: string,
         value: string,
-        maxPages = 25,
+        maxPages = 100,
         startAfterDocId?: string
       ): Promise<{ docs: any[]; hitPageLimit: boolean }> => {
         const docs: any[] = [];
@@ -2912,7 +2922,10 @@ export const Dashboard: React.FC = () => {
         return { docs, hitPageLimit };
       };
 
-      const fetchScopedReportsOnce = async (trigger: 'initial' | 'background' | 'manual' | 'stats' = 'initial') => {
+      const fetchScopedReportsOnce = async (
+        trigger: 'initial' | 'background' | 'manual' | 'stats' | 'wake' = 'initial',
+        allowFullCatchUpRetry = true
+      ) => {
         if (isEffectCancelled) return;
         const { cachedReportsSnap } = await cacheHydrationPromise;
         if (isEffectCancelled) return;
@@ -2933,8 +2946,9 @@ export const Dashboard: React.FC = () => {
         if (trigger === 'initial') {
           const hasFreshCache = Boolean(
             cachedReportsSnap?.reports?.length &&
-              (hasCompleteArchive ||
-                isTimestampFresh(cachedReportsSnap.fullSyncAt, SCOPED_REPORTS_TTL_MS))
+              hasCompleteArchive &&
+              lastSyncedScopeStatCountRef.current !== null &&
+              isTimestampFresh(cachedReportsSnap.fullSyncAt, 3 * 60 * 1000)
           );
           const statsHasNewerReports =
             dailyStatsTotalRef.current !== null &&
@@ -2945,16 +2959,29 @@ export const Dashboard: React.FC = () => {
             return;
           }
           if (!canRunOptionalReadSync(profile.role)) return;
-          if (!claimQueryCooldown(`scoped_reports_${scopeKey}`, 10_000)) return;
+          if (!claimQueryCooldown(`scoped_reports_${scopeKey}`, 5_000)) return;
+        } else if (trigger === 'wake') {
+          if (!canRunAutoSync(profile.role)) return;
+          if (
+            hasCompleteArchive &&
+            !scopeChangedSinceSync &&
+            isTimestampFresh(cacheMetaRef.current.fullSyncAt, 20_000)
+          ) {
+            return;
+          }
+          if (!scopeChangedSinceSync && !claimQueryCooldown(`scoped_reports_wake_${scopeKey}`, 12_000)) {
+            return;
+          }
         } else if (trigger === 'background' || trigger === 'stats') {
           if (!canRunAutoSync(profile.role)) return;
           if (hasCompleteArchive && !scopeChangedSinceSync) {
             return;
           }
           if (
+            !(trigger === 'stats' && scopeChangedSinceSync) &&
             !claimQueryCooldown(
               trigger === 'stats' ? `scoped_reports_stats_${scopeKey}` : `scoped_reports_bg_${scopeKey}`,
-              trigger === 'stats' ? 5_000 : 120_000
+              trigger === 'stats' ? 2_500 : 120_000
             )
           ) {
             return;
@@ -2966,6 +2993,7 @@ export const Dashboard: React.FC = () => {
         const useIncrementalCursor =
           hasCompleteArchive && trigger !== 'manual' && reportsMapRef.current.size > 0;
 
+        setIsSyncingScopedReports(true);
         try {
           let rawData: any[] = [];
           let hitPaginationCap = false;
@@ -2992,7 +3020,7 @@ export const Dashboard: React.FC = () => {
               ? scopedTailCursorIdsRef.current[`receptionistUid::${user.uid}`]
               : undefined;
             const [res] = await Promise.all([
-              fetchPaginatedByField('receptionistUid', user.uid, 25, cursorId),
+              fetchPaginatedByField('receptionistUid', user.uid, 100, cursorId),
               totalCountVerifiedUidRef.current !== user.uid || trigger !== 'initial'
                 ? verifyScopedExactCount('receptionistUid', user.uid).then(() => {
                     totalCountVerifiedUidRef.current = user.uid;
@@ -3030,7 +3058,7 @@ export const Dashboard: React.FC = () => {
               const res = await fetchPaginatedByField(
                 'hotelAddress.kebele',
                 rawKebele,
-                25,
+                100,
                 cursorId
               );
               hitPaginationCap = hitPaginationCap || res.hitPageLimit;
@@ -3060,7 +3088,7 @@ export const Dashboard: React.FC = () => {
                 const fallbackRes = await fetchPaginatedByField(
                   fallbackField,
                   fallbackVal,
-                  25,
+                  100,
                   fbCursorId
                 );
                 hitPaginationCap = hitPaginationCap || fallbackRes.hitPageLimit;
@@ -3073,6 +3101,79 @@ export const Dashboard: React.FC = () => {
               }
             }
             rawData = scopedMatches;
+          } else if (profile.role === 'wereda_police') {
+            const knownHotels = await Promise.race([
+              scopedUsersReadyPromise,
+              new Promise<any[]>((resolve) => setTimeout(() => resolve(latestScopedHotelUsers), 1500)),
+            ]);
+            const rawCity = String(localJur.city || '').trim();
+            const rawZone = String(localJur.zone || '').trim();
+            const rawWereda = String(localJur.wereda || '').trim();
+
+            if (!rawCity && !rawZone && !rawWereda) {
+              setReports([]);
+              return;
+            }
+
+            const dedupMap = new Map<string, any>();
+            const primaryField = rawCity
+              ? 'hotelAddress.city'
+              : rawZone
+                ? 'hotelAddress.zone'
+                : 'hotelAddress.wereda';
+            const primaryVal = rawCity || rawZone || rawWereda;
+
+            if (primaryField && primaryVal) {
+              const cursorId = useIncrementalCursor
+                ? scopedTailCursorIdsRef.current[`${primaryField}::${primaryVal}`]
+                : undefined;
+              const primaryRes = await fetchPaginatedByField(primaryField, primaryVal, 100, cursorId);
+              hitPaginationCap = hitPaginationCap || primaryRes.hitPageLimit;
+              primaryRes.docs.forEach((d) => {
+                if (d?.id) dedupMap.set(d.id, d);
+              });
+            }
+
+            let scopedMatches = Array.from(dedupMap.values()).filter((r: any) =>
+              doesAddressMatchJurisdiction(r.hotelAddress, 'wereda_police', localJur)
+            );
+
+            // Fallback to hotelAddress.wereda if any hotels in the wereda use legacy/variant city/zone strings or if primary returned empty
+            const hasVariantWeredaHotel = knownHotels.some((h: any) => {
+              const hc = String(h?.hotelAddress?.city || '').trim();
+              const hz = String(h?.hotelAddress?.zone || '').trim();
+              return (
+                doesAddressMatchJurisdiction(h.hotelAddress, 'wereda_police', localJur) &&
+                ((primaryField === 'hotelAddress.city' && hc !== rawCity) ||
+                  (primaryField === 'hotelAddress.zone' && hz !== rawZone))
+              );
+            });
+
+            if (
+              rawWereda &&
+              primaryField !== 'hotelAddress.wereda' &&
+              canRunOptionalReadSync(profile.role) &&
+              (scopedMatches.length === 0 || hasVariantWeredaHotel || trigger === 'manual')
+            ) {
+              const weredaCursorId = useIncrementalCursor
+                ? scopedTailCursorIdsRef.current[`hotelAddress.wereda::${rawWereda}`]
+                : undefined;
+              const weredaRes = await fetchPaginatedByField(
+                'hotelAddress.wereda',
+                rawWereda,
+                100,
+                weredaCursorId
+              );
+              hitPaginationCap = hitPaginationCap || weredaRes.hitPageLimit;
+              weredaRes.docs.forEach((d) => {
+                if (d?.id) dedupMap.set(d.id, d);
+              });
+              scopedMatches = Array.from(dedupMap.values()).filter((r: any) =>
+                doesAddressMatchJurisdiction(r.hotelAddress, 'wereda_police', localJur)
+              );
+            }
+
+            rawData = scopedMatches;
           } else {
             let jurisdictionKey = '';
             let jurisdictionValue = '';
@@ -3082,17 +3183,6 @@ export const Dashboard: React.FC = () => {
             } else if (profile.role === 'city_police') {
               jurisdictionKey = 'hotelAddress.city';
               jurisdictionValue = String(localJur.city || '').trim();
-            } else if (profile.role === 'wereda_police') {
-              if (localJur.city) {
-                jurisdictionKey = 'hotelAddress.city';
-                jurisdictionValue = String(localJur.city).trim();
-              } else if (localJur.zone) {
-                jurisdictionKey = 'hotelAddress.zone';
-                jurisdictionValue = String(localJur.zone).trim();
-              } else if (localJur.wereda) {
-                jurisdictionKey = 'hotelAddress.wereda';
-                jurisdictionValue = String(localJur.wereda).trim();
-              }
             }
 
             if (!jurisdictionKey || !jurisdictionValue) {
@@ -3109,7 +3199,7 @@ export const Dashboard: React.FC = () => {
               : undefined;
 
             const [res] = await Promise.all([
-              fetchPaginatedByField(jurisdictionKey, jurisdictionValue, 25, cursorId),
+              fetchPaginatedByField(jurisdictionKey, jurisdictionValue, 100, cursorId),
               shouldCheckExactAgg
                 ? verifyScopedExactCount(jurisdictionKey, jurisdictionValue).then(() => {
                     totalCountVerifiedUidRef.current = user?.uid || profile.role;
@@ -3170,13 +3260,31 @@ export const Dashboard: React.FC = () => {
           lightData.forEach((r: any) => {
             if (r?.id) nextMap.set(r.id, r);
           });
+
+          // Automatic catch-up: if incremental tail missed an older-ID offline-flushed report, do one full scope check
+          const gainedNewDoc = lightData.some((r: any) => r?.id && !seenReportIdsRef.current.has(r.id));
+          if (
+            useIncrementalCursor &&
+            allowFullCatchUpRetry &&
+            !gainedNewDoc &&
+            serverScopeCount !== null &&
+            serverScopeCount > nextMap.size
+          ) {
+            await fetchScopedReportsOnce('manual', false);
+            return;
+          }
+
           const mergedSorted = Array.from(nextMap.values()).sort((a: any, b: any) =>
             compareReportsChronological(a, b, 'desc')
           );
           reportsMapRef.current = nextMap;
 
-          if (!hitPaginationCap && (exactTotalCountRef.current === null || mergedSorted.length > exactTotalCountRef.current)) {
-            updateExactTotalCount(mergedSorted.length);
+          if (!hitPaginationCap) {
+            updateExactTotalCount(
+              !useIncrementalCursor
+                ? mergedSorted.length
+                : Math.max(exactTotalCountRef.current ?? 0, mergedSorted.length)
+            );
           }
 
           const newlyAdded = isFirstLoad.current
@@ -3211,6 +3319,10 @@ export const Dashboard: React.FC = () => {
           });
         } catch (error) {
           handleReadErrorSafely(error, OperationType.LIST, 'reports');
+        } finally {
+          if (!isEffectCancelled) {
+            setIsSyncingScopedReports(false);
+          }
         }
       };
 
@@ -3522,8 +3634,10 @@ export const Dashboard: React.FC = () => {
           ) {
             if (
               profile.role === 'regional_police' &&
-              prevStatsTotalRef.current !== null &&
-              nextTotal > prevStatsTotalRef.current
+              ((prevStatsTotalRef.current !== null && nextTotal > prevStatsTotalRef.current) ||
+                (prevStatsTotalRef.current === null &&
+                  nextTotal > reportsMapRef.current.size &&
+                  Boolean(cacheMetaRef.current.newestCreatedAt)))
             ) {
               if (deltaFetchTimerRef.current) {
                 clearTimeout(deltaFetchTimerRef.current);
@@ -3532,7 +3646,7 @@ export const Dashboard: React.FC = () => {
                 regionalDeltaSyncRef.current();
               }, 650);
             } else if (
-              ['zone_police', 'city_police', 'wereda_police', 'kebele_police'].includes(profile.role) &&
+              ['zone_police', 'city_police', 'wereda_police', 'kebele_police', 'receptionist'].includes(profile.role) &&
               canRunAutoSync(profile.role)
             ) {
               const shouldTriggerScopedSync =
@@ -3540,9 +3654,15 @@ export const Dashboard: React.FC = () => {
                   ? (prevScopeStatCountRef.current !== null &&
                       nextScopeCount > prevScopeStatCountRef.current) ||
                     (prevScopeStatCountRef.current === null &&
-                      lastSyncedScopeStatCountRef.current !== null &&
-                      nextScopeCount > lastSyncedScopeStatCountRef.current)
-                  : prevStatsTotalRef.current !== null && nextTotal > prevStatsTotalRef.current;
+                      (lastSyncedScopeStatCountRef.current === null
+                        ? !scopedArchiveCompleteRef.current ||
+                          nextScopeCount > reportsMapRef.current.size
+                        : nextScopeCount > lastSyncedScopeStatCountRef.current))
+                  : (prevStatsTotalRef.current !== null && nextTotal > prevStatsTotalRef.current) ||
+                    (prevStatsTotalRef.current === null &&
+                      (lastScopedStatsTotalRef.current === null ||
+                        nextTotal > lastScopedStatsTotalRef.current ||
+                        !scopedArchiveCompleteRef.current));
 
               if (shouldTriggerScopedSync) {
                 if (deltaFetchTimerRef.current) {
@@ -3589,7 +3709,9 @@ export const Dashboard: React.FC = () => {
                   updateExactTotalCount(serverTotal);
 
                   const existingTodayCount = Number(data.dailyCounts?.[todayKey] || 0);
+                  const needs12to12Migration = data.dayWindowVersion !== '12to12_v1';
                   if (
+                    needs12to12Migration ||
                     serverTotal > nextTotal ||
                     serverToday > existingTodayCount ||
                     !data.seededAt
@@ -3600,7 +3722,12 @@ export const Dashboard: React.FC = () => {
                       {
                         totalReports: Math.max(serverTotal, nextTotal),
                         lastDate: todayKey,
-                        dailyCounts: { [todayKey]: Math.max(serverToday, existingTodayCount) },
+                        dayWindowVersion: '12to12_v1',
+                        dailyCounts: {
+                          [todayKey]: needs12to12Migration
+                            ? serverToday
+                            : Math.max(serverToday, existingTodayCount),
+                        },
                         seededAt: data.seededAt || nowIso,
                         updatedAt: nowIso,
                       },
@@ -3642,6 +3769,7 @@ export const Dashboard: React.FC = () => {
                 {
                   totalReports: totalCount,
                   lastDate: todayKey,
+                  dayWindowVersion: '12to12_v1',
                   dailyCounts: { [todayKey]: todayCount },
                   seededAt: nowIso,
                   updatedAt: nowIso,
@@ -3663,10 +3791,41 @@ export const Dashboard: React.FC = () => {
       }
     );
 
+    const handleMobileWakeSync = () => {
+      if (isEffectCancelled) return;
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      const now = Date.now();
+      if (now - lastWakeSyncAtRef.current < 15_000) return;
+      lastWakeSyncAtRef.current = now;
+      if (profile.role === 'regional_police') {
+        regionalDeltaSyncRef.current();
+      } else {
+        scopedRefreshRef.current('wake');
+      }
+    };
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleMobileWakeSync);
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('focus', handleMobileWakeSync);
+      window.addEventListener('pageshow', handleMobileWakeSync);
+      window.addEventListener('online', handleMobileWakeSync);
+    }
+
     return () => {
       isEffectCancelled = true;
       scopedRefreshRef.current = () => {};
       scopedUsersRefreshRef.current = () => {};
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleMobileWakeSync);
+      }
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('focus', handleMobileWakeSync);
+        window.removeEventListener('pageshow', handleMobileWakeSync);
+        window.removeEventListener('online', handleMobileWakeSync);
+      }
       if (scopedInterval) clearInterval(scopedInterval);
       clearInterval(annInterval);
       if (deltaFetchTimerRef.current) {
@@ -3709,6 +3868,7 @@ export const Dashboard: React.FC = () => {
         {
           totalReports: totalCount,
           lastDate: todayKey,
+          dayWindowVersion: '12to12_v1',
           dailyCounts: { [todayKey]: todayCount },
           seededAt: nowIso,
           updatedAt: nowIso,
@@ -5670,6 +5830,8 @@ export const Dashboard: React.FC = () => {
       let missedHotelsCount = 0;
       let missedHotelNames: string[] = [];
       let reportedHotelNames: string[] = [];
+      let reportedHotelsList: any[] = [];
+      let missedHotelsList: any[] = [];
       let expectedHotelsCount = 1;
 
       if (profile?.role !== 'receptionist') {
@@ -5680,25 +5842,34 @@ export const Dashboard: React.FC = () => {
           return Number.isNaN(ms) || ms <= dayEndMs;
         });
         expectedHotelsCount = expectedHotels.length;
-        const reportedHotels = expectedHotels.filter((h) =>
+        reportedHotelsList = expectedHotels.filter((h) =>
           group?.hotelUids.has(h.uid || h.id)
         );
-        const missedHotels = expectedHotels.filter(
+        missedHotelsList = expectedHotels.filter(
           (h) => !group?.hotelUids.has(h.uid || h.id)
         );
         if (hasComplianceAreaScope) {
-          hotelsCount = reportedHotels.length;
-          total = reportedHotels.reduce((sum, h) => {
+          hotelsCount = reportedHotelsList.length;
+          total = reportedHotelsList.reduce((sum, h) => {
             const comp = hotelCompliance.byUid.get(h.uid || h.id);
             const dayLog = comp?.dailyLog.find((d) => d.dateKey === calDay.dateKey);
             return sum + (dayLog?.count || 0);
           }, 0);
         }
-        reportedHotelNames = reportedHotels.map((h) => h.hotelName || h.fullName || 'Unnamed');
-        missedHotelsCount = missedHotels.length;
-        missedHotelNames = missedHotels.map((h) => h.hotelName || h.fullName || 'Unnamed');
+        reportedHotelNames = reportedHotelsList.map((h) => h.hotelName || h.fullName || 'Unnamed');
+        missedHotelsCount = missedHotelsList.length;
+        missedHotelNames = missedHotelsList.map((h) => h.hotelName || h.fullName || 'Unnamed');
       } else {
         missedHotelsCount = total === 0 ? 1 : 0;
+      }
+
+      if (
+        !hasComplianceAreaScope &&
+        calDay.dateKey === todayKey &&
+        profile?.role === 'regional_police' &&
+        dailyStatsDoc.loaded
+      ) {
+        total = Math.max(total, Number(dailyStatsDoc.dailyCounts?.[todayKey] || 0));
       }
 
       const dayStatus: 'reported' | 'partial' | 'missed' =
@@ -5721,6 +5892,8 @@ export const Dashboard: React.FC = () => {
         reportedHotelNames,
         missedHotelsCount,
         missedHotelNames,
+        reportedHotelsList,
+        missedHotelsList,
         dayStatus,
       };
     });
@@ -5776,7 +5949,10 @@ export const Dashboard: React.FC = () => {
     });
 
     const isExpandedLiveList =
-      showAllLiveRows || reportFeedMode === 'all' || Boolean(overviewSearchTrimmed);
+      showAllLiveRows ||
+      reportFeedMode === 'all' ||
+      Boolean(overviewSearchTrimmed) ||
+      profile?.role !== 'regional_police';
     const liveTotalPages = Math.max(1, Math.ceil(liveTableReports.length / REPORTS_PAGE_SIZE));
     const safeLivePage = Math.min(Math.max(1, liveOverviewPage), liveTotalPages);
     const liveStartIdx = (safeLivePage - 1) * REPORTS_PAGE_SIZE;
@@ -5791,6 +5967,37 @@ export const Dashboard: React.FC = () => {
 
     return (
       <div className="space-y-6">
+        {/* Mobile Quick Action Bar: Open Full Reports or Sync Immediately */}
+        <div className="md:hidden grid grid-cols-2 gap-2.5">
+          <button
+            type="button"
+            onClick={() => selectTab('reports')}
+            className="flex items-center justify-center gap-2 px-3.5 py-3 rounded-2xl bg-slate-900 text-white text-xs font-extrabold shadow-sm active:scale-[0.98] cursor-pointer"
+          >
+            <FileText className="w-4 h-4 text-amber-400 shrink-0" />
+            <span className="truncate">ሁሉም ሪፖርቶች ({displayTotalReportsCount.toLocaleString()})</span>
+          </button>
+          <button
+            type="button"
+            disabled={isSyncingScopedReports || isLoadingAllReports}
+            onClick={() => {
+              void flushPendingOutbox({ ignorePause: true });
+              if (profile?.role === 'regional_police') {
+                allArchiveLoadedRef.current = false;
+                allArchiveMapRef.current.clear();
+                setArchiveSyncTrigger((n) => n + 1);
+                void syncStatsDailyFromCounts();
+              } else {
+                scopedRefreshRef.current('manual');
+              }
+            }}
+            className="flex items-center justify-center gap-2 px-3.5 py-3 rounded-2xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-extrabold shadow-sm active:scale-[0.98] disabled:opacity-60 cursor-pointer"
+          >
+            <RefreshCw className={cn('w-4 h-4 shrink-0', (isSyncingScopedReports || isLoadingAllReports) && 'animate-spin')} />
+            <span>{isSyncingScopedReports || isLoadingAllReports ? 'በመጫን ላይ...' : 'አዲስ አምጣ / Sync'}</span>
+          </button>
+        </div>
+
         <div className="grid grid-cols-2 lg:grid-cols-4 xl:grid-cols-6 gap-3 sm:gap-4">
           <StatCard 
             label="Total Reports / አጠቃላይ የተላከ ሪፖርት" 
@@ -5828,7 +6035,7 @@ export const Dashboard: React.FC = () => {
                   : todayEntries.toLocaleString()}
               </span>
             }
-            subtext={`${todayKey} · የዛሬን ለማየት ይጫኑ`}
+            subtext={`${todayKey} · ጠዋት 12:00 – ንጋት 12:00`}
             icon={Calendar} 
             color="bg-amber-600"
             active={selectedDashboardDay === 'today' || reportFeedMode === 'today'}
@@ -5836,11 +6043,15 @@ export const Dashboard: React.FC = () => {
               if (profile?.role === 'regional_police') {
                 setReportFeedMode('today');
               }
-              setSelectedDashboardDay('today');
+              setSelectedComplianceDate(todayKey);
+              setSelectedDashboardDay(todayKey);
+              setDailyBreakdownTab('all_guests');
+              setDailySelectedHotelUid('all');
+              setDailyBreakdownSearch('');
               setShowAllLiveRows(false);
               setLiveOverviewPage(1);
               setTimeout(() => {
-                liveReportsTopRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                dailyBreakdownRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
               }, 80);
             }}
           />
@@ -6363,7 +6574,7 @@ export const Dashboard: React.FC = () => {
                       : hotelCompliance.selectedDateKey === hotelCompliance.yesterdayKey
                         ? `ትናንትና (${hotelCompliance.selectedDateKey})`
                         : `ቀን ${hotelCompliance.selectedDateKey}`}{' '}
-                    ሪፖርት የላኩና ያልላኩ አልጋ ቤቶች — ክሊክ አድርገው ፎልደራቸውን ይመልከቱ
+                    · {ETHIOPIA_OPERATIONAL_DAY_WINDOW_LABEL} · ክሊክ አድርገው ፎልደራቸውን ይመልከቱ
                   </p>
                 </div>
 
@@ -6694,344 +6905,979 @@ export const Dashboard: React.FC = () => {
           </div>
         )}
 
-        {/* Daily Collected Reports Section on Dashboard (Every Single Day: Reported & Not Reported) */}
-        <div className="bg-white rounded-3xl border border-slate-200/90 shadow-sm overflow-hidden">
-          <div className="p-4 sm:p-6 border-b border-slate-100 flex flex-col lg:flex-row lg:items-center justify-between gap-3 bg-slate-50/60">
-            <div>
-              <div className="flex flex-wrap items-center gap-2">
-                <Calendar className="w-5 h-5 text-amber-600 shrink-0" />
-                <h3 className="text-base sm:text-lg font-black text-slate-900 tracking-tight">
-                  በየቀኑ የተላኩና ያልተላኩ ሪፖርቶች / Daily Reported & Missed Dates
-                </h3>
-              </div>
-              <p className="text-xs text-slate-500 font-medium mt-0.5">
-                በየቀኑ (ዛሬን፣ ትናንትናንና ቀደም ያሉትን ጨምሮ) ሪፖርት የተላከበትና ያልተላከበት ቀን ይታያል — ቀኑን ክሊክ በማድረግ የላኩትንና ያልላኩትን ይመልከቱ
-              </p>
-            </div>
-            <div className="flex items-center gap-1.5 flex-wrap shrink-0">
-              <button
-                type="button"
-                onClick={() => {
-                  setSelectedComplianceDate(hotelCompliance.todayKey);
-                  setSelectedDashboardDay(hotelCompliance.todayKey);
-                  setShowAllLiveRows(false);
-                }}
-                className={cn(
-                  'px-3 py-1.5 rounded-xl text-xs font-extrabold border transition cursor-pointer',
-                  activeDayKey === hotelCompliance.todayKey
-                    ? 'bg-amber-600 text-white border-amber-600'
-                    : 'bg-white text-slate-700 border-slate-200 hover:bg-amber-50'
-                )}
-              >
-                ዛሬ / Today
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setSelectedComplianceDate(hotelCompliance.yesterdayKey);
-                  setSelectedDashboardDay(hotelCompliance.yesterdayKey);
-                  setShowAllLiveRows(false);
-                }}
-                className={cn(
-                  'px-3 py-1.5 rounded-xl text-xs font-extrabold border transition cursor-pointer',
-                  activeDayKey === hotelCompliance.yesterdayKey
-                    ? 'bg-amber-600 text-white border-amber-600'
-                    : 'bg-white text-slate-700 border-slate-200 hover:bg-amber-50'
-                )}
-              >
-                ትናንትና / Yesterday
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setDashboardDailyStatusFilter('all');
-                  setShowAllDashboardDays(false);
-                }}
-                className={cn(
-                  'px-3 py-1.5 rounded-xl text-xs font-extrabold border transition cursor-pointer tabular-nums',
-                  dashboardDailyStatusFilter === 'all'
-                    ? 'bg-slate-900 text-white border-slate-900'
-                    : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
-                )}
-              >
-                ሁሉም ቀናት ({dailyCollectedList.length})
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setDashboardDailyStatusFilter('reported');
-                  setShowAllDashboardDays(false);
-                }}
-                className={cn(
-                  'px-3 py-1.5 rounded-xl text-xs font-extrabold border transition cursor-pointer tabular-nums',
-                  dashboardDailyStatusFilter === 'reported'
-                    ? 'bg-emerald-600 text-white border-emerald-600'
-                    : 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
-                )}
-              >
-                የላኩበት ቀን ({reportedCalendarDaysCount})
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setDashboardDailyStatusFilter('missed');
-                  setShowAllDashboardDays(false);
-                }}
-                className={cn(
-                  'px-3 py-1.5 rounded-xl text-xs font-extrabold border transition cursor-pointer tabular-nums',
-                  dashboardDailyStatusFilter === 'missed'
-                    ? 'bg-rose-600 text-white border-rose-600'
-                    : 'bg-rose-50 text-rose-800 border-rose-200 hover:bg-rose-100'
-                )}
-              >
-                ያልላኩበት ቀን ({missedCalendarDaysCount})
-              </button>
-              {selectedDashboardDay !== 'all' && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSelectedDashboardDay('all');
-                    setShowAllLiveRows(false);
-                  }}
-                  className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-bold transition whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  All Live / ሁሉንም ሪፖርት
-                </button>
-              )}
-            </div>
-          </div>
+        {/* Daily Collected Reports Section on Dashboard (Every Single Day: ጠዋት 12:00 – ንጋት 12:00 Ethiopian Clock) */}
+        {(() => {
+          const openDayInspection = (
+            dateKey: string,
+            tab: 'all_guests' | 'wanted' | 'reported_hotels' | 'missed_hotels' = 'all_guests',
+            toggleIfSame = false
+          ) => {
+            const isSame = activeDayKey === dateKey;
+            if (toggleIfSame && isSame) {
+              setSelectedDashboardDay('all');
+              setDailySelectedHotelUid('all');
+              setDailyBreakdownSearch('');
+              setShowAllLiveRows(false);
+              return;
+            }
+            setSelectedComplianceDate(dateKey);
+            setSelectedDashboardDay(dateKey);
+            setDailyBreakdownTab(tab);
+            setDailySelectedHotelUid('all');
+            setDailyBreakdownSearch('');
+            setShowAllLiveRows(false);
+            setTimeout(() => {
+              dailyBreakdownRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+            }, 80);
+          };
 
-          {filteredDailyCollectedList.length === 0 ? (
-            <div className="p-8 text-center text-xs text-slate-500 font-semibold">
-              {dashboardDailyStatusFilter === 'missed'
-                ? 'በተመዘገቡት ቀናት ሁሉ ሪፖርት ተልኳል / No missed reporting dates found!'
-                : 'በዚህ ምርጫ ውስጥ የተገኘ ቀን የለም / No matching dates found.'}
-            </div>
-          ) : (
-            <>
-              {/* Mobile Daily Collection Cards (< md) */}
-              <div className="md:hidden divide-y divide-slate-100">
-                {visibleDailyList.map((day) => {
-                  const isSelected = activeDayKey === day.dateKey;
-                  const isZero = day.total === 0;
-                  return (
+          const selectedDayObj =
+            activeDayKey !== 'all'
+              ? dailyCollectedList.find((d) => d.dateKey === activeDayKey) || null
+              : null;
+
+          const dayAllReports =
+            activeDayKey !== 'all'
+              ? reports.filter((r) => {
+                  if (!r.createdAt || getEthiopiaDayKey(r.createdAt) !== activeDayKey) return false;
+                  if (
+                    hasComplianceAreaScope &&
+                    profile?.role !== 'receptionist' &&
+                    r.receptionistUid &&
+                    !hotelCompliance.areaFilteredHotelUidSet.has(r.receptionistUid)
+                  ) {
+                    return false;
+                  }
+                  return true;
+                })
+              : [];
+
+          const dayWantedReports = dayAllReports.filter((r) => Boolean(r.isWantedMatch));
+          const daySearchLower = dailyBreakdownSearch.toLowerCase().trim();
+          const daySelectedHotelEntry =
+            dailySelectedHotelUid !== 'all'
+              ? hotelCompliance.byUid.get(dailySelectedHotelUid)?.hotel ||
+                selectedDayObj?.reportedHotelsList.find((h) => (h.uid || h.id) === dailySelectedHotelUid) ||
+                null
+              : null;
+
+          const filteredDayReports = (dailyBreakdownTab === 'wanted' ? dayWantedReports : dayAllReports).filter(
+            (r) => {
+              if (dailySelectedHotelUid !== 'all' && r.receptionistUid !== dailySelectedHotelUid) {
+                return false;
+              }
+              if (daySearchLower) {
+                const hay = [
+                  r.guestName,
+                  r.phoneNumber,
+                  r.idNumber,
+                  r.hotelName,
+                  r.roomNumber,
+                  r.origin,
+                  formatAddressSummary(r.hotelAddress),
+                ]
+                  .filter(Boolean)
+                  .join(' ')
+                  .toLowerCase();
+                if (!hay.includes(daySearchLower)) return false;
+              }
+              return true;
+            }
+          );
+
+          const filteredDayReportedHotels = (selectedDayObj?.reportedHotelsList || []).filter((h) => {
+            if (!daySearchLower) return true;
+            const hay = [h.hotelName, h.fullName, h.phoneNumber, formatAddressSummary(h.hotelAddress)]
+              .filter(Boolean)
+              .join(' ')
+              .toLowerCase();
+            return hay.includes(daySearchLower);
+          });
+
+          const filteredDayMissedHotels = (selectedDayObj?.missedHotelsList || []).filter((h) => {
+            if (!daySearchLower) return true;
+            const hay = [h.hotelName, h.fullName, h.phoneNumber, formatAddressSummary(h.hotelAddress)]
+              .filter(Boolean)
+              .join(' ')
+              .toLowerCase();
+            return hay.includes(daySearchLower);
+          });
+
+          const dayGrandTotal = selectedDayObj
+            ? Math.max(selectedDayObj.total, dayAllReports.length)
+            : dayAllReports.length;
+
+          return (
+            <div className="bg-white rounded-3xl border border-slate-200/90 shadow-sm overflow-hidden">
+              <div className="p-4 sm:p-6 border-b border-slate-100 flex flex-col lg:flex-row lg:items-center justify-between gap-3 bg-slate-50/60">
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Calendar className="w-5 h-5 text-amber-600 shrink-0" />
+                    <h3 className="text-base sm:text-lg font-black text-slate-900 tracking-tight">
+                      በየቀኑ የተላኩና ያልተላኩ ሪፖርቶች / Daily Reported & Missed Dates
+                    </h3>
+                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-amber-100 border border-amber-300 text-amber-900 text-[11px] font-extrabold">
+                      <Clock className="w-3 h-3 shrink-0" />
+                      {ETHIOPIA_OPERATIONAL_DAY_WINDOW_LABEL}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-500 font-medium mt-0.5">
+                    እያንዳንዱ ቀን ከጠዋት 12:00 እስከ ንጋት 12:00 (በኢትዮጵያ አቆጣጠር) ተደምሮ ይቀመጣል — ቀኑን፣ ተፈላጊውን ወይም አልጋ ቤቱን ክሊክ አድርገው እዛው ውስጥ ይመልከቱ
+                  </p>
+                </div>
+                <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => openDayInspection(hotelCompliance.todayKey, 'all_guests', false)}
+                    className={cn(
+                      'px-3 py-1.5 rounded-xl text-xs font-extrabold border transition cursor-pointer',
+                      activeDayKey === hotelCompliance.todayKey
+                        ? 'bg-amber-600 text-white border-amber-600'
+                        : 'bg-white text-slate-700 border-slate-200 hover:bg-amber-50'
+                    )}
+                  >
+                    ዛሬ / Today
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openDayInspection(hotelCompliance.yesterdayKey, 'all_guests', false)}
+                    className={cn(
+                      'px-3 py-1.5 rounded-xl text-xs font-extrabold border transition cursor-pointer',
+                      activeDayKey === hotelCompliance.yesterdayKey
+                        ? 'bg-amber-600 text-white border-amber-600'
+                        : 'bg-white text-slate-700 border-slate-200 hover:bg-amber-50'
+                    )}
+                  >
+                    ትናንትና / Yesterday
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDashboardDailyStatusFilter('all');
+                      setShowAllDashboardDays(false);
+                    }}
+                    className={cn(
+                      'px-3 py-1.5 rounded-xl text-xs font-extrabold border transition cursor-pointer tabular-nums',
+                      dashboardDailyStatusFilter === 'all'
+                        ? 'bg-slate-900 text-white border-slate-900'
+                        : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+                    )}
+                  >
+                    ሁሉም ቀናት ({dailyCollectedList.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDashboardDailyStatusFilter('reported');
+                      setShowAllDashboardDays(false);
+                    }}
+                    className={cn(
+                      'px-3 py-1.5 rounded-xl text-xs font-extrabold border transition cursor-pointer tabular-nums',
+                      dashboardDailyStatusFilter === 'reported'
+                        ? 'bg-emerald-600 text-white border-emerald-600'
+                        : 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+                    )}
+                  >
+                    የላኩበት ቀን ({reportedCalendarDaysCount})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDashboardDailyStatusFilter('missed');
+                      setShowAllDashboardDays(false);
+                    }}
+                    className={cn(
+                      'px-3 py-1.5 rounded-xl text-xs font-extrabold border transition cursor-pointer tabular-nums',
+                      dashboardDailyStatusFilter === 'missed'
+                        ? 'bg-rose-600 text-white border-rose-600'
+                        : 'bg-rose-50 text-rose-800 border-rose-200 hover:bg-rose-100'
+                    )}
+                  >
+                    ያልላኩበት ቀን ({missedCalendarDaysCount})
+                  </button>
+                  {selectedDashboardDay !== 'all' && (
                     <button
-                      key={day.dateKey}
                       type="button"
                       onClick={() => {
-                        if (!isSelected) {
-                          setSelectedComplianceDate(day.dateKey);
-                        }
-                        setSelectedDashboardDay(isSelected ? 'all' : day.dateKey);
+                        setSelectedDashboardDay('all');
+                        setDailySelectedHotelUid('all');
+                        setDailyBreakdownSearch('');
                         setShowAllLiveRows(false);
                       }}
-                      className={cn(
-                        'w-full p-4 text-left flex items-start justify-between gap-3 transition',
-                        isSelected
-                          ? 'bg-amber-50/90 border-l-4 border-l-amber-600'
-                          : isZero
-                            ? 'bg-rose-50/40 hover:bg-rose-50/75 border-l-4 border-l-rose-500'
-                            : 'hover:bg-slate-50'
-                      )}
+                      className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-bold transition whitespace-nowrap shrink-0 cursor-pointer"
                     >
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="font-extrabold text-sm text-slate-900 tabular-nums">
-                            {day.dateKey} · {day.displayDate}
-                          </span>
-                          <span className={cn(
-                            'text-[10px] font-bold px-2 py-0.5 rounded-md',
-                            day.dateKey === todayKey ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-600'
-                          )}>
-                            {day.relativeLabel}
-                          </span>
-                        </div>
-                        <p className="text-xs font-semibold mt-1 tabular-nums">
-                          {isZero ? (
-                            <span className="text-rose-700">✗ ሪፖርት ያልተላከበት ቀን (0 ሪፖርት)</span>
-                          ) : (
-                            <span className="text-slate-600">
-                              ✓ የላኩበት ቀን · {day.hotelsCount} ሆቴሎች · Last: {day.latestTime}
-                            </span>
-                          )}
-                        </p>
-                        {profile?.role !== 'receptionist' && day.missedHotelsCount > 0 && (
-                          <p className="text-[11px] text-rose-700 font-semibold mt-0.5 line-clamp-2">
-                            ያልላኩ ({day.missedHotelsCount}): {day.missedHotelNames.slice(0, 3).join('፣ ')}
-                            {day.missedHotelsCount > 3 ? ` እና ${day.missedHotelsCount - 3} ሌሎች` : ''}
-                          </p>
-                        )}
-                      </div>
-                      <div className="flex flex-col items-end gap-1.5 shrink-0">
-                        <span
-                          className={cn(
-                            'px-2.5 py-1 text-xs font-black rounded-xl tabular-nums',
-                            isZero
-                              ? 'bg-rose-600 text-white'
-                              : day.dayStatus === 'partial'
-                                ? 'bg-amber-600 text-white'
-                                : 'bg-emerald-600 text-white'
-                          )}
-                        >
-                          {isZero ? 'ያልላኩበት (0)' : `${day.total} ሪፖርት`}
-                        </span>
-                        {profile?.role !== 'receptionist' && day.wantedCount > 0 && (
-                          <span className="px-2 py-0.5 bg-rose-100 text-rose-700 text-[10px] font-black rounded-md tabular-nums">
-                            {day.wantedCount} Wanted
-                          </span>
-                        )}
-                      </div>
+                      All Live / ሁሉንም ሪፖርት
                     </button>
-                  );
-                })}
+                  )}
+                </div>
               </div>
 
-              {/* Desktop Daily Collection Table (>= md) */}
-              <div className="hidden md:block overflow-x-auto scrollbar-hide">
-                <table className="w-full text-left border-collapse">
-                  <thead>
-                    <tr className="bg-slate-900 text-slate-200 text-xs font-extrabold uppercase tracking-wider">
-                      <th className="px-6 py-3.5">Date / ቀን</th>
-                      <th className="px-6 py-3.5">Reporting Status / የቀኑ ሁኔታ</th>
-                      <th className="px-6 py-3.5">Collected / የተላከ ብዛት</th>
-                      <th className="px-6 py-3.5">
-                        {profile?.role !== 'receptionist' ? 'Missed Hotels / ያልላኩ አልጋ ቤቶች' : 'Notes / መግለጫ'}
-                      </th>
-                      <th className="px-6 py-3.5 text-right">Action / ተግባር</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 text-sm">
+              {filteredDailyCollectedList.length === 0 ? (
+                <div className="p-8 text-center text-xs text-slate-500 font-semibold">
+                  {dashboardDailyStatusFilter === 'missed'
+                    ? 'በተመዘገቡት ቀናት ሁሉ ሪፖርት ተልኳል / No missed reporting dates found!'
+                    : 'በዚህ ምርጫ ውስጥ የተገኘ ቀን የለም / No matching dates found.'}
+                </div>
+              ) : (
+                <>
+                  {/* Mobile Daily Collection Cards (< md) */}
+                  <div className="md:hidden divide-y divide-slate-100">
                     {visibleDailyList.map((day) => {
                       const isSelected = activeDayKey === day.dateKey;
                       const isZero = day.total === 0;
                       return (
-                        <tr
+                        <div
                           key={day.dateKey}
-                          onClick={() => {
-                            if (!isSelected) {
-                              setSelectedComplianceDate(day.dateKey);
+                          role="button"
+                          tabIndex={0}
+                          onClick={() => openDayInspection(day.dateKey, 'all_guests', true)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              openDayInspection(day.dateKey, 'all_guests', true);
                             }
-                            setSelectedDashboardDay(isSelected ? 'all' : day.dateKey);
-                            setShowAllLiveRows(false);
                           }}
                           className={cn(
-                            'cursor-pointer transition duration-150',
+                            'w-full p-4 text-left flex items-start justify-between gap-3 transition cursor-pointer',
                             isSelected
-                              ? 'bg-amber-50 hover:bg-amber-100/70'
+                              ? 'bg-amber-50/90 border-l-4 border-l-amber-600'
                               : isZero
-                                ? 'bg-rose-50/40 hover:bg-rose-50/80'
+                                ? 'bg-rose-50/40 hover:bg-rose-50/75 border-l-4 border-l-rose-500'
                                 : 'hover:bg-slate-50'
                           )}
                         >
-                          <td className="px-6 py-3.5">
-                            <div className="flex items-center gap-2.5">
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-extrabold text-sm text-slate-900 tabular-nums">
+                                {day.dateKey} · {day.displayDate}
+                              </span>
                               <span className={cn(
-                                'w-2.5 h-2.5 rounded-full shrink-0',
+                                'text-[10px] font-bold px-2 py-0.5 rounded-md',
+                                day.dateKey === todayKey ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-600'
+                              )}>
+                                {day.relativeLabel}
+                              </span>
+                            </div>
+                            <p className="text-[10px] text-slate-500 font-semibold mt-0.5">
+                              ጠዋት 12:00 – ንጋት 12:00
+                            </p>
+                            <p className="text-xs font-semibold mt-1 tabular-nums">
+                              {isZero ? (
+                                <span className="text-rose-700">✗ ሪፖርት ያልተላከበት ቀን (ጠቅላላ: 0)</span>
+                              ) : (
+                                <span className="text-slate-700">
+                                  ✓ ጠቅላላ ድምር: <strong>{day.total}</strong> · {day.hotelsCount} ሆቴሎች · {day.latestTime}
+                                </span>
+                              )}
+                            </p>
+                            {profile?.role !== 'receptionist' && day.missedHotelsCount > 0 && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  openDayInspection(day.dateKey, 'missed_hotels', false);
+                                }}
+                                className="mt-1 text-left text-[11px] text-rose-700 font-semibold underline decoration-rose-300 line-clamp-2 cursor-pointer"
+                              >
+                                ያልላኩ ({day.missedHotelsCount}): {day.missedHotelNames.slice(0, 3).join('፣ ')}
+                                {day.missedHotelsCount > 3 ? ` እና ${day.missedHotelsCount - 3} ሌሎች` : ''}
+                              </button>
+                            )}
+                          </div>
+                          <div className="flex flex-col items-end gap-1.5 shrink-0">
+                            <span
+                              className={cn(
+                                'px-2.5 py-1 text-xs font-black rounded-xl tabular-nums',
+                                isZero
+                                  ? 'bg-rose-600 text-white'
+                                  : day.dayStatus === 'partial'
+                                    ? 'bg-amber-600 text-white'
+                                    : 'bg-emerald-600 text-white'
+                              )}
+                            >
+                              {isZero ? '0 ሪፖርት' : `ድምር: ${day.total}`}
+                            </span>
+                            {profile?.role !== 'receptionist' && day.wantedCount > 0 && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  openDayInspection(day.dateKey, 'wanted', false);
+                                }}
+                                className="px-2 py-0.5 bg-rose-600 hover:bg-rose-700 text-white text-[10px] font-black rounded-md tabular-nums cursor-pointer"
+                              >
+                                ተፈላጊ ({day.wantedCount})
+                              </button>
+                            )}
+                            <span className="text-[10px] font-bold text-amber-800">
+                              {isSelected ? '▲ ክፍት ነው' : '▼ ክሊክ ያድርጉ'}
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Desktop Daily Collection Table (>= md) */}
+                  <div className="hidden md:block overflow-x-auto scrollbar-hide">
+                    <table className="w-full text-left border-collapse">
+                      <thead>
+                        <tr className="bg-slate-900 text-slate-200 text-xs font-extrabold uppercase tracking-wider">
+                          <th className="px-6 py-3.5">ቀን (ጠዋት 12:00 – ንጋት 12:00)</th>
+                          <th className="px-6 py-3.5">የቀኑ ሁኔታ / Status</th>
+                          <th className="px-6 py-3.5">የቀኑ ጠቅላላ ድምር / Total</th>
+                          <th className="px-6 py-3.5">
+                            {profile?.role !== 'receptionist' ? 'የላኩና ያልላኩ አልጋ ቤቶች / Hotels' : 'Notes / መግለጫ'}
+                          </th>
+                          <th className="px-6 py-3.5 text-right">Action / ተግባር</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 text-sm">
+                        {visibleDailyList.map((day) => {
+                          const isSelected = activeDayKey === day.dateKey;
+                          const isZero = day.total === 0;
+                          return (
+                            <tr
+                              key={day.dateKey}
+                              onClick={() => openDayInspection(day.dateKey, 'all_guests', true)}
+                              className={cn(
+                                'cursor-pointer transition duration-150',
                                 isSelected
-                                  ? 'bg-amber-600'
+                                  ? 'bg-amber-50 hover:bg-amber-100/70'
                                   : isZero
-                                    ? 'bg-rose-600'
-                                    : day.dateKey === todayKey
-                                      ? 'bg-emerald-500'
-                                      : 'bg-emerald-400'
-                              )} />
-                              <div>
-                                <div className="flex items-center gap-2">
-                                  <span className="font-extrabold text-slate-900 tabular-nums">{day.dateKey}</span>
-                                  <span className="text-xs text-slate-500 tabular-nums">({day.displayDate})</span>
+                                    ? 'bg-rose-50/40 hover:bg-rose-50/80'
+                                    : 'hover:bg-slate-50'
+                              )}
+                            >
+                              <td className="px-6 py-3.5">
+                                <div className="flex items-center gap-2.5">
                                   <span className={cn(
-                                    'text-[11px] font-bold px-2 py-0.5 rounded-md',
-                                    day.dateKey === todayKey ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-600'
-                                  )}>
-                                    {day.relativeLabel}
+                                    'w-2.5 h-2.5 rounded-full shrink-0',
+                                    isSelected
+                                      ? 'bg-amber-600'
+                                      : isZero
+                                        ? 'bg-rose-600'
+                                        : day.dateKey === todayKey
+                                          ? 'bg-emerald-500'
+                                          : 'bg-emerald-400'
+                                  )} />
+                                  <div>
+                                    <div className="flex items-center gap-2">
+                                      <span className="font-extrabold text-slate-900 tabular-nums">{day.dateKey}</span>
+                                      <span className="text-xs text-slate-500 tabular-nums">({day.displayDate})</span>
+                                      <span className={cn(
+                                        'text-[11px] font-bold px-2 py-0.5 rounded-md',
+                                        day.dateKey === todayKey ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-600'
+                                      )}>
+                                        {day.relativeLabel}
+                                      </span>
+                                    </div>
+                                    <p className="text-[11px] text-slate-500 font-medium mt-0.5">
+                                      ጠዋት 12:00 – ንጋት 12:00 (በኢትዮጵያ አቆጣጠር)
+                                    </p>
+                                  </div>
+                                </div>
+                              </td>
+                              <td className="px-6 py-3.5">
+                                {isZero ? (
+                                  <span className="inline-flex items-center px-2.5 py-1 bg-rose-600 text-white text-xs font-extrabold rounded-lg">
+                                    ✗ ሪፖርት ያልላኩበት ቀን
                                   </span>
+                                ) : day.dayStatus === 'partial' ? (
+                                  <span className="inline-flex items-center px-2.5 py-1 bg-amber-100 text-amber-900 border border-amber-300 text-xs font-extrabold rounded-lg">
+                                    ✓ የላኩበት · ከፊል ያልተላከ ({day.missedHotelsCount} ቀርተዋል)
+                                  </span>
+                                ) : (
+                                  <span className="inline-flex items-center px-2.5 py-1 bg-emerald-100 text-emerald-800 border border-emerald-200 text-xs font-extrabold rounded-lg">
+                                    ✓ ሪፖርት የላኩበት ቀን
+                                  </span>
+                                )}
+                              </td>
+                              <td className="px-6 py-3.5">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span
+                                    className={cn(
+                                      'inline-flex items-center px-3 py-1 text-xs font-black rounded-lg tabular-nums',
+                                      isZero ? 'bg-rose-100 text-rose-800' : 'bg-slate-900 text-white'
+                                    )}
+                                  >
+                                    {isZero ? '0 ሪፖርት' : `ጠቅላላ: ${day.total} ሪፖርት`}
+                                  </span>
+                                  {profile?.role !== 'receptionist' && day.wantedCount > 0 && (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        openDayInspection(day.dateKey, 'wanted', false);
+                                      }}
+                                      className="px-2 py-1 bg-rose-600 hover:bg-rose-700 text-white text-xs font-extrabold rounded-lg tabular-nums cursor-pointer transition"
+                                      title="በዚህ ቀን የተገኙ ተፈላጊ ሰዎችን ክሊክ አድርገው ይመልከቱ"
+                                    >
+                                      ተፈላጊ ({day.wantedCount})
+                                    </button>
+                                  )}
+                                </div>
+                              </td>
+                              <td className="px-6 py-3.5 text-xs">
+                                {profile?.role !== 'receptionist' ? (
+                                  <div className="flex flex-col gap-1 max-w-[290px]">
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          openDayInspection(day.dateKey, 'reported_hotels', false);
+                                        }}
+                                        className="px-2 py-0.5 rounded-md bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 font-bold text-[11px] tabular-nums cursor-pointer"
+                                      >
+                                        የላኩ: {day.hotelsCount}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          openDayInspection(day.dateKey, 'missed_hotels', false);
+                                        }}
+                                        className={cn(
+                                          'px-2 py-0.5 rounded-md border font-bold text-[11px] tabular-nums cursor-pointer',
+                                          day.missedHotelsCount > 0
+                                            ? 'bg-rose-50 hover:bg-rose-100 text-rose-800 border-rose-200'
+                                            : 'bg-slate-50 text-slate-500 border-slate-200'
+                                        )}
+                                      >
+                                        ያልላኩ: {day.missedHotelsCount}
+                                      </button>
+                                    </div>
+                                    {day.missedHotelsCount > 0 ? (
+                                      <span className="text-rose-700 font-medium truncate">
+                                        {day.missedHotelNames.slice(0, 3).join('፣ ')}
+                                        {day.missedHotelsCount > 3 ? ` (+${day.missedHotelsCount - 3})` : ''}
+                                      </span>
+                                    ) : (
+                                      <span className="text-emerald-700 font-bold">ሁሉም ሆቴሎች ልከዋል</span>
+                                    )}
+                                  </div>
+                                ) : (
+                                  <span className={cn('font-semibold', isZero ? 'text-rose-700' : 'text-emerald-700')}>
+                                    {isZero ? 'በዚህ ቀን ምንም ሪፖርት አልተላከም' : `የመጨረሻ ሪፖርት: ${day.latestTime}`}
+                                  </span>
+                                )}
+                              </td>
+                              <td className="px-6 py-3.5 text-right">
+                                <span className={cn(
+                                  'inline-flex items-center px-3 py-1.5 rounded-xl text-xs font-bold border transition whitespace-nowrap',
+                                  isSelected
+                                    ? 'bg-amber-600 text-white border-amber-600'
+                                    : 'bg-white text-slate-700 border-slate-200'
+                                )}>
+                                  <Eye className="w-3.5 h-3.5 mr-1.5" />
+                                  {isSelected ? 'ክፍት ነው / Open' : 'ውስጥ ግባ / Inspect'}
+                                </span>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  {filteredDailyCollectedList.length > 10 && (
+                    <div className="p-3 bg-slate-50 border-t border-slate-100 text-center">
+                      <button
+                        type="button"
+                        onClick={() => setShowAllDashboardDays((prev) => !prev)}
+                        className="px-4 py-1.5 text-xs font-extrabold text-amber-700 hover:text-amber-800 hover:bg-amber-50 rounded-xl transition cursor-pointer"
+                      >
+                        {showAllDashboardDays
+                          ? 'Show Recent 10 Days / የቅርብ 10 ቀናት ብቻ አሳይ'
+                          : `Show All ${filteredDailyCollectedList.length} Days / ሁሉንም ${filteredDailyCollectedList.length} ቀናት አሳይ`}
+                      </button>
+                    </div>
+                  )}
+                </>
+              )}
+
+              {/* Expanded Selected Day Interactive Breakdown Workspace */}
+              {activeDayKey !== 'all' && (
+                <div
+                  ref={dailyBreakdownRef}
+                  className="border-t-2 border-amber-400 bg-gradient-to-b from-amber-50/70 to-white p-4 sm:p-6 space-y-4 scroll-mt-4"
+                >
+                  <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="px-2.5 py-1 rounded-xl bg-slate-900 text-white text-xs font-black tabular-nums">
+                          ቀን {activeDayKey}
+                        </span>
+                        <h4 className="text-base sm:text-lg font-black text-slate-900">
+                          {selectedDayObj?.displayDate || formatEthiopiaDayKeyDate(activeDayKey)} ·{' '}
+                          {selectedDayObj?.relativeLabel || getEthiopiaDayKeyWeekday(activeDayKey)}
+                        </h4>
+                        <span className="px-2.5 py-0.5 rounded-lg bg-amber-100 border border-amber-300 text-amber-900 text-[11px] font-bold">
+                          ጠዋት 12:00 – ንጋት 12:00 (በኢትዮጵያ አቆጣጠር)
+                        </span>
+                        {isLoadingComplianceDate && (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-100 text-amber-800 text-[11px] font-bold">
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                            በመጫን ላይ...
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-xs text-slate-600 font-medium mt-1">
+                        የቀኑ ሙሉ ሪፖርት ጠቅላላ ድምር፣ ተፈላጊ ሰዎች፣ እና ሪፖርት የላኩና ያልላኩ አልጋ ቤቶች — የሚፈልጉትን ክሊክ አድርገው ይመልከቱ
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedDashboardDay('all');
+                        setDailySelectedHotelUid('all');
+                        setDailyBreakdownSearch('');
+                      }}
+                      className="inline-flex items-center gap-1.5 self-start lg:self-auto px-3 py-1.5 rounded-xl bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 text-xs font-bold transition cursor-pointer shrink-0"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                      ዝጋ / Close Day
+                    </button>
+                  </div>
+
+                  {/* Clickable Grand Total & Breakdown Filter Tabs */}
+                  <div className={cn(
+                    'grid gap-2.5',
+                    profile?.role !== 'receptionist' ? 'grid-cols-2 lg:grid-cols-4' : 'grid-cols-2'
+                  )}>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDailyBreakdownTab('all_guests');
+                        setDailySelectedHotelUid('all');
+                      }}
+                      className={cn(
+                        'p-3 rounded-2xl border text-left transition cursor-pointer',
+                        dailyBreakdownTab === 'all_guests'
+                          ? 'bg-slate-900 text-white border-slate-900 shadow-sm'
+                          : 'bg-white text-slate-900 border-slate-200 hover:border-amber-400'
+                      )}
+                    >
+                      <p className={cn('text-[11px] font-bold', dailyBreakdownTab === 'all_guests' ? 'text-amber-300' : 'text-slate-500')}>
+                        የቀኑ ሙሉ ሪፖርት ጠቅላላ ድምር
+                      </p>
+                      <p className="text-xl font-black tabular-nums mt-0.5">{dayGrandTotal.toLocaleString()} ሪፖርት</p>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDailyBreakdownTab('wanted');
+                        setDailySelectedHotelUid('all');
+                      }}
+                      className={cn(
+                        'p-3 rounded-2xl border text-left transition cursor-pointer',
+                        dailyBreakdownTab === 'wanted'
+                          ? 'bg-rose-600 text-white border-rose-600 shadow-sm'
+                          : dayWantedReports.length > 0
+                            ? 'bg-rose-50 text-rose-900 border-rose-300 hover:bg-rose-100'
+                            : 'bg-white text-slate-800 border-slate-200 hover:border-rose-300'
+                      )}
+                    >
+                      <p className={cn('text-[11px] font-bold', dailyBreakdownTab === 'wanted' ? 'text-rose-100' : 'text-rose-700')}>
+                        የሚፈለግ ሰው / Wanted Alerts
+                      </p>
+                      <p className="text-xl font-black tabular-nums mt-0.5">
+                        {dayWantedReports.length} ተፈላጊ
+                      </p>
+                    </button>
+
+                    {profile?.role !== 'receptionist' && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDailyBreakdownTab('reported_hotels');
+                            setDailySelectedHotelUid('all');
+                          }}
+                          className={cn(
+                            'p-3 rounded-2xl border text-left transition cursor-pointer',
+                            dailyBreakdownTab === 'reported_hotels'
+                              ? 'bg-emerald-600 text-white border-emerald-600 shadow-sm'
+                              : 'bg-emerald-50/70 text-emerald-950 border-emerald-200 hover:bg-emerald-100/70'
+                          )}
+                        >
+                          <p className={cn('text-[11px] font-bold', dailyBreakdownTab === 'reported_hotels' ? 'text-emerald-100' : 'text-emerald-700')}>
+                            ሪፖርት የላኩ አልጋ ቤቶች
+                          </p>
+                          <p className="text-xl font-black tabular-nums mt-0.5">
+                            {selectedDayObj?.reportedHotelsList.length ?? 0} አልጋ ቤቶች
+                          </p>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDailyBreakdownTab('missed_hotels');
+                            setDailySelectedHotelUid('all');
+                          }}
+                          className={cn(
+                            'p-3 rounded-2xl border text-left transition cursor-pointer',
+                            dailyBreakdownTab === 'missed_hotels'
+                              ? 'bg-rose-700 text-white border-rose-700 shadow-sm'
+                              : (selectedDayObj?.missedHotelsList.length ?? 0) > 0
+                                ? 'bg-rose-50/70 text-rose-950 border-rose-200 hover:bg-rose-100/70'
+                                : 'bg-white text-slate-800 border-slate-200'
+                          )}
+                        >
+                          <p className={cn('text-[11px] font-bold', dailyBreakdownTab === 'missed_hotels' ? 'text-rose-100' : 'text-rose-700')}>
+                            ሪፖርት ያልላኩ አልጋ ቤቶች
+                          </p>
+                          <p className="text-xl font-black tabular-nums mt-0.5">
+                            {selectedDayObj?.missedHotelsList.length ?? 0} አልጋ ቤቶች
+                          </p>
+                        </button>
+                      </>
+                    )}
+                  </div>
+
+                  {/* Inside-Day Search + Selected Hotel Filter Banner */}
+                  <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
+                    <div className="relative flex-1">
+                      <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+                      <input
+                        type="text"
+                        value={dailyBreakdownSearch}
+                        onChange={(e) => setDailyBreakdownSearch(e.target.value)}
+                        placeholder="በዚህ ቀን ውስጥ ሰው፣ መታወቂያ፣ ስልክ ወይም አልጋ ቤት ይፈልጉ..."
+                        className="w-full pl-9 pr-16 py-2 bg-white border border-slate-200 rounded-xl text-xs font-medium outline-none focus:ring-2 focus:ring-amber-500"
+                      />
+                      {dailyBreakdownSearch && (
+                        <button
+                          type="button"
+                          onClick={() => setDailyBreakdownSearch('')}
+                          className="absolute right-2 top-1/2 -translate-y-1/2 px-2 py-0.5 rounded-lg bg-slate-100 text-slate-600 text-[11px] font-bold cursor-pointer"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+                    {daySelectedHotelEntry && (
+                      <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-amber-100 border border-amber-300 text-xs font-bold text-amber-950 shrink-0">
+                        <Building2 className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                        <span className="truncate max-w-[180px]">
+                          {daySelectedHotelEntry.hotelName || daySelectedHotelEntry.fullName}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedHotelFolder(daySelectedHotelEntry);
+                            setSelectedFolderDayFilter(activeDayKey);
+                            setFolderDailyStatusFilter('all');
+                            setShowAllFolderDays(false);
+                            setActiveTab('hotels');
+                          }}
+                          className="px-2 py-0.5 rounded-lg bg-slate-900 text-white text-[10px] font-bold cursor-pointer"
+                        >
+                          ፎልደር ክፈት →
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setDailySelectedHotelUid('all')}
+                          className="p-0.5 rounded hover:bg-amber-200 cursor-pointer"
+                          title="ሁሉንም አልጋ ቤቶች አሳይ"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Interactive Tab Body */}
+                  {(dailyBreakdownTab === 'all_guests' || dailyBreakdownTab === 'wanted') && (
+                    filteredDayReports.length === 0 ? (
+                      <div className="p-6 rounded-2xl bg-white border border-slate-200 text-center text-xs font-semibold text-slate-500">
+                        {dailyBreakdownTab === 'wanted'
+                          ? `ቀን ${activeDayKey} (ጠዋት 12:00 – ንጋት 12:00) ላይ የተመዘገበ ተፈላጊ ሰው የለም።`
+                          : `ቀን ${activeDayKey} (ጠዋት 12:00 – ንጋት 12:00) ላይ በዚህ ማጣሪያ የተገኘ እንግዳ የለም።`}
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3 max-h-[420px] overflow-y-auto custom-scrollbar pr-0.5">
+                        {filteredDayReports.map((report) => {
+                          const stay = getGuestStayInfo(report);
+                          const isWanted = Boolean(report.isWantedMatch && profile?.role !== 'receptionist');
+                          const hotelEntry = report.receptionistUid
+                            ? hotelCompliance.byUid.get(report.receptionistUid)?.hotel
+                            : null;
+                          return (
+                            <div
+                              key={report.id}
+                              role="button"
+                              tabIndex={0}
+                              onClick={() => {
+                                setStayActionFeedback(null);
+                                setSelectedReport(report);
+                                if (profile?.role !== 'receptionist') markAsRead(report.id);
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' || e.key === ' ') {
+                                  e.preventDefault();
+                                  setStayActionFeedback(null);
+                                  setSelectedReport(report);
+                                  if (profile?.role !== 'receptionist') markAsRead(report.id);
+                                }
+                              }}
+                              className={cn(
+                                'p-3.5 rounded-2xl border transition flex flex-col justify-between gap-2 cursor-pointer text-left',
+                                isWanted
+                                  ? 'bg-rose-50/80 border-rose-300 hover:border-rose-500'
+                                  : 'bg-white border-slate-200 hover:border-amber-400 hover:bg-amber-50/30'
+                              )}
+                            >
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-1.5">
+                                    <span className={cn('w-2 h-2 rounded-full shrink-0', isWanted ? 'bg-rose-600 animate-pulse' : 'bg-emerald-500')} />
+                                    <p className="text-xs font-black text-slate-900 truncate">{report.guestName}</p>
+                                  </div>
+                                  <p className="text-[11px] text-slate-600 font-semibold tabular-nums mt-0.5 truncate">
+                                    {report.phoneNumber || 'No phone'}
+                                    {report.idNumber ? ` · ID: ${report.idNumber}` : ''}
+                                    {report.roomNumber ? ` · ክፍል ${report.roomNumber}` : ''}
+                                  </p>
+                                </div>
+                                <span
+                                  className={cn(
+                                    'px-2 py-0.5 rounded-md text-[10px] font-extrabold border shrink-0',
+                                    isWanted
+                                      ? 'bg-rose-600 text-white border-rose-600'
+                                      : stay.badgeTone
+                                  )}
+                                >
+                                  {isWanted ? 'Wanted / ተፈላጊ' : stay.presenceLabel}
+                                </span>
+                              </div>
+                              <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-slate-100 text-[11px]">
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    if (hotelEntry) {
+                                      setSelectedHotelFolder(hotelEntry);
+                                      setSelectedFolderDayFilter(activeDayKey);
+                                      setFolderDailyStatusFilter('all');
+                                      setShowAllFolderDays(false);
+                                      setActiveTab('hotels');
+                                    } else if (report.receptionistUid) {
+                                      setDailySelectedHotelUid(report.receptionistUid);
+                                    }
+                                  }}
+                                  className="inline-flex items-center gap-1 font-bold text-amber-800 hover:underline truncate cursor-pointer"
+                                  title="የአልጋ ቤቱን ፎልደር ክፈት"
+                                >
+                                  <Building2 className="w-3 h-3 shrink-0" />
+                                  <span className="truncate">{report.hotelName}</span>
+                                </button>
+                                <span className="text-slate-500 font-semibold tabular-nums shrink-0">
+                                  {formatEthiopiaTime(report.createdAt)}
+                                </span>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )
+                  )}
+
+                  {dailyBreakdownTab === 'reported_hotels' && profile?.role !== 'receptionist' && (
+                    filteredDayReportedHotels.length === 0 ? (
+                      <div className="p-6 rounded-2xl bg-white border border-slate-200 text-center text-xs font-semibold text-slate-500">
+                        በዚህ ቀን ሪፖርት የላከ አልጋ ቤት የለም / No reported hotels found for this day.
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3 max-h-[420px] overflow-y-auto custom-scrollbar pr-0.5">
+                        {filteredDayReportedHotels.map((hotel) => {
+                          const uid = hotel.uid || hotel.id;
+                          const hotelDayReports = dayAllReports.filter((r) => r.receptionistUid === uid);
+                          const hotelDayWanted = hotelDayReports.filter((r) => r.isWantedMatch).length;
+                          const comp = hotelCompliance.byUid.get(uid);
+                          const dayLog = comp?.dailyLog.find((d) => d.dateKey === activeDayKey);
+                          const count = Math.max(hotelDayReports.length, dayLog?.count || 0);
+                          const lastTime =
+                            hotelDayReports[0]?.createdAt
+                              ? formatEthiopiaTime(hotelDayReports[0].createdAt)
+                              : dayLog?.lastSubmittedTime || '—';
+                          return (
+                            <div
+                              key={uid}
+                              role="button"
+                              tabIndex={0}
+                              onClick={() => {
+                                setDailySelectedHotelUid(uid);
+                                setDailyBreakdownTab('all_guests');
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' || e.key === ' ') {
+                                  e.preventDefault();
+                                  setDailySelectedHotelUid(uid);
+                                  setDailyBreakdownTab('all_guests');
+                                }
+                              }}
+                              className="p-3.5 rounded-2xl bg-emerald-50/50 border border-emerald-200 hover:border-emerald-400 hover:bg-emerald-50 transition flex flex-col justify-between gap-2 cursor-pointer text-left"
+                            >
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="min-w-0">
+                                  <p className="text-xs font-black text-slate-900 truncate">
+                                    {hotel.hotelName || hotel.fullName}
+                                  </p>
+                                  <p className="text-[11px] text-slate-600 truncate">
+                                    {formatAddressSummary(hotel.hotelAddress)}
+                                  </p>
+                                  <div className="flex items-center gap-1.5 mt-1 text-[11px]" onClick={(e) => e.stopPropagation()}>
+                                    <span className="text-slate-600 truncate">{hotel.fullName || '—'}</span>
+                                    {hotel.phoneNumber && (
+                                      <a
+                                        href={`tel:${sanitizePhoneHref(hotel.phoneNumber)}`}
+                                        className="inline-flex items-center gap-0.5 font-bold text-amber-800 hover:underline tabular-nums"
+                                      >
+                                        <Phone className="w-3 h-3 shrink-0" />
+                                        {hotel.phoneNumber}
+                                      </a>
+                                    )}
+                                  </div>
+                                </div>
+                                <div className="flex flex-col items-end gap-1 shrink-0">
+                                  <span className="px-2 py-0.5 rounded-lg bg-emerald-600 text-white text-[10px] font-black tabular-nums">
+                                    {count} ሪፖርት
+                                  </span>
+                                  {hotelDayWanted > 0 && (
+                                    <span className="px-2 py-0.5 rounded-md bg-rose-600 text-white text-[10px] font-black tabular-nums">
+                                      {hotelDayWanted} ተፈላጊ
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                              <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-emerald-200/70 text-[11px]">
+                                <span className="text-emerald-800 font-semibold tabular-nums">
+                                  መጨረሻ: {lastTime}
+                                </span>
+                                <div className="flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setDailySelectedHotelUid(uid);
+                                      setDailyBreakdownTab('all_guests');
+                                    }}
+                                    className="px-2 py-1 rounded-lg bg-white border border-emerald-300 text-emerald-900 font-bold text-[10px] cursor-pointer"
+                                  >
+                                    እንግዶችን እይ
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setSelectedHotelFolder(hotel);
+                                      setSelectedFolderDayFilter(activeDayKey);
+                                      setFolderDailyStatusFilter('all');
+                                      setShowAllFolderDays(false);
+                                      setActiveTab('hotels');
+                                    }}
+                                    className="px-2 py-1 rounded-lg bg-slate-900 text-white font-bold text-[10px] cursor-pointer"
+                                  >
+                                    ፎልደር
+                                  </button>
                                 </div>
                               </div>
                             </div>
-                          </td>
-                          <td className="px-6 py-3.5">
-                            {isZero ? (
-                              <span className="inline-flex items-center px-2.5 py-1 bg-rose-600 text-white text-xs font-extrabold rounded-lg">
-                                ✗ ሪፖርት ያልላኩበት ቀን
-                              </span>
-                            ) : day.dayStatus === 'partial' ? (
-                              <span className="inline-flex items-center px-2.5 py-1 bg-amber-100 text-amber-900 border border-amber-300 text-xs font-extrabold rounded-lg">
-                                ✓ የላኩበት · ከፊል ያልተላከ ({day.missedHotelsCount} ቀርተዋል)
-                              </span>
-                            ) : (
-                              <span className="inline-flex items-center px-2.5 py-1 bg-emerald-100 text-emerald-800 border border-emerald-200 text-xs font-extrabold rounded-lg">
-                                ✓ ሪፖርት የላኩበት ቀን
-                              </span>
-                            )}
-                          </td>
-                          <td className="px-6 py-3.5">
-                            <span
-                              className={cn(
-                                'inline-flex items-center px-3 py-1 text-xs font-black rounded-lg tabular-nums',
-                                isZero ? 'bg-rose-100 text-rose-800' : 'bg-slate-900 text-white'
-                              )}
-                            >
-                              {isZero ? '0 ሪፖርት' : `${day.total} ሪፖርት · ${day.hotelsCount} ሆቴሎች`}
-                            </span>
-                            {profile?.role !== 'receptionist' && day.wantedCount > 0 && (
-                              <span className="ml-2 px-2 py-0.5 bg-rose-100 text-rose-700 text-xs font-extrabold rounded-md tabular-nums">
-                                {day.wantedCount} Wanted
-                              </span>
-                            )}
-                          </td>
-                          <td className="px-6 py-3.5 text-xs">
-                            {profile?.role !== 'receptionist' ? (
-                              day.missedHotelsCount > 0 ? (
-                                <div className="text-rose-800 font-semibold max-w-[260px]">
-                                  <span className="font-extrabold">{day.missedHotelsCount} አልጋ ቤቶች አልላኩም: </span>
-                                  <span className="text-rose-700">
-                                    {day.missedHotelNames.slice(0, 3).join('፣ ')}
-                                    {day.missedHotelsCount > 3 ? ` (+${day.missedHotelsCount - 3})` : ''}
-                                  </span>
-                                </div>
-                              ) : (
-                                <span className="text-emerald-700 font-bold">ሁሉም የተመዘገቡ ሆቴሎች ልከዋል</span>
-                              )
-                            ) : (
-                              <span className={cn('font-semibold', isZero ? 'text-rose-700' : 'text-emerald-700')}>
-                                {isZero ? 'በዚህ ቀን ምንም ሪፖርት አልተላከም' : `የመጨረሻ ሪፖርት: ${day.latestTime}`}
-                              </span>
-                            )}
-                          </td>
-                          <td className="px-6 py-3.5 text-right">
-                            <span className={cn(
-                              'inline-flex items-center px-3 py-1.5 rounded-xl text-xs font-bold border transition whitespace-nowrap',
-                              isSelected
-                                ? 'bg-amber-600 text-white border-amber-600'
-                                : 'bg-white text-slate-700 border-slate-200'
-                            )}>
-                              <Eye className="w-3.5 h-3.5 mr-1.5" />
-                              {isSelected ? 'Selected / ተመርጧል' : 'View Day / እይ'}
-                            </span>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
+                          );
+                        })}
+                      </div>
+                    )
+                  )}
 
-              {filteredDailyCollectedList.length > 10 && (
-                <div className="p-3 bg-slate-50 border-t border-slate-100 text-center">
-                  <button
-                    type="button"
-                    onClick={() => setShowAllDashboardDays((prev) => !prev)}
-                    className="px-4 py-1.5 text-xs font-extrabold text-amber-700 hover:text-amber-800 hover:bg-amber-50 rounded-xl transition cursor-pointer"
-                  >
-                    {showAllDashboardDays
-                      ? 'Show Recent 10 Days / የቅርብ 10 ቀናት ብቻ አሳይ'
-                      : `Show All ${filteredDailyCollectedList.length} Days / ሁሉንም ${filteredDailyCollectedList.length} ቀናት አሳይ`}
-                  </button>
+                  {dailyBreakdownTab === 'missed_hotels' && profile?.role !== 'receptionist' && (
+                    filteredDayMissedHotels.length === 0 ? (
+                      <div className="p-6 rounded-2xl bg-emerald-50/60 border border-emerald-200 text-center text-xs font-bold text-emerald-800">
+                        ቀን {activeDayKey} (ጠዋት 12:00 – ንጋት 12:00) ላይ ሁሉም የተመዘገቡ አልጋ ቤቶች ሪፖርት ልከዋል!
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3 max-h-[420px] overflow-y-auto custom-scrollbar pr-0.5">
+                        {filteredDayMissedHotels.map((hotel) => {
+                          const uid = hotel.uid || hotel.id;
+                          const comp = hotelCompliance.byUid.get(uid);
+                          const copyKey = `daymiss-${uid}`;
+                          const isCopied = copiedField === `phone-${copyKey}`;
+                          return (
+                            <div
+                              key={uid}
+                              role="button"
+                              tabIndex={0}
+                              onClick={() => {
+                                setSelectedHotelFolder(hotel);
+                                setSelectedFolderDayFilter('all');
+                                setFolderDailyStatusFilter('missed');
+                                setShowAllFolderDays(false);
+                                setActiveTab('hotels');
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' || e.key === ' ') {
+                                  e.preventDefault();
+                                  setSelectedHotelFolder(hotel);
+                                  setSelectedFolderDayFilter('all');
+                                  setFolderDailyStatusFilter('missed');
+                                  setShowAllFolderDays(false);
+                                  setActiveTab('hotels');
+                                }
+                              }}
+                              className="p-3.5 rounded-2xl bg-rose-50/65 border border-rose-200 hover:border-rose-400 hover:bg-rose-50 transition flex flex-col justify-between gap-2 cursor-pointer text-left"
+                            >
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="min-w-0">
+                                  <p className="text-xs font-black text-slate-900 truncate">
+                                    {hotel.hotelName || hotel.fullName}
+                                  </p>
+                                  <p className="text-[11px] text-slate-600 truncate">
+                                    {formatAddressSummary(hotel.hotelAddress)}
+                                  </p>
+                                  <div className="flex flex-wrap items-center gap-1.5 mt-1 text-[11px]" onClick={(e) => e.stopPropagation()}>
+                                    <span className="text-slate-700 truncate">ኃላፊ: {hotel.fullName || '—'}</span>
+                                    {hotel.phoneNumber && (
+                                      <span className="inline-flex items-center gap-1">
+                                        <a
+                                          href={`tel:${sanitizePhoneHref(hotel.phoneNumber)}`}
+                                          className="inline-flex items-center gap-0.5 font-bold text-amber-800 hover:underline tabular-nums"
+                                        >
+                                          <Phone className="w-3 h-3 shrink-0" />
+                                          {hotel.phoneNumber}
+                                        </a>
+                                        <button
+                                          type="button"
+                                          onClick={() => handleCopyPhoneNumber(hotel.phoneNumber, copyKey)}
+                                          className="p-0.5 rounded text-slate-400 hover:text-amber-700 cursor-pointer"
+                                          title="ስልክ ኮፒ"
+                                        >
+                                          {isCopied ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+                                        </button>
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                                <span className="px-2 py-0.5 rounded-lg bg-rose-600 text-white text-[10px] font-black shrink-0">
+                                  ያልላከ
+                                </span>
+                              </div>
+                              <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-rose-200/70 text-[11px]">
+                                <span className="text-rose-800 font-semibold tabular-nums">
+                                  ጠቅላላ ያልላኩበት: {comp?.missedDaysCount ?? 1} ቀን
+                                </span>
+                                <span className="font-bold text-slate-800">ፎልደር ክፈት →</span>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )
+                  )}
                 </div>
               )}
-            </>
-          )}
-        </div>
+            </div>
+          );
+        })()}
 
         {sparkQuotaNotice && (
           <div className="p-3 px-4 rounded-2xl bg-amber-50 border border-amber-200 flex items-center justify-between gap-3 text-xs text-amber-900">
@@ -7063,10 +7909,10 @@ export const Dashboard: React.FC = () => {
                   <span className="px-2.5 py-0.5 bg-slate-900 text-white text-xs font-black rounded-md tabular-nums">
                     {liveTableReports.length.toLocaleString()}
                   </span>
-                  {isLoadingAllReports && (
+                  {(isLoadingAllReports || isSyncingScopedReports) && (
                     <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 border border-amber-200 text-[11px] font-semibold text-amber-800">
                       <Loader2 className="w-3 h-3 animate-spin" />
-                      {overviewSearchTrimmed ? 'በሁሉም ሪፖርቶች ውስጥ በመፈለግ ላይ...' : 'ሁሉንም ሪፖርቶች በመጫን ላይ...'}
+                      {overviewSearchTrimmed ? 'በሁሉም ሪፖርቶች ውስጥ በመፈለግ ላይ...' : 'ሪፖርቶችን በመጫን ላይ...'}
                     </span>
                   )}
                 </div>
@@ -7151,7 +7997,8 @@ export const Dashboard: React.FC = () => {
                       type="button"
                       onClick={() => {
                         setSelectedDashboardDay('all');
-                        setShowAllLiveRows(false);
+                        setShowAllLiveRows(true);
+                        setLiveOverviewPage(1);
                       }}
                       className={cn(
                         "px-3 py-2 rounded-xl text-xs font-bold border transition whitespace-nowrap shrink-0 cursor-pointer",
@@ -7166,7 +8013,8 @@ export const Dashboard: React.FC = () => {
                       type="button"
                       onClick={() => {
                         setSelectedDashboardDay('today');
-                        setShowAllLiveRows(false);
+                        setShowAllLiveRows(true);
+                        setLiveOverviewPage(1);
                       }}
                       className={cn(
                         "px-3 py-2 rounded-xl text-xs font-bold border transition whitespace-nowrap shrink-0 cursor-pointer",
@@ -7177,11 +8025,24 @@ export const Dashboard: React.FC = () => {
                     >
                       ዛሬ / Today ({todayEntries})
                     </button>
+                    <button
+                      type="button"
+                      disabled={isSyncingScopedReports}
+                      onClick={() => {
+                        void flushPendingOutbox({ ignorePause: true });
+                        scopedRefreshRef.current('manual');
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold bg-white hover:bg-amber-50 text-slate-800 border border-slate-200 hover:border-amber-300 transition whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
+                      title="አዳዲስና የቆዩ ሪፖርቶችን አምጣ / Refresh reports"
+                    >
+                      <RefreshCw className={cn('w-3.5 h-3.5 text-amber-600', isSyncingScopedReports && 'animate-spin')} />
+                      <span>{isSyncingScopedReports ? 'በመጫን ላይ...' : 'አድስ / Sync'}</span>
+                    </button>
                   </>
                 )}
                 <button
                   type="button"
-                  onClick={() => setActiveTab('reports')}
+                  onClick={() => selectTab('reports')}
                   className="px-3 py-2 rounded-xl text-xs font-bold bg-white hover:bg-slate-100 text-slate-800 border border-slate-200 transition whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   Search & Filter / ሙሉ ዝርዝር
@@ -8583,7 +9444,114 @@ export const Dashboard: React.FC = () => {
               </div>
             ) : (
               <div ref={folderReportsTopRef}>
-                <div className="overflow-x-auto">
+                {/* Mobile Folder Guest Cards (< md) */}
+                <div className="md:hidden divide-y divide-slate-100">
+                  {paginatedFolderReports.map((report, index) => {
+                    const rowNumber = folderStartIndex + index + 1;
+                    const stay = getGuestStayInfo(report);
+                    const departureDisplayDate = stay.actualCheckOutDate || stay.expectedCheckOutDate;
+                    const isUnreadPolice = profile?.role !== 'receptionist' && !report.isReadByPolice;
+                    const isBusy = updatingStayId === report.id;
+                    return (
+                      <div
+                        key={report.id}
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => {
+                          setStayActionFeedback(null);
+                          setSelectedReport(report);
+                          if (profile?.role !== 'receptionist') markAsRead(report.id);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            setStayActionFeedback(null);
+                            setSelectedReport(report);
+                            if (profile?.role !== 'receptionist') markAsRead(report.id);
+                          }
+                        }}
+                        className={cn(
+                          'p-4 space-y-2 cursor-pointer transition active:bg-amber-50',
+                          stay.isOverdue
+                            ? 'bg-rose-50/40'
+                            : isUnreadPolice
+                              ? 'bg-amber-50/40'
+                              : 'hover:bg-slate-50'
+                        )}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-[11px] font-bold text-slate-400 tabular-nums">#{rowNumber}</span>
+                              {isUnreadPolice && <span className="w-2 h-2 rounded-full bg-amber-500 shrink-0" />}
+                              <p className="text-sm font-extrabold text-slate-900 truncate">{report.guestName}</p>
+                            </div>
+                            <p className="text-xs text-slate-500 tabular-nums mt-0.5">
+                              {report.phoneNumber || '—'} {report.idNumber ? `· ID: ${report.idNumber}` : ''} {report.roomNumber ? `· ክፍል ${report.roomNumber}` : ''}
+                            </p>
+                          </div>
+                          <div className="flex flex-col items-end gap-1 shrink-0">
+                            <span className={cn('inline-flex items-center px-2 py-0.5 rounded-md border text-[10px] font-extrabold', stay.badgeTone)}>
+                              {stay.badgeText}
+                            </span>
+                            {report.isWantedMatch && profile?.role !== 'receptionist' && (
+                              <span className="inline-flex items-center px-2 py-0.5 bg-rose-50 border border-rose-200 text-rose-700 text-[10px] font-extrabold rounded-md">
+                                Wanted / ተፈላጊ
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                        <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500 tabular-nums">
+                          <span>የገቡበት: {formatEthiopiaDateTime(report.createdAt)}</span>
+                          {departureDisplayDate && (
+                            <span>
+                              {stay.actualCheckOutDate ? 'የወጡበት: ' : 'መውጫ: '}
+                              {formatEthiopiaDate(departureDisplayDate)}
+                            </span>
+                          )}
+                        </div>
+                        <div className="pt-1 flex items-center justify-between gap-2" onClick={(e) => e.stopPropagation()}>
+                          <span className="text-[11px] font-bold text-amber-700">ዝርዝር ለማየት ይንኩ / Tap to view</span>
+                          <div className="inline-flex items-center gap-1.5">
+                            {canManageReportStay(report) && (
+                              !stay.isCheckedOut ? (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => handleCheckOutGuest(report)}
+                                  className="px-2.5 py-1 rounded-lg bg-slate-900 text-white text-[11px] font-bold inline-flex items-center gap-1"
+                                >
+                                  <LogOut className="w-3 h-3" />
+                                  {isBusy ? '...' : 'ወጥቷል'}
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => handleReactivateGuest(report)}
+                                  className="px-2 py-1 rounded-lg bg-white border border-emerald-200 text-emerald-800 text-[11px] font-semibold"
+                                >
+                                  {isBusy ? '...' : 'መልስ'}
+                                </button>
+                              )
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => handlePrintSingleReport(report)}
+                              className="p-1.5 rounded-lg bg-white text-slate-600 border border-slate-200"
+                              title="Print"
+                            >
+                              <Printer className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Desktop Folder Guest Table (>= md) */}
+                <div className="hidden md:block overflow-x-auto">
                   <table className="w-full text-left border-collapse text-xs">
                     <thead>
                       <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
@@ -10180,7 +11148,179 @@ export const Dashboard: React.FC = () => {
               </div>
             </div>
           )}
-          <div className="overflow-x-auto">
+          {/* Mobile Guest Reports Cards (< md) */}
+          <div className="md:hidden divide-y divide-slate-100">
+            {paginatedReports.map((report, index) => {
+              const rowNumber = reportStartIndex + index + 1;
+              const stay = getGuestStayInfo(report);
+              const departureDisplayDate = stay.actualCheckOutDate || stay.expectedCheckOutDate;
+              const isUnreadPolice = profile?.role !== 'receptionist' && !report.isReadByPolice;
+              const isBusy = updatingStayId === report.id;
+              return (
+                <div
+                  key={report.id}
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => {
+                    setStayActionFeedback(null);
+                    setSelectedReport(report);
+                    if (profile?.role !== 'receptionist') markAsRead(report.id);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      setStayActionFeedback(null);
+                      setSelectedReport(report);
+                      if (profile?.role !== 'receptionist') markAsRead(report.id);
+                    }
+                  }}
+                  className={cn(
+                    'p-4 space-y-2.5 cursor-pointer transition active:bg-amber-50',
+                    stay.isOverdue
+                      ? 'bg-rose-50/45'
+                      : isUnreadPolice
+                        ? 'bg-amber-50/45'
+                        : 'hover:bg-slate-50'
+                  )}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-center min-w-0">
+                      <div
+                        className={cn(
+                          'w-9 h-9 rounded-xl flex items-center justify-center mr-3 font-black text-white shadow-sm shrink-0 text-sm',
+                          report.isWantedMatch && profile?.role !== 'receptionist'
+                            ? 'bg-rose-600'
+                            : 'bg-slate-800'
+                        )}
+                      >
+                        {String(report.guestName || 'G').trim().charAt(0) || 'G'}
+                      </div>
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-[11px] font-bold text-slate-400 tabular-nums">#{rowNumber}</span>
+                          {isUnreadPolice && <span className="w-2 h-2 rounded-full bg-amber-500 shrink-0" />}
+                          <p className="font-extrabold text-slate-900 text-sm truncate">{report.guestName}</p>
+                          {report._hasPendingWrites && (
+                            <span className="px-1.5 py-0.5 bg-amber-100 text-amber-800 rounded text-[10px] font-bold shrink-0">
+                              በመላክ ላይ
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs text-slate-500 font-semibold tabular-nums truncate">
+                          {report.phoneNumber || 'No phone'}
+                          {report.idNumber ? ` · ID: ${report.idNumber}` : ''}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex flex-col items-end gap-1 shrink-0">
+                      <span className={cn('inline-flex items-center px-2 py-0.5 border text-[10px] font-extrabold rounded-md', stay.badgeTone)}>
+                        {stay.badgeText}
+                      </span>
+                      {report.isWantedMatch && profile?.role !== 'receptionist' ? (
+                        <span className="inline-flex items-center px-2 py-0.5 bg-rose-50 border border-rose-200 text-rose-700 text-[10px] font-extrabold rounded-md uppercase">
+                          Wanted / ተፈላጊ
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center px-2 py-0.5 bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px] font-semibold rounded-md">
+                          Clear / ሰላም
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 text-xs text-slate-600">
+                    <div className="min-w-0">
+                      <p className="font-bold text-slate-800 truncate">
+                        {report.hotelName}
+                        {report.roomNumber ? ` (ክፍል ${report.roomNumber})` : ''}
+                      </p>
+                      <p className="text-[11px] text-slate-400 truncate">
+                        {formatAddressSummary(report.hotelAddress)}
+                      </p>
+                    </div>
+                    <div className="text-right shrink-0 tabular-nums text-[11px] text-slate-500">
+                      <p className="font-semibold">
+                        {stay.checkInDate ? formatEthiopiaShortDate(stay.checkInDate) : formatEthiopiaShortDate(report.createdAt)}
+                      </p>
+                      <p>
+                        {stay.checkInDate ? formatEthiopiaTime(stay.checkInDate) : formatEthiopiaTime(report.createdAt)}
+                      </p>
+                    </div>
+                  </div>
+
+                  {departureDisplayDate && (
+                    <p className="text-[11px] text-slate-500 tabular-nums">
+                      {stay.actualCheckOutDate ? 'የወጡበት: ' : 'መውጫ: '}
+                      {formatEthiopiaDate(departureDisplayDate)}
+                      {stay.isOverdue && stay.overdueLabel ? ` (${stay.overdueLabel})` : ''}
+                    </p>
+                  )}
+
+                  <div className="pt-1 flex items-center justify-between gap-2" onClick={(e) => e.stopPropagation()}>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setStayActionFeedback(null);
+                        setSelectedReport(report);
+                        if (profile?.role !== 'receptionist') markAsRead(report.id);
+                      }}
+                      className="text-xs font-bold text-amber-700 inline-flex items-center gap-1"
+                    >
+                      <Eye className="w-3.5 h-3.5" />
+                      <span>{isUnreadPolice ? 'አዲስ ሪፖርት • ዝርዝር እይ' : 'ዝርዝር እይ / Inspect'}</span>
+                    </button>
+                    <div className="inline-flex items-center gap-1.5">
+                      {canManageReportStay(report) && (
+                        !stay.isCheckedOut ? (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => handleCheckOutGuest(report)}
+                            className={cn(
+                              'px-2.5 py-1 rounded-lg text-[11px] font-bold text-white inline-flex items-center gap-1',
+                              stay.isOverdue ? 'bg-rose-600' : 'bg-slate-900'
+                            )}
+                          >
+                            <LogOut className="w-3 h-3" />
+                            {isBusy ? '...' : 'ወጥቷል'}
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => handleReactivateGuest(report)}
+                            className="px-2 py-1 rounded-lg text-[11px] font-semibold bg-white text-emerald-800 border border-emerald-200"
+                          >
+                            {isBusy ? '...' : 'መልስ'}
+                          </button>
+                        )
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => handlePrintSingleReport(report)}
+                        className="p-1.5 rounded-lg bg-white text-slate-600 border border-slate-200"
+                        title="Print"
+                      >
+                        <Printer className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+            {filteredReports.length === 0 && (
+              <div className="px-4 py-10 text-center text-slate-400 text-xs">
+                {isLoadingAllReports && reportSearchQuery.trim()
+                  ? 'በሁሉም ሪፖርቶች ውስጥ በመፈለግ ላይ ነው... / Searching all reports...'
+                  : hasActiveReportFilters
+                    ? 'በዚህ መስፈርት የተመዘገበ እንግዳ አልተገኘም / No matching guest records found'
+                    : 'ምንም ሪፖርት አልተገኘም / No reports found'}
+              </div>
+            )}
+          </div>
+
+          {/* Desktop Guest Reports Table (>= md) */}
+          <div className="hidden md:block overflow-x-auto">
             <table className="w-full text-left border-collapse text-xs">
               <thead>
                 <tr className="bg-slate-900 text-slate-200 text-[11px] font-semibold">
@@ -12583,7 +13723,7 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
           </div>
 
           {/* System Footer */}
-          <footer className="mt-12 pt-6 border-t border-slate-200 text-center no-print">
+          <footer className="mt-12 pt-6 pb-4 border-t border-slate-200 text-center no-print">
             <p className="text-xs font-bold text-slate-500">
               በቤንሻንጉል ጉሙዝ ክልል ፖሊስ ኮሚሽን ቴክኖሎጂ ማስፋፊያና መረጃ ማዕከል የበለፀገ
             </p>
@@ -12592,6 +13732,111 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
             </p>
           </footer>
         </div>
+
+        {/* Mobile Bottom Navigation Bar (< md) for 1-Tap Access to Reports, Home, Sync & Messages */}
+        <nav
+          aria-label="Mobile quick navigation"
+          className="md:hidden shrink-0 bg-slate-950 text-slate-200 border-t border-slate-800/90 px-1.5 py-1.5 pb-[max(0.375rem,env(safe-area-inset-bottom))] flex items-center justify-around z-30 no-print"
+        >
+          <button
+            type="button"
+            onClick={() => selectTab('overview')}
+            className={cn(
+              'flex flex-col items-center justify-center gap-0.5 px-2.5 py-1 rounded-xl text-[10px] font-bold transition min-w-[56px] cursor-pointer',
+              activeTab === 'overview' ? 'text-amber-400 bg-white/10' : 'text-slate-400 hover:text-white'
+            )}
+          >
+            <LayoutDashboard className="w-4 h-4" />
+            <span>ዳሽቦርድ</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => selectTab('reports')}
+            className={cn(
+              'relative flex flex-col items-center justify-center gap-0.5 px-2.5 py-1 rounded-xl text-[10px] font-bold transition min-w-[56px] cursor-pointer',
+              activeTab === 'reports' ? 'text-amber-400 bg-white/10' : 'text-slate-400 hover:text-white'
+            )}
+          >
+            <FileText className="w-4 h-4" />
+            <span>ሪፖርቶች</span>
+            {notifications.length > 0 && (
+              <span className="absolute top-0.5 right-2 min-w-4 h-4 px-1 bg-rose-600 text-white text-[9px] font-black rounded-full flex items-center justify-center tabular-nums">
+                {notifications.length > 99 ? '99+' : notifications.length}
+              </span>
+            )}
+          </button>
+
+          {profile?.role === 'receptionist' ? (
+            <button
+              type="button"
+              onClick={() => {
+                setReportFormError(null);
+                setShowReportModal(true);
+              }}
+              className="flex flex-col items-center justify-center gap-0.5 px-3 py-1 rounded-xl text-[10px] font-extrabold bg-amber-600 text-white shadow-sm min-w-[58px] cursor-pointer active:scale-95"
+            >
+              <Plus className="w-4 h-4" />
+              <span>አዲስ</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => selectTab('hotels')}
+              className={cn(
+                'flex flex-col items-center justify-center gap-0.5 px-2.5 py-1 rounded-xl text-[10px] font-bold transition min-w-[56px] cursor-pointer',
+                activeTab === 'hotels' ? 'text-amber-400 bg-white/10' : 'text-slate-400 hover:text-white'
+              )}
+            >
+              <Building2 className="w-4 h-4" />
+              <span>ሆቴሎች</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => {
+              setMessagesSubTab(
+                unackActiveAnnouncements.length > 0 && unreadDirectMessages.length === 0
+                  ? 'announcements'
+                  : 'private'
+              );
+              selectTab('messages');
+            }}
+            className={cn(
+              'relative flex flex-col items-center justify-center gap-0.5 px-2.5 py-1 rounded-xl text-[10px] font-bold transition min-w-[56px] cursor-pointer',
+              activeTab === 'messages' ? 'text-amber-400 bg-white/10' : 'text-slate-400 hover:text-white'
+            )}
+          >
+            <MessageSquare className="w-4 h-4" />
+            <span>መልዕክት</span>
+            {totalUnreadCommsCount > 0 && (
+              <span className="absolute top-0.5 right-2 min-w-4 h-4 px-1 bg-rose-600 text-white text-[9px] font-black rounded-full flex items-center justify-center tabular-nums">
+                {totalUnreadCommsCount}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            disabled={isSyncingScopedReports || isLoadingAllReports}
+            onClick={() => {
+              void flushPendingOutbox({ ignorePause: true });
+              if (profile?.role === 'regional_police') {
+                allArchiveLoadedRef.current = false;
+                allArchiveMapRef.current.clear();
+                setArchiveSyncTrigger((n) => n + 1);
+                void syncStatsDailyFromCounts();
+              } else {
+                scopedRefreshRef.current('manual');
+              }
+            }}
+            className="flex flex-col items-center justify-center gap-0.5 px-2.5 py-1 rounded-xl text-[10px] font-bold text-amber-300 hover:text-white transition min-w-[52px] cursor-pointer disabled:opacity-50"
+          >
+            <RefreshCw className={cn('w-4 h-4', (isSyncingScopedReports || isLoadingAllReports) && 'animate-spin')} />
+            <span>አድስ</span>
+          </button>
+        </nav>
       </main>
 
       {/* Report Modal (Receptionist & Field Police Offline/Online Entry) */}

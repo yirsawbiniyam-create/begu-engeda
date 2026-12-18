@@ -12,7 +12,6 @@ import {
   endOfMonth,
   endOfWeek,
   format,
-  isSameDay,
   isSameMonth,
   parseISO,
   startOfMonth,
@@ -20,6 +19,7 @@ import {
   subMonths,
 } from 'date-fns';
 import { cn } from '../lib/utils';
+import { getAccurateNow, getEthiopiaDayKey } from '../lib/serverTime';
 
 export interface DateRangeValue {
   from: string; // 'yyyy-MM-dd' or ''
@@ -283,10 +283,12 @@ export const DateRangePicker: React.FC<DateRangePickerProps> = ({
             className="grid grid-cols-7 gap-y-1 text-center text-xs"
             onMouseLeave={() => setHoveredDateStr(null)}
           >
-            {calendarDays.map((day) => {
-              const dayStr = format(day, 'yyyy-MM-dd');
-              const inCurrentMonth = isSameMonth(day, monthStart);
-              const isToday = isSameDay(day, new Date());
+            {(() => {
+              const ethiopiaTodayKey = getEthiopiaDayKey(getAccurateNow());
+              return calendarDays.map((day) => {
+                const dayStr = format(day, 'yyyy-MM-dd');
+                const inCurrentMonth = isSameMonth(day, monthStart);
+                const isToday = dayStr === ethiopiaTodayKey;
               const isStart = Boolean(effectivePreviewStart && dayStr === effectivePreviewStart);
               const isEnd = Boolean(effectivePreviewEnd && dayStr === effectivePreviewEnd);
               const isInRange = Boolean(
@@ -316,7 +318,8 @@ export const DateRangePicker: React.FC<DateRangePickerProps> = ({
                   {format(day, 'd')}
                 </button>
               );
-            })}
+              });
+            })()}
           </div>
 
           {/* Exact Manual Date Inputs */}

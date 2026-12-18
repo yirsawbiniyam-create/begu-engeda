@@ -53,7 +53,7 @@ service cloud.firestore {
         (role == 'wereda_police' && (
           (jur.get('city', '') != '' && hotelAddr.get('city', '') == jur.get('city', '')) ||
           (jur.get('zone', '') != '' && hotelAddr.get('zone', '') == jur.get('zone', '')) ||
-          (jur.get('city', '') == '' && jur.get('zone', '') == '' && jur.get('wereda', '') != '' && hotelAddr.get('wereda', '') == jur.get('wereda', ''))
+          (jur.get('wereda', '') != '' && hotelAddr.get('wereda', '') == jur.get('wereda', ''))
         ))
       );
     }
