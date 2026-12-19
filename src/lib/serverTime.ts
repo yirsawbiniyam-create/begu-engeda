@@ -18,6 +18,8 @@ if (typeof window !== 'undefined') {
   }
 }
 
+let inFlightSyncPromise: Promise<number> | null = null;
+
 export async function syncServerTimeOffset(force = false): Promise<number> {
   if (typeof window === 'undefined' || (typeof navigator !== 'undefined' && !navigator.onLine)) {
     return cachedOffsetMs;
@@ -26,39 +28,58 @@ export async function syncServerTimeOffset(force = false): Promise<number> {
   if (!force && nowCheck - lastSyncAttemptAt < 60_000) {
     return cachedOffsetMs;
   }
+  if (inFlightSyncPromise) {
+    return inFlightSyncPromise;
+  }
   lastSyncAttemptAt = nowCheck;
 
-  try {
-    const t0 = Date.now();
-    const controller = new AbortController();
-    const timeoutId = window.setTimeout(() => controller.abort(), 1200);
-    const res = await fetch(`/?_timeSync=${t0}`, {
-      method: 'HEAD',
-      cache: 'no-store',
-      signal: controller.signal,
-    });
-    window.clearTimeout(timeoutId);
-    const t1 = Date.now();
-    const dateHeader = res.headers.get('Date') || res.headers.get('date');
-    if (dateHeader) {
-      const serverMs = new Date(dateHeader).getTime();
-      if (Number.isFinite(serverMs) && serverMs > 1700000000000) {
-        const midpointClientMs = Math.round((t0 + t1) / 2);
-        const diff = serverMs - midpointClientMs;
-        // Preserve sub-second client precision if clock is already accurate within 5s;
-        // otherwise correct skewed device clocks to exact server time.
-        cachedOffsetMs = Math.abs(diff) > 5000 ? diff : 0;
-        try {
-          window.localStorage.setItem(OFFSET_STORAGE_KEY, String(cachedOffsetMs));
-        } catch {
-          // Ignore
+  const task = (async () => {
+    let timeoutId: number | undefined;
+    try {
+      const t0 = Date.now();
+      const fetchPromise = fetch(`/?_timeSync=${t0}`, {
+        method: 'HEAD',
+        cache: 'no-store',
+      });
+      const timeoutPromise = new Promise<null>((resolve) => {
+        timeoutId = window.setTimeout(() => resolve(null), 3000);
+      });
+      const res = await Promise.race([fetchPromise, timeoutPromise]);
+      // Prevent late rejection from unhandled HEAD fetch after timeout
+      fetchPromise.catch(() => {});
+      if (!res) {
+        return cachedOffsetMs;
+      }
+      const t1 = Date.now();
+      const dateHeader = res.headers.get('Date') || res.headers.get('date');
+      if (dateHeader) {
+        const serverMs = new Date(dateHeader).getTime();
+        if (Number.isFinite(serverMs) && serverMs > 1700000000000) {
+          const midpointClientMs = Math.round((t0 + t1) / 2);
+          const diff = serverMs - midpointClientMs;
+          // Preserve sub-second client precision if clock is already accurate within 5s;
+          // otherwise correct skewed device clocks to exact server time.
+          cachedOffsetMs = Math.abs(diff) > 5000 ? diff : 0;
+          try {
+            window.localStorage.setItem(OFFSET_STORAGE_KEY, String(cachedOffsetMs));
+          } catch {
+            // Ignore
+          }
         }
       }
+    } catch {
+      // Keep last known calibrated offset when offline or timed out
+    } finally {
+      if (timeoutId !== undefined) {
+        window.clearTimeout(timeoutId);
+      }
+      inFlightSyncPromise = null;
     }
-  } catch {
-    // Keep last known calibrated offset when offline or timed out
-  }
-  return cachedOffsetMs;
+    return cachedOffsetMs;
+  })();
+
+  inFlightSyncPromise = task;
+  return task;
 }
 
 export function getAccurateNowMs(): number {

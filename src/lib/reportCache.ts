@@ -42,7 +42,7 @@ function openCacheDb(): Promise<IDBDatabase | null> {
       }
       resolve(db);
     };
-    const timer = window.setTimeout(() => finish(null), 700);
+    const timer = window.setTimeout(() => finish(null), 2000);
     try {
       const req = window.indexedDB.open(DB_NAME, DB_VERSION);
       req.onupgradeneeded = () => {
@@ -56,7 +56,33 @@ function openCacheDb(): Promise<IDBDatabase | null> {
       };
       req.onsuccess = () => {
         window.clearTimeout(timer);
-        finish(req.result);
+        const db = req.result;
+        db.onabort = (evt) => {
+          try {
+            evt.preventDefault?.();
+          } catch {
+            // Ignore
+          }
+        };
+        db.onerror = (evt) => {
+          try {
+            evt.preventDefault?.();
+          } catch {
+            // Ignore
+          }
+        };
+        db.onclose = () => {
+          if (dbPromise === pending) dbPromise = null;
+        };
+        db.onversionchange = () => {
+          try {
+            db.close();
+          } catch {
+            // Ignore
+          }
+          if (dbPromise === pending) dbPromise = null;
+        };
+        finish(db);
       };
       req.onerror = () => {
         window.clearTimeout(timer);

@@ -42,7 +42,7 @@ import { useFullscreen } from '../lib/useFullscreen';
 type AuthMode = 'login' | 'register';
 
 export const AuthPage: React.FC = () => {
-  const { user, profile } = useAuth();
+  const { user, profile, profileMissingConfirmed } = useAuth();
   const { config } = useSystemConfig();
   const { isFullscreen, toggleFullscreen } = useFullscreen();
   
@@ -146,20 +146,20 @@ export const AuthPage: React.FC = () => {
     userDismissedAutoRegisterRef.current = true;
     setMode('login');
     setError('');
-    if (user && !profile) {
+    if (user && !profile && profileMissingConfirmed) {
       auth.signOut().catch(() => {});
     }
     safeHistoryReplace({ __beguApp: 'auth', __authMode: 'login' });
   };
 
-  // Auto-switch to register mode only if user is authenticated without profile and hasn't pressed Back
+  // Auto-switch to register mode only when server explicitly confirms this account has no profile doc yet
   useEffect(() => {
-    if (user && !profile && mode === 'login' && !userDismissedAutoRegisterRef.current) {
+    if (user && !profile && profileMissingConfirmed && mode === 'login' && !userDismissedAutoRegisterRef.current) {
       setMode('register');
       if (user.email) setEmail(user.email);
       safeHistoryPush({ __beguApp: 'auth', __authMode: 'register' });
     }
-  }, [user, profile, mode]);
+  }, [user, profile, profileMissingConfirmed, mode]);
 
   // Handle License / Registration Document Upload
   const handleDocUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {

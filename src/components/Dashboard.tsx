@@ -133,6 +133,9 @@ import {
 } from '../lib/reportCache';
 import {
   recordFirestoreReads,
+  recordUniqueDocumentReads,
+  markDocumentCountedOnce,
+  hasDocumentBeenCounted,
   canRunAutoSync,
   canRunOptionalReadSync,
   isTimestampFresh,
@@ -530,7 +533,7 @@ export const Dashboard: React.FC = () => {
   const { config, saveLogo } = useSystemConfig();
   const [activeTab, setActiveTab] = useState('overview');
   const REPORTS_PAGE_SIZE = 50;
-  const REPORTS_FETCH_LIMIT = 100;
+  const REPORTS_FETCH_LIMIT = 250;
   const [reports, setReports] = useState<any[]>([]);
   const reportPhotoMapRef = React.useRef<Map<string, string>>(new Map());
   const reportsMapRef = React.useRef<Map<string, any>>(new Map());
@@ -929,7 +932,7 @@ export const Dashboard: React.FC = () => {
     persistPhotoCheckedId(reportId);
     try {
       const snap = await getDoc(doc(db, 'reports', reportId));
-      recordFirestoreReads(1, profile?.role);
+      markDocumentCountedOnce(`report::${reportId}`, profile?.role);
       const fetchedUrl = snap.exists() ? snap.data()?.idCardUrl : null;
       if (fetchedUrl && isSafeImageSrc(fetchedUrl)) {
         reportPhotoMapRef.current.set(reportId, fetchedUrl);
@@ -995,15 +998,7 @@ export const Dashboard: React.FC = () => {
 
   const handleReadErrorSafely = React.useCallback(
     (error: unknown, op: OperationType, path: string | null) => {
-      if (isQuotaExceededError(error)) {
-        markServerReadQuotaPaused();
-        setSparkQuotaNotice(
-          'የዕለቱ ኮታ ስለተጠናቀቀ ሲስተሙ በተቀመጠው መረጃ እየሰራ ነው፤ አዳዲስ ሪፖርቶች ግን ያለምንም ችግር ይመዘገባሉ!'
-        );
-        return;
-      }
-      if (isTransientWriteError(error)) {
-        markServerReadQuotaPaused(45 * 1000);
+      if (isQuotaExceededError(error) || isTransientWriteError(error)) {
         return;
       }
       handleFirestoreError(error, op, path);
@@ -2896,7 +2891,10 @@ export const Dashboard: React.FC = () => {
                 );
           const snap = await getDocs(pageQuery);
           if (isEffectCancelled) break;
-          recordFirestoreReads(snap.size, profile.role);
+          recordUniqueDocumentReads(
+            snap.docs.map((d) => `report::${d.id}`),
+            profile.role
+          );
           snap.docs.forEach((d) =>
             docs.push({
               id: d.id,
@@ -2958,22 +2956,19 @@ export const Dashboard: React.FC = () => {
           if (hasFreshCache && !statsHasNewerReports && !scopeChangedSinceSync) {
             return;
           }
-          if (!canRunOptionalReadSync(profile.role)) return;
-          if (!claimQueryCooldown(`scoped_reports_${scopeKey}`, 5_000)) return;
+          if (!claimQueryCooldown(`scoped_reports_${scopeKey}`, 1_500)) return;
         } else if (trigger === 'wake') {
-          if (!canRunAutoSync(profile.role)) return;
           if (
             hasCompleteArchive &&
             !scopeChangedSinceSync &&
-            isTimestampFresh(cacheMetaRef.current.fullSyncAt, 20_000)
+            isTimestampFresh(cacheMetaRef.current.fullSyncAt, 10_000)
           ) {
             return;
           }
-          if (!scopeChangedSinceSync && !claimQueryCooldown(`scoped_reports_wake_${scopeKey}`, 12_000)) {
+          if (!scopeChangedSinceSync && !claimQueryCooldown(`scoped_reports_wake_${scopeKey}`, 4_000)) {
             return;
           }
         } else if (trigger === 'background' || trigger === 'stats') {
-          if (!canRunAutoSync(profile.role)) return;
           if (hasCompleteArchive && !scopeChangedSinceSync) {
             return;
           }
@@ -2981,13 +2976,11 @@ export const Dashboard: React.FC = () => {
             !(trigger === 'stats' && scopeChangedSinceSync) &&
             !claimQueryCooldown(
               trigger === 'stats' ? `scoped_reports_stats_${scopeKey}` : `scoped_reports_bg_${scopeKey}`,
-              trigger === 'stats' ? 2_500 : 120_000
+              trigger === 'stats' ? 800 : 30_000
             )
           ) {
             return;
           }
-        } else if (trigger === 'manual') {
-          if (!canRunOptionalReadSync(profile.role)) return;
         }
 
         const useIncrementalCursor =
@@ -3488,10 +3481,6 @@ export const Dashboard: React.FC = () => {
         },
         (error) => {
           if (isQuotaExceededError(error)) {
-            markServerReadQuotaPaused();
-            setSparkQuotaNotice(
-              'የዕለቱ ኮታ ስለተጠናቀቀ ሲስተሙ በተቀመጠው መረጃ እየሰራ ነው፤ አዳዲስ ሪፖርቶች ግን ያለምንም ችግር ይመዘገባሉ!'
-            );
             return;
           }
           handleFirestoreError(error, OperationType.LIST, 'direct_messages');
@@ -3628,10 +3617,7 @@ export const Dashboard: React.FC = () => {
             lastDate: String(data.lastDate || ''),
             loaded: true,
           });
-          if (
-            !isFromCache &&
-            canRunOptionalReadSync(profile.role)
-          ) {
+          if (!isFromCache) {
             if (
               profile.role === 'regional_police' &&
               ((prevStatsTotalRef.current !== null && nextTotal > prevStatsTotalRef.current) ||
@@ -3644,10 +3630,9 @@ export const Dashboard: React.FC = () => {
               }
               deltaFetchTimerRef.current = setTimeout(() => {
                 regionalDeltaSyncRef.current();
-              }, 650);
+              }, 150);
             } else if (
-              ['zone_police', 'city_police', 'wereda_police', 'kebele_police', 'receptionist'].includes(profile.role) &&
-              canRunAutoSync(profile.role)
+              ['zone_police', 'city_police', 'wereda_police', 'kebele_police', 'receptionist'].includes(profile.role)
             ) {
               const shouldTriggerScopedSync =
                 nextScopeCount !== null
@@ -3670,7 +3655,7 @@ export const Dashboard: React.FC = () => {
                 }
                 deltaFetchTimerRef.current = setTimeout(() => {
                   scopedRefreshRef.current('stats');
-                }, 650);
+                }, 150);
               }
             }
           }
@@ -3796,7 +3781,7 @@ export const Dashboard: React.FC = () => {
       if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
       if (typeof navigator !== 'undefined' && !navigator.onLine) return;
       const now = Date.now();
-      if (now - lastWakeSyncAtRef.current < 15_000) return;
+      if (now - lastWakeSyncAtRef.current < 3_000) return;
       lastWakeSyncAtRef.current = now;
       if (profile.role === 'regional_police') {
         regionalDeltaSyncRef.current();
@@ -3876,12 +3861,7 @@ export const Dashboard: React.FC = () => {
         { merge: true }
       );
     } catch (err) {
-      if (isQuotaExceededError(err)) {
-        markServerReadQuotaPaused();
-        setSparkQuotaNotice(
-          'የዕለቱ ኮታ ስለተጠናቀቀ ሲስተሙ በተቀመጠው መረጃ እየሰራ ነው፤ አዳዲስ ሪፖርቶች ግን ያለምንም ችግር ይመዘገባሉ!'
-        );
-      } else {
+      if (!isQuotaExceededError(err)) {
         handleFirestoreError(err, OperationType.WRITE, 'stats/daily');
       }
     } finally {
@@ -3950,15 +3930,8 @@ export const Dashboard: React.FC = () => {
             return;
           }
 
-          if (!canRunOptionalReadSync(profile.role)) {
-            setSparkQuotaNotice(
-              'የዛሬው የነጻ 50,000 Read ገደብ ጥበቃ ላይ ስለሆነ ቆየት ያሉ መዝገቦችን መጫን ለጊዜው ተገድቧል፤ በተቀመጠው መረጃ እና በዛሬ/በቀን መፈለጊያ መጠቀም ይችላሉ።'
-            );
-            return;
-          }
-
           const scopeKey = buildReportScopeKey(user?.uid, profile);
-          const BATCH_SIZE = 250;
+          const BATCH_SIZE = 500;
           let cursor: QueryDocumentSnapshot<DocumentData> | null = forceRefresh
             ? null
             : oldestReportCursorRef.current;
@@ -3968,12 +3941,6 @@ export const Dashboard: React.FC = () => {
           let keepGoing = true;
           let batchesLoaded = 0;
           while (keepGoing) {
-            if (!canRunOptionalReadSync(profile.role)) {
-              setSparkQuotaNotice(
-                'የዕለቱን ነጻ 50,000 Spark Read ገደብ ለመጠበቅ ተጨማሪ የቆየ መዝገብ መጫን ለዛሬ ተገድቧል፤ የተጫኑት መዝገቦች በሙሉ ተቀምጠዋል።'
-              );
-              break;
-            }
             const batchQuery: Query<DocumentData> = cursor
               ? query(
                   collection(db, 'reports'),
@@ -3995,7 +3962,10 @@ export const Dashboard: React.FC = () => {
                   );
 
             const snap = await getDocs(batchQuery);
-            recordFirestoreReads(snap.size, profile.role);
+            recordUniqueDocumentReads(
+              snap.docs.map((d) => `report::${d.id}`),
+              profile.role
+            );
             if (snap.empty) {
               keepGoing = false;
               break;
@@ -4161,20 +4131,22 @@ export const Dashboard: React.FC = () => {
 
     const runDeltaSyncFromStats = async () => {
       if (cancelled) return;
-      if (!canRunOptionalReadSync(profile.role)) return;
       const newestCursor = cacheMetaRef.current.newestCreatedAt;
       if (!newestCursor) return;
-      if (!claimQueryCooldown('regional_delta_sync', 2500)) return;
+      if (!claimQueryCooldown('regional_delta_sync', 350)) return;
       try {
         const deltaSnap = await getDocs(
           query(
             collection(db, 'reports'),
             where('createdAt', '>', newestCursor),
             orderBy('createdAt', 'desc'),
-            limit(50)
+            limit(100)
           )
         );
-        recordFirestoreReads(deltaSnap.size, profile.role);
+        recordUniqueDocumentReads(
+          deltaSnap.docs.map((d) => `report::${d.id}`),
+          profile.role
+        );
         if (cancelled || deltaSnap.empty) return;
         const rawDocs = deltaSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
         const lightDocs = stripAndCacheBatch(rawDocs);
@@ -4257,14 +4229,6 @@ export const Dashboard: React.FC = () => {
           setHasMoreReports(false);
           return;
         }
-        if (!canRunOptionalReadSync(profile.role)) {
-          setHasMoreReports(false);
-          setSparkQuotaNotice(
-            'የዛሬው የነጻ 50,000 Read ገደብ ጥበቃ ላይ ስለሆነ በተቀመጠው የዛሬ መረጃ እየሰራ ነው።'
-          );
-          return;
-        }
-
         try {
           const todaySnap = await getDocs(
             query(
@@ -4272,10 +4236,13 @@ export const Dashboard: React.FC = () => {
               where('createdAt', '>=', startIso),
               where('createdAt', '<=', endIso),
               orderBy('createdAt', 'desc'),
-              limit(250)
+              limit(400)
             )
           );
-          recordFirestoreReads(todaySnap.size, profile.role);
+          recordUniqueDocumentReads(
+            todaySnap.docs.map((d) => `report::${d.id}`),
+            profile.role
+          );
           if (cancelled) return;
           const rawDocs = todaySnap.docs.map((d) => ({ id: d.id, ...d.data() }));
           const lightDocs = stripAndCacheBatch(rawDocs);
@@ -4310,71 +4277,74 @@ export const Dashboard: React.FC = () => {
       const lastStaySyncAt = cacheMetaRef.current.lastStaySyncAt || cachedSnap?.lastStaySyncAt || '';
 
       if (cachedReports.length > 0 && newestCachedAt && !isExplicitForceSync) {
-        if (!canRunOptionalReadSync(profile.role) || !claimQueryCooldown('regional_recent_delta', 20_000)) {
-          setHasMoreReports(
-            dailyStatsTotalRef.current !== null
-              ? reportsMapRef.current.size < dailyStatsTotalRef.current
-              : reportsMapRef.current.size >= REPORTS_FETCH_LIMIT
-          );
-          return;
-        }
-        try {
-          const [newSnap, staySnap] = await Promise.all([
-            getDocs(
-              query(
-                collection(db, 'reports'),
-                where('createdAt', '>', newestCachedAt),
-                orderBy('createdAt', 'desc'),
-                limit(REPORTS_FETCH_LIMIT)
-              )
-            ),
-            lastStaySyncAt
-              ? getDocs(
-                  query(
-                    collection(db, 'reports'),
-                    where('stayUpdatedAt', '>', lastStaySyncAt),
-                    orderBy('stayUpdatedAt', 'desc'),
-                    limit(100)
-                  )
+        if (claimQueryCooldown('regional_recent_delta', 2_000)) {
+          try {
+            const [newSnap, staySnap] = await Promise.all([
+              getDocs(
+                query(
+                  collection(db, 'reports'),
+                  where('createdAt', '>', newestCachedAt),
+                  orderBy('createdAt', 'desc'),
+                  limit(REPORTS_FETCH_LIMIT)
                 )
-              : Promise.resolve(null),
-          ]);
-          recordFirestoreReads(newSnap.size + (staySnap ? staySnap.size : 0), profile.role);
-          if (cancelled) return;
+              ),
+              lastStaySyncAt
+                ? getDocs(
+                    query(
+                      collection(db, 'reports'),
+                      where('stayUpdatedAt', '>', lastStaySyncAt),
+                      orderBy('stayUpdatedAt', 'desc'),
+                      limit(150)
+                    )
+                  )
+                : Promise.resolve(null),
+            ]);
+            recordUniqueDocumentReads(
+              [
+                ...newSnap.docs.map((d) => `report::${d.id}`),
+                ...(staySnap ? staySnap.docs.map((d) => `report::${d.id}`) : []),
+              ],
+              profile.role
+            );
+            if (cancelled) return;
 
-          const newRaw = newSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
-          const stayRaw = staySnap ? staySnap.docs.map((d) => ({ id: d.id, ...d.data() })) : [];
-          const newLight = stripAndCacheBatch(newRaw);
-          const stayLight = stripAndCacheBatch(stayRaw);
+            const newRaw = newSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+            const stayRaw = staySnap ? staySnap.docs.map((d) => ({ id: d.id, ...d.data() })) : [];
+            const newLight = stripAndCacheBatch(newRaw);
+            const stayLight = stripAndCacheBatch(stayRaw);
 
-          const newlyAdded = newLight.filter((r: any) => !seenReportIdsRef.current.has(r.id));
-          [...newLight, ...stayLight].forEach((r) => {
-            if (r?.id) {
-              reportsMapRef.current.set(r.id, r);
-              allArchiveMapRef.current.set(r.id, r);
-              seenReportIdsRef.current.add(r.id);
-            }
-          });
-          setHasMoreReports(
-            dailyStatsTotalRef.current !== null
-              ? reportsMapRef.current.size < dailyStatsTotalRef.current
-              : reportsMapRef.current.size >= REPORTS_FETCH_LIMIT
-          );
-          commitMapAndCache({ notifyNew: newlyAdded });
-        } catch (err) {
-          handleReadErrorSafely(err, OperationType.LIST, 'reports/recentDelta');
+            const newlyAdded = newLight.filter((r: any) => !seenReportIdsRef.current.has(r.id));
+            [...newLight, ...stayLight].forEach((r) => {
+              if (r?.id) {
+                reportsMapRef.current.set(r.id, r);
+                allArchiveMapRef.current.set(r.id, r);
+                seenReportIdsRef.current.add(r.id);
+              }
+            });
+            setHasMoreReports(
+              dailyStatsTotalRef.current !== null
+                ? reportsMapRef.current.size < dailyStatsTotalRef.current
+                : reportsMapRef.current.size >= REPORTS_FETCH_LIMIT
+            );
+            commitMapAndCache({ notifyNew: newlyAdded });
+          } catch (err) {
+            handleReadErrorSafely(err, OperationType.LIST, 'reports/recentDelta');
+          }
+        }
+        // Automatically load remaining historical archive in background so all reports are ready for instant viewing & search
+        if (!allArchiveLoadedRef.current && !cancelled) {
+          void loadAllReportsArchive();
         }
         return;
       }
 
-      // Cold cache or explicit refresh: bounded getDocs(limit(100))
-      if (!canRunOptionalReadSync(profile.role)) {
-        setSparkQuotaNotice(
-          'የዛሬው የነጻ 50,000 Read ገደብ ጥበቃ ላይ ስለሆነ በተቀመጠው መረጃ እየሰራ ነው።'
-        );
+      // Cold cache or explicit refresh: load recent batch immediately, then seamlessly stream full archive
+      if (!isExplicitForceSync && !claimQueryCooldown('regional_recent_cold', 2_000)) {
+        if (!allArchiveLoadedRef.current && !cancelled) {
+          void loadAllReportsArchive();
+        }
         return;
       }
-      if (!isExplicitForceSync && !claimQueryCooldown('regional_recent_cold', 20_000)) return;
       try {
         const snap = await getDocs(
           query(
@@ -4383,7 +4353,10 @@ export const Dashboard: React.FC = () => {
             limit(REPORTS_FETCH_LIMIT)
           )
         );
-        recordFirestoreReads(snap.size, profile.role);
+        recordUniqueDocumentReads(
+          snap.docs.map((d) => `report::${d.id}`),
+          profile.role
+        );
         if (cancelled) return;
         const rawDocs = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
         const lightDocs = stripAndCacheBatch(rawDocs);
@@ -4413,6 +4386,12 @@ export const Dashboard: React.FC = () => {
         });
         reportsMapRef.current = nextMap;
         commitMapAndCache();
+        if (snap.docs.length >= REPORTS_FETCH_LIMIT && !allArchiveLoadedRef.current && !cancelled) {
+          void loadAllReportsArchive();
+        } else if (snap.docs.length < REPORTS_FETCH_LIMIT) {
+          allArchiveLoadedRef.current = true;
+          setHasMoreReports(false);
+        }
       } catch (err) {
         handleReadErrorSafely(err, OperationType.LIST, 'reports/recent');
       }
@@ -4450,25 +4429,15 @@ export const Dashboard: React.FC = () => {
       return;
     }
 
-    if (!canRunAutoSync(profile.role)) {
-      return;
-    }
-
     const timer = setTimeout(() => {
       void loadAllReportsArchive();
-    }, 350);
+    }, 150);
 
     return () => clearTimeout(timer);
   }, [reportSearchQuery, profile?.role, loadAllReportsArchive]);
 
   const handleLoadMoreReports = React.useCallback(async () => {
     if (profile?.role !== 'regional_police' || isLoadingMoreReports || !hasMoreReports) return;
-    if (!canRunOptionalReadSync(profile.role)) {
-      setSparkQuotaNotice(
-        'የዕለቱን ነጻ 50,000 Spark Read ገደብ ለመጠበቅ ተጨማሪ መዝገብ መጫን ለዛሬ ተገድቧል።'
-      );
-      return;
-    }
     setIsLoadingMoreReports(true);
     try {
       let pageQuery: Query<DocumentData>;
@@ -4499,7 +4468,10 @@ export const Dashboard: React.FC = () => {
       }
 
       const pageSnap = await getDocs(pageQuery);
-      recordFirestoreReads(pageSnap.size, profile.role);
+      recordUniqueDocumentReads(
+        pageSnap.docs.map((d) => `report::${d.id}`),
+        profile.role
+      );
       if (!pageSnap.empty) {
         hasLoadedMorePagesRef.current = true;
         oldestReportCursorRef.current = pageSnap.docs[pageSnap.docs.length - 1];
@@ -4563,13 +4535,6 @@ export const Dashboard: React.FC = () => {
       return;
     }
 
-    if (!canRunOptionalReadSync(profile.role)) {
-      setSparkQuotaNotice(
-        'የዛሬው የነጻ 50,000 Read ገደብ ጥበቃ ላይ ስለሆነ በተጫኑት መዝገቦች ውስጥ እየፈለገ ነው።'
-      );
-      return;
-    }
-
     let cancelled = false;
     setIsFetchingDateFilter(true);
     const { startIso, endIso } = getEthiopiaDayUtcRange(arrivalDateRange.from, arrivalDateRange.to);
@@ -4585,7 +4550,10 @@ export const Dashboard: React.FC = () => {
     getDocs(rangeQuery)
       .then((snap) => {
         if (cancelled) return;
-        recordFirestoreReads(snap.size, profile.role);
+        recordUniqueDocumentReads(
+          snap.docs.map((d) => `report::${d.id}`),
+          profile.role
+        );
         fetchedDateRangesRef.current.add(rangeKey);
         const photoBatch: { id: string; idCardUrl: string }[] = [];
         snap.docs.forEach((d) => {
@@ -4697,10 +4665,6 @@ export const Dashboard: React.FC = () => {
         }
       }
 
-      if (!canRunOptionalReadSync(profile.role)) {
-        return;
-      }
-
       complianceDayFetchInFlightRef.current.add(targetDayKey);
       setIsLoadingComplianceDate(true);
       try {
@@ -4714,7 +4678,10 @@ export const Dashboard: React.FC = () => {
             limit(250)
           )
         );
-        recordFirestoreReads(snap.size, profile.role);
+        recordUniqueDocumentReads(
+          snap.docs.map((d) => `report::${d.id}`),
+          profile.role
+        );
         if (cancelled) return;
 
         const photoBatch: { id: string; idCardUrl: string }[] = [];
@@ -5118,11 +5085,11 @@ export const Dashboard: React.FC = () => {
         : false;
 
       const isCurrentlyOffline = typeof navigator !== 'undefined' && !navigator.onLine;
-      const canTryImmediateServerWrite = !isCurrentlyOffline && !isServerWriteQuotaPaused();
-      // Stamp exact server-calibrated UTC/Ethiopia timestamp right at report dispatch (never stall on slow HEAD)
+      const canTryImmediateServerWrite = !isCurrentlyOffline;
+      // Stamp exact server-calibrated UTC/Ethiopia timestamp immediately without stalling on slow HEAD
       const submissionTime = await Promise.race([
         getAccurateSubmissionDate().catch(() => getAccurateNow()),
-        new Promise<Date>((resolve) => setTimeout(() => resolve(getAccurateNow()), 600)),
+        new Promise<Date>((resolve) => setTimeout(() => resolve(getAccurateNow()), 350)),
       ]);
       const tsPart = Math.max(0, Math.floor(submissionTime.getTime())).toString(36).padStart(9, '0');
       const randPart = Math.random().toString(36).slice(2, 10).padEnd(8, '0');
@@ -5227,7 +5194,7 @@ export const Dashboard: React.FC = () => {
 
         const outcome = await Promise.race([
           syncAttempt,
-          new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 2200))
+          new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 4500))
         ]);
 
         if (outcome === 'synced') {
@@ -5754,22 +5721,25 @@ export const Dashboard: React.FC = () => {
     setLiveAlertReports((prev) => prev.filter((r) => r.id !== reportId));
     setRealtimeToast((prev) => (prev?.report?.id === reportId ? null : prev));
 
-    // View-once / count-once guard: reopening an already-viewed report must never re-count or rewrite Firestore
+    // Persistent view-once / count-once guard: reopening an already-viewed report never re-counts or rewrites Firestore
     const existing = reportsMapRef.current.get(reportId);
-    if (viewedOnceIdsRef.current.has(reportId) || existing?.isReadByPolice === true) {
+    if (
+      viewedOnceIdsRef.current.has(reportId) ||
+      hasDocumentBeenCounted(`viewed::${reportId}`) ||
+      existing?.isReadByPolice === true
+    ) {
+      viewedOnceIdsRef.current.add(reportId);
       return;
     }
     viewedOnceIdsRef.current.add(reportId);
+    markDocumentCountedOnce(`viewed::${reportId}`, profile?.role);
     upsertLocalReportCache(reportId, { isReadByPolice: true });
-    if (isServerWriteQuotaPaused()) return;
     try {
       await updateDoc(doc(db, 'reports', reportId), { isReadByPolice: true });
     } catch (err) {
-      if (isQuotaExceededError(err)) {
-        markServerWriteQuotaPaused();
-        return;
+      if (!isQuotaExceededError(err)) {
+        console.error(err);
       }
-      console.error(err);
     }
   };
 
@@ -13376,12 +13346,12 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
               <div>
                 <p className="font-bold text-sm">
                   {offlineQueuedNotice
-                    ? 'ሪፖርቱ በትክክል ገብቶ ተቀምጧል — የዕለቱ ኮታ/ኔትዎርክ ሲመቻች ወደ ዋናው ዳታቤዝ ይላካል!'
+                    ? 'ሪፖርቱ በትክክል ገብቶ ተቀምጧል — ኢንተርኔት ሲመለስ ወዲያውኑ ወደ ዋናው ዳታቤዝ ይላካል!'
                     : 'እንግዳው በተሳካ ሁኔታ ተመዝግቧል!'}
                 </p>
                 <p className="text-[10px] opacity-85 uppercase font-bold tracking-wider">
                   {offlineQueuedNotice
-                    ? 'Report saved locally — will sync automatically when quota or network allows'
+                    ? 'Report saved locally — will sync automatically when online'
                     : 'Guest registered successfully!'}
                 </p>
               </div>

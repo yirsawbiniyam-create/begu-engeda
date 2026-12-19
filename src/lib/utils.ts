@@ -30,7 +30,16 @@ export interface FirestoreErrorInfo {
 import { auth } from './firebase';
 
 export function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null) {
+  const errName = (error as { name?: string })?.name || '';
   const errorMessage = error instanceof Error ? error.message : String(error);
+  if (
+    errName === 'AbortError' ||
+    errorMessage.includes('AbortError') ||
+    errorMessage.includes('The user aborted a request') ||
+    errorMessage.includes('operation was aborted')
+  ) {
+    return;
+  }
   const isOfflineOrUnavailable = 
     errorMessage.includes('unavailable') || 
     errorMessage.includes('client is offline') || 
