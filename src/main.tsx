@@ -21,7 +21,9 @@ if (typeof window !== 'undefined') {
       name === 'AbortError' ||
       msg.includes('AbortError') ||
       msg.includes('The operation was aborted') ||
-      msg.includes('The user aborted a request')
+      msg.includes('The user aborted a request') ||
+      msg.includes('Internal error opening backing store for indexedDB.open') ||
+      msg.includes('backing store for indexedDB')
     ) {
       event.preventDefault();
     }

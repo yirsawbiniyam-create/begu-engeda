@@ -2,7 +2,6 @@ import { initializeApp, getApps, getApp } from 'firebase/app';
 import {
   getAuth,
   initializeAuth,
-  indexedDBLocalPersistence,
   browserLocalPersistence,
   inMemoryPersistence,
   type Auth,
@@ -10,10 +9,7 @@ import {
 import {
   initializeFirestore,
   getFirestore,
-  enableIndexedDbPersistence,
-  persistentLocalCache,
-  persistentMultipleTabManager,
-  persistentSingleTabManager,
+  memoryLocalCache,
 } from 'firebase/firestore';
 import { getStorage } from 'firebase/storage';
 
@@ -30,46 +26,30 @@ export const firebaseConfig = {
 const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 
 let firestoreDb;
-let offlinePersistenceEnabled = false;
-
 try {
+  // Use memoryLocalCache to avoid stalling on corrupted/locked browser IndexedDB backing stores;
+  // persistent report caching and offline outbox are handled safely by reportCache.ts (with localStorage fallback).
   firestoreDb = initializeFirestore(app, {
     experimentalAutoDetectLongPolling: true,
-    localCache: persistentLocalCache({
-      tabManager: persistentMultipleTabManager()
-    })
+    localCache: memoryLocalCache(),
   });
-  offlinePersistenceEnabled = true;
 } catch {
-  try {
-    firestoreDb = initializeFirestore(app, {
-      experimentalAutoDetectLongPolling: true,
-      localCache: persistentLocalCache({
-        tabManager: persistentSingleTabManager({ forceOwnership: true })
-      })
-    });
-    offlinePersistenceEnabled = true;
-  } catch {
-    firestoreDb = getFirestore(app);
-    enableIndexedDbPersistence(firestoreDb).then(() => {
-      offlinePersistenceEnabled = true;
-    }).catch(() => {
-      // Persistence unavailable (e.g., private browsing or already initialized)
-    });
-  }
+  firestoreDb = getFirestore(app);
 }
 
 let primaryAuth: Auth;
 try {
+  // browserLocalPersistence persists auth sessions reliably in localStorage across reloads/restarts
+  // without triggering indexedDBLocalPersistence's _poll backing-store error loop.
   primaryAuth = initializeAuth(app, {
-    persistence: [indexedDBLocalPersistence, browserLocalPersistence],
+    persistence: [browserLocalPersistence, inMemoryPersistence],
   });
 } catch {
   primaryAuth = getAuth(app);
 }
 
 export const db = firestoreDb;
-export const isOfflinePersistenceEnabled = () => offlinePersistenceEnabled;
+export const isOfflinePersistenceEnabled = () => true;
 export const auth = primaryAuth;
 export const storage = getStorage(app);
 

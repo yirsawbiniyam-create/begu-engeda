@@ -25,24 +25,28 @@ export interface CachedUsersSnapshot {
 }
 
 let dbPromise: Promise<IDBDatabase | null> | null = null;
+let idbUnavailable = false;
 
 function openCacheDb(): Promise<IDBDatabase | null> {
-  if (typeof window === 'undefined' || !('indexedDB' in window)) {
+  if (idbUnavailable || typeof window === 'undefined' || !('indexedDB' in window)) {
     return Promise.resolve(null);
   }
   if (dbPromise) return dbPromise;
 
   const pending = new Promise<IDBDatabase | null>((resolve) => {
     let settled = false;
-    const finish = (db: IDBDatabase | null) => {
+    const finish = (db: IDBDatabase | null, permanentlyDisable = false) => {
       if (settled) return;
       settled = true;
+      if (permanentlyDisable) {
+        idbUnavailable = true;
+      }
       if (!db) {
         dbPromise = null;
       }
       resolve(db);
     };
-    const timer = window.setTimeout(() => finish(null), 2000);
+    const timer = window.setTimeout(() => finish(null, true), 2000);
     try {
       const req = window.indexedDB.open(DB_NAME, DB_VERSION);
       req.onupgradeneeded = () => {
@@ -84,17 +88,22 @@ function openCacheDb(): Promise<IDBDatabase | null> {
         };
         finish(db);
       };
-      req.onerror = () => {
+      req.onerror = (evt) => {
+        try {
+          evt.preventDefault?.();
+        } catch {
+          // Ignore
+        }
         window.clearTimeout(timer);
-        finish(null);
+        finish(null, true);
       };
       req.onblocked = () => {
         window.clearTimeout(timer);
-        finish(null);
+        finish(null, true);
       };
     } catch {
       window.clearTimeout(timer);
-      finish(null);
+      finish(null, true);
     }
   });
 
