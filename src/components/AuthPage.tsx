@@ -213,12 +213,21 @@ export const AuthPage: React.FC = () => {
       if (mode === 'login') {
         // Resolve username to email if user entered a username instead of an email
         let loginEmail = cleanEmail;
+        let usedUsernameLookup = false;
+        let usernameFoundInDb = false;
         if (!loginEmail.includes('@')) {
+          usedUsernameLookup = true;
           const usernameKey = loginEmail.replace(/\s+/g, '_').replace(/[^a-z0-9._-]/g, '');
+          if (!usernameKey) {
+            setError('እባክዎ ትክክለኛ ዩዘርኔም ወይም ኢሜል ያስገቡ። / Please enter a valid username or email.');
+            setLoading(false);
+            return;
+          }
           try {
             const usernameSnap = await getDoc(doc(db, 'usernames', usernameKey));
             if (usernameSnap.exists() && usernameSnap.data()?.email) {
               loginEmail = String(usernameSnap.data().email).toLowerCase().trim();
+              usernameFoundInDb = true;
             } else {
               loginEmail = `${usernameKey}@bgpolice.et`;
             }
@@ -226,7 +235,23 @@ export const AuthPage: React.FC = () => {
             loginEmail = `${usernameKey}@bgpolice.et`;
           }
         }
-        await signInWithEmailAndPassword(auth, loginEmail, password);
+        try {
+          await signInWithEmailAndPassword(auth, loginEmail, password);
+        } catch (loginErr: any) {
+          const code = String(loginErr?.code || '');
+          const trimmedPw = password.trim();
+          if (
+            (code === 'auth/invalid-credential' || code === 'auth/wrong-password') &&
+            trimmedPw &&
+            trimmedPw !== password
+          ) {
+            await signInWithEmailAndPassword(auth, loginEmail, trimmedPw);
+          } else if (usedUsernameLookup && !usernameFoundInDb && (code === 'auth/user-not-found' || code === 'auth/invalid-credential')) {
+            throw Object.assign(new Error('username_not_found'), { code: 'begu/username-not-found' });
+          } else {
+            throw loginErr;
+          }
+        }
       } else if (mode === 'register') {
         // Receptionist / Hotel Self-Registration
         if (password !== confirmPassword) {
@@ -319,8 +344,10 @@ export const AuthPage: React.FC = () => {
       }
     } catch (err: any) {
       console.error(err);
-      if (err.code === 'auth/user-not-found' || err.code === 'auth/invalid-credential') {
-        setError('የተሳሳተ ኢሜል ወይም የይለፍ ቃል፡፡ እባክዎ እንደገና ይሞክሩ፡፡ / Invalid email or password.');
+      if (err.code === 'begu/username-not-found') {
+        setError('ይህ ዩዘርኔም አልተገኘም። እባክዎ ዩዘርኔምዎን ያረጋግጡ ወይም በኢሜልዎ ይግቡ። / Username not found. Please check your username or log in with email.');
+      } else if (err.code === 'auth/user-not-found' || err.code === 'auth/invalid-credential') {
+        setError('የተሳሳተ ዩዘርኔም፣ ኢሜል ወይም የይለፍ ቃል፡፡ እባክዎ እንደገና ይሞክሩ፡፡ / Invalid username, email or password.');
       } else if (err.code === 'auth/wrong-password') {
         setError('የተሳሳተ የይለፍ ቃል ገብቷል፡፡ / Incorrect password.');
       } else if (err.code === 'auth/weak-password') {

@@ -102,7 +102,15 @@ import {
   type DocumentData,
   type QueryDocumentSnapshot
 } from 'firebase/firestore';
-import { createUserWithEmailAndPassword, signInWithEmailAndPassword, signOut as firebaseSignOut } from 'firebase/auth';
+import {
+  createUserWithEmailAndPassword,
+  signInWithEmailAndPassword,
+  signOut as firebaseSignOut,
+  updatePassword,
+  EmailAuthProvider,
+  reauthenticateWithCredential,
+  sendPasswordResetEmail,
+} from 'firebase/auth';
 import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
 import imageCompression from 'browser-image-compression';
 import { auth, db, storage, getSecondaryAuth } from '../lib/firebase';
@@ -136,6 +144,8 @@ import {
   recordUniqueDocumentReads,
   markDocumentCountedOnce,
   hasDocumentBeenCounted,
+  claimStatsIncrementOnce,
+  releaseStatsIncrementClaim,
   canRunAutoSync,
   canRunOptionalReadSync,
   isTimestampFresh,
@@ -143,6 +153,9 @@ import {
   isQuotaExceededError,
   isTransientWriteError,
   markServerReadQuotaPaused,
+  isServerReadQuotaPaused,
+  getDailyReadBudgetStatus,
+  SPARK_FREE_DAILY_READ_LIMIT,
   markServerWriteQuotaPaused,
   isServerWriteQuotaPaused,
   clearServerWriteQuotaPause,
@@ -533,7 +546,7 @@ export const Dashboard: React.FC = () => {
   const { config, saveLogo } = useSystemConfig();
   const [activeTab, setActiveTab] = useState('overview');
   const REPORTS_PAGE_SIZE = 50;
-  const REPORTS_FETCH_LIMIT = 250;
+  const REPORTS_FETCH_LIMIT = 100;
   const [reports, setReports] = useState<any[]>([]);
   const reportPhotoMapRef = React.useRef<Map<string, string>>(new Map());
   const reportsMapRef = React.useRef<Map<string, any>>(new Map());
@@ -547,10 +560,12 @@ export const Dashboard: React.FC = () => {
   const [hasMoreReports, setHasMoreReports] = useState(false);
   const [isLoadingMoreReports, setIsLoadingMoreReports] = useState(false);
   const [isLoadingAllReports, setIsLoadingAllReports] = useState(false);
+  const [isTargetedSearching, setIsTargetedSearching] = useState(false);
   const [isSyncingScopedReports, setIsSyncingScopedReports] = useState(false);
   const [isFetchingDateFilter, setIsFetchingDateFilter] = useState(false);
   const [archiveSyncTrigger, setArchiveSyncTrigger] = useState(0);
   const [sparkQuotaNotice, setSparkQuotaNotice] = useState<string | null>(null);
+  const targetedSearchCacheRef = React.useRef<Set<string>>(new Set());
   const oldestReportCursorRef = React.useRef<QueryDocumentSnapshot<DocumentData> | null>(null);
   const hasLoadedMorePagesRef = React.useRef(false);
   const allArchiveMapRef = React.useRef<Map<string, any>>(new Map());
@@ -678,7 +693,16 @@ export const Dashboard: React.FC = () => {
   const [isBulkCheckingOutOverdue, setIsBulkCheckingOutOverdue] = useState(false);
   const [editingPasswordMode, setEditingPasswordMode] = useState(false);
   const [newPasswordInput, setNewPasswordInput] = useState('');
+  const [oldPasswordInput, setOldPasswordInput] = useState('');
+  const [needsOldPasswordPrompt, setNeedsOldPasswordPrompt] = useState(false);
   const [isUpdatingPassword, setIsUpdatingPassword] = useState(false);
+  const [isSendingResetEmail, setIsSendingResetEmail] = useState(false);
+  const [currentPwInput, setCurrentPwInput] = useState('');
+  const [newOwnPwInput, setNewOwnPwInput] = useState('');
+  const [confirmOwnPwInput, setConfirmOwnPwInput] = useState('');
+  const [showOwnPw, setShowOwnPw] = useState(false);
+  const [isUpdatingOwnPw, setIsUpdatingOwnPw] = useState(false);
+  const [ownPwFeedback, setOwnPwFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [showClearPasswordMap, setShowClearPasswordMap] = useState<Record<string, boolean>>({});
   const [hotelViewMode, setHotelViewMode] = useState<'list' | 'folders'>('folders');
   const [hotelSearchQuery, setHotelSearchQuery] = useState('');
@@ -998,7 +1022,14 @@ export const Dashboard: React.FC = () => {
 
   const handleReadErrorSafely = React.useCallback(
     (error: unknown, op: OperationType, path: string | null) => {
-      if (isQuotaExceededError(error) || isTransientWriteError(error)) {
+      if (isQuotaExceededError(error)) {
+        markServerReadQuotaPaused();
+        setSparkQuotaNotice(
+          'የዕለቱን 50,000 የሪድ ገደብ ለመጠበቅ ተጨማሪ ንባብ ለጊዜው ታግዷል። አዳዲስ ሪፖርቶች ግን ያለምንም ችግር ይገባሉ!'
+        );
+        return;
+      }
+      if (isTransientWriteError(error)) {
         return;
       }
       handleFirestoreError(error, op, path);
@@ -1031,28 +1062,32 @@ export const Dashboard: React.FC = () => {
               }
             }
             await setDoc(doc(db, 'reports', item.id), payloadToWrite);
-            const scopeKeys = buildScopeStatKeys(
-              payloadToWrite?.hotelAddress,
-              payloadToWrite?.receptionistUid
-            );
-            const scopeCountsPatch: Record<string, any> = {};
-            scopeKeys.forEach((k) => {
-              scopeCountsPatch[k] = increment(1);
-            });
-            await setDoc(
-              doc(db, 'stats', 'daily'),
-              {
-                totalReports: increment(1),
-                lastDate: item.reportDateKey,
-                dailyCounts: { [item.reportDateKey]: increment(1) },
-                ...(scopeKeys.length > 0 ? { scopeCounts: scopeCountsPatch } : {}),
-                updatedAt: new Date().toISOString(),
-              },
-              { merge: true }
-            ).catch(() => {});
             clearServerWriteQuotaPause();
             await removePendingReportOutbox(uid, item.id);
             upsertLocalReportCache(item.id, { _hasPendingWrites: false });
+            if (claimStatsIncrementOnce(item.id)) {
+              const scopeKeys = buildScopeStatKeys(
+                payloadToWrite?.hotelAddress,
+                payloadToWrite?.receptionistUid
+              );
+              const scopeCountsPatch: Record<string, any> = {};
+              scopeKeys.forEach((k) => {
+                scopeCountsPatch[k] = increment(1);
+              });
+              void setDoc(
+                doc(db, 'stats', 'daily'),
+                {
+                  totalReports: increment(1),
+                  lastDate: item.reportDateKey,
+                  dailyCounts: { [item.reportDateKey]: increment(1) },
+                  ...(scopeKeys.length > 0 ? { scopeCounts: scopeCountsPatch } : {}),
+                  updatedAt: new Date().toISOString(),
+                },
+                { merge: true }
+              ).catch(() => {
+                releaseStatsIncrementClaim(item.id);
+              });
+            }
           } catch (err) {
             if (isQuotaExceededError(err)) {
               markServerWriteQuotaPaused(10 * 60 * 1000);
@@ -1264,6 +1299,98 @@ export const Dashboard: React.FC = () => {
       alert("Failed to update profile");
     } finally {
       setIsUploading(false);
+    }
+  };
+
+  const handleChangeOwnPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setOwnPwFeedback(null);
+    const currentUser = auth.currentUser;
+    if (!currentUser || !currentUser.email) {
+      setOwnPwFeedback({
+        type: 'error',
+        text: 'እባክዎ መጀመሪያ በመለያዎ ይግቡ። / Please sign in first.',
+      });
+      return;
+    }
+    if (!currentPwInput) {
+      setOwnPwFeedback({
+        type: 'error',
+        text: 'እባክዎ የአሁኑን የይለፍ ቃል ያስገቡ። / Please enter your current password.',
+      });
+      return;
+    }
+    if (newOwnPwInput.trim().length < 6) {
+      setOwnPwFeedback({
+        type: 'error',
+        text: 'አዲሱ የይለፍ ቃል ቢያንስ 6 ፊደላት/ቁጥሮች መሆን አለበት። / New password must be at least 6 characters.',
+      });
+      return;
+    }
+    if (newOwnPwInput !== confirmOwnPwInput) {
+      setOwnPwFeedback({
+        type: 'error',
+        text: 'አዲሱ የይለፍ ቃል እና ማረጋገጫው አይመሳሰሉም። / New passwords do not match.',
+      });
+      return;
+    }
+    if (newOwnPwInput === currentPwInput) {
+      setOwnPwFeedback({
+        type: 'error',
+        text: 'አዲሱ የይለፍ ቃል ከአሁኑ መለየት አለበት። / New password must be different from current password.',
+      });
+      return;
+    }
+    try {
+      setIsUpdatingOwnPw(true);
+      const cred = EmailAuthProvider.credential(currentUser.email, currentPwInput);
+      await reauthenticateWithCredential(currentUser, cred);
+      await updatePassword(currentUser, newOwnPwInput);
+      // Keep the user's chosen password synced in Firestore as requested so Regional Admin can assist if they call after forgetting it
+      if (profile && !profile.isVirtual) {
+        await updateDoc(doc(db, 'users', currentUser.uid), {
+          password: newOwnPwInput,
+          initialPassword: newOwnPwInput,
+          updatedAt: new Date().toISOString(),
+        }).catch(() => {});
+      }
+      setCurrentPwInput('');
+      setNewOwnPwInput('');
+      setConfirmOwnPwInput('');
+      setOwnPwFeedback({
+        type: 'success',
+        text: 'የይለፍ ቃልዎ በተሳካ ሁኔታ ተቀይሯል! ከአሁን በኋላ በአዲሱ የይለፍ ቃልዎ ይግቡ። / Your password has been updated successfully.',
+      });
+    } catch (err: any) {
+      const code = String(err?.code || '');
+      if (code === 'auth/wrong-password' || code === 'auth/invalid-credential') {
+        setOwnPwFeedback({
+          type: 'error',
+          text: 'ያስገቡት የአሁኑ የይለፍ ቃል የተሳሳተ ነው። / Current password is incorrect.',
+        });
+      } else if (code === 'auth/weak-password') {
+        setOwnPwFeedback({
+          type: 'error',
+          text: 'የይለፍ ቃሉ ቢያንስ 6 ፊደላት መሆን አለበት። / Password must be at least 6 characters.',
+        });
+      } else if (code === 'auth/too-many-requests') {
+        setOwnPwFeedback({
+          type: 'error',
+          text: 'ብዙ ሙከራ ተደርጓል። እባክዎ ትንሽ ቆይተው እንደገና ይሞክሩ። / Too many attempts. Please wait and try again.',
+        });
+      } else if (code === 'auth/requires-recent-login') {
+        setOwnPwFeedback({
+          type: 'error',
+          text: 'ለደህንነት ሲባል እባክዎ ወጥተው እንደገና ይግቡና ይሞክሩ። / Please sign out and sign in again to change your password.',
+        });
+      } else {
+        setOwnPwFeedback({
+          type: 'error',
+          text: 'የይለፍ ቃል መቀየር አልተቻለም። እባክዎ እንደገና ይሞክሩ። / Could not change password.',
+        });
+      }
+    } finally {
+      setIsUpdatingOwnPw(false);
     }
   };
 
@@ -1660,6 +1787,8 @@ export const Dashboard: React.FC = () => {
       setSelectedHotelCredentials(null);
       setEditingPasswordMode(false);
       setNewPasswordInput('');
+      setOldPasswordInput('');
+      setNeedsOldPasswordPrompt(false);
       setIsEditingHotelDetails(false);
       setHotelEditFeedback(null);
     }
@@ -1799,6 +1928,8 @@ export const Dashboard: React.FC = () => {
       setSelectedHotelCredentials(null);
       setEditingPasswordMode(false);
       setNewPasswordInput('');
+      setOldPasswordInput('');
+      setNeedsOldPasswordPrompt(false);
       setIsEditingHotelDetails(false);
       setHotelEditFeedback(null);
     } else if (docsFullScreen) {
@@ -2263,8 +2394,17 @@ export const Dashboard: React.FC = () => {
       if (!Number.isNaN(ms)) overviewEarliestMs = Math.min(overviewEarliestMs, ms);
     }
 
+    if (profile?.role === 'regional_police' && dailyStatsDoc.loaded) {
+      Object.keys(dailyStatsDoc.dailyCounts || {}).forEach((dk) => {
+        if (/^\d{4}-\d{2}-\d{2}$/.test(dk) && Number(dailyStatsDoc.dailyCounts[dk] || 0) > 0) {
+          const ms = new Date(`${dk}T06:00:00.000Z`).getTime();
+          if (!Number.isNaN(ms)) overviewEarliestMs = Math.min(overviewEarliestMs, ms);
+        }
+      });
+    }
+
     return { reportsByDay, dailyGroupsMap, overviewEarliestMs };
-  }, [reports, scopedRegisteredHotels, profile?.role, profile?.createdAt]);
+  }, [reports, scopedRegisteredHotels, profile?.role, profile?.createdAt, dailyStatsDoc.loaded, dailyStatsDoc.dailyCounts]);
 
   const displayTotalReportsCount = React.useMemo(() => {
     if (profile?.role === 'regional_police') {
@@ -3012,16 +3152,10 @@ export const Dashboard: React.FC = () => {
             const cursorId = useIncrementalCursor
               ? scopedTailCursorIdsRef.current[`receptionistUid::${user.uid}`]
               : undefined;
-            const [res] = await Promise.all([
-              fetchPaginatedByField('receptionistUid', user.uid, 100, cursorId),
-              totalCountVerifiedUidRef.current !== user.uid || trigger !== 'initial'
-                ? verifyScopedExactCount('receptionistUid', user.uid).then(() => {
-                    totalCountVerifiedUidRef.current = user.uid;
-                  })
-                : Promise.resolve(),
-            ]);
+            const res = await fetchPaginatedByField('receptionistUid', user.uid, 100, cursorId);
             rawData = res.docs;
             hitPaginationCap = res.hitPageLimit;
+            totalCountVerifiedUidRef.current = user.uid;
           } else if (profile.role === 'kebele_police') {
             const knownHotels = await Promise.race([
               scopedUsersReadyPromise,
@@ -3586,195 +3720,198 @@ export const Dashboard: React.FC = () => {
       void fetchAnnouncementsOnce('background');
     }, ANNOUNCEMENTS_CACHE_TTL_MS);
 
-    // Single-document summary counter listener (1 Read total; triggers delta getDocs for regional_police or affected local scope)
+    // Single-document summary counter listener (only for police roles — receptionists skip this to avoid read amplification & congestion)
     const myScopeStatKey = getUserScopeStatKey(profile, user?.uid);
-    const unsubDailyStats = onSnapshot(
-      doc(db, 'stats', 'daily'),
-      (statSnap) => {
-        if (isEffectCancelled) return;
-        const isFromCache = Boolean(statSnap.metadata?.fromCache);
-        if (!isFromCache) {
-          recordFirestoreReads(1, profile.role);
-        }
-        if (statSnap.exists()) {
-          const data = statSnap.data() || {};
-          const nextTotal = Number(data.totalReports || 0);
-          const scopeCountsObj =
-            data.scopeCounts && typeof data.scopeCounts === 'object' ? data.scopeCounts : null;
-          const hasMyScopeKey =
-            Boolean(myScopeStatKey) &&
-            Boolean(scopeCountsObj) &&
-            Object.prototype.hasOwnProperty.call(scopeCountsObj, myScopeStatKey);
-          const nextScopeCount = hasMyScopeKey ? Number(scopeCountsObj[myScopeStatKey] || 0) : null;
-          if (!isFromCache && nextScopeCount !== null) {
-            currentScopeStatCountRef.current = nextScopeCount;
-          }
-
-          setDailyStatsDoc({
-            totalReports: nextTotal,
-            dailyCounts:
-              data.dailyCounts && typeof data.dailyCounts === 'object' ? data.dailyCounts : {},
-            lastDate: String(data.lastDate || ''),
-            loaded: true,
-          });
+    let unsubDailyStats = () => {};
+    if (profile.role !== 'receptionist') {
+      unsubDailyStats = onSnapshot(
+        doc(db, 'stats', 'daily'),
+        (statSnap) => {
+          if (isEffectCancelled) return;
+          const isFromCache = Boolean(statSnap.metadata?.fromCache);
           if (!isFromCache) {
-            if (
-              profile.role === 'regional_police' &&
-              ((prevStatsTotalRef.current !== null && nextTotal > prevStatsTotalRef.current) ||
-                (prevStatsTotalRef.current === null &&
-                  nextTotal > reportsMapRef.current.size &&
-                  Boolean(cacheMetaRef.current.newestCreatedAt)))
-            ) {
-              if (deltaFetchTimerRef.current) {
-                clearTimeout(deltaFetchTimerRef.current);
-              }
-              deltaFetchTimerRef.current = setTimeout(() => {
-                regionalDeltaSyncRef.current();
-              }, 150);
-            } else if (
-              ['zone_police', 'city_police', 'wereda_police', 'kebele_police', 'receptionist'].includes(profile.role)
-            ) {
-              const shouldTriggerScopedSync =
-                nextScopeCount !== null
-                  ? (prevScopeStatCountRef.current !== null &&
-                      nextScopeCount > prevScopeStatCountRef.current) ||
-                    (prevScopeStatCountRef.current === null &&
-                      (lastSyncedScopeStatCountRef.current === null
-                        ? !scopedArchiveCompleteRef.current ||
-                          nextScopeCount > reportsMapRef.current.size
-                        : nextScopeCount > lastSyncedScopeStatCountRef.current))
-                  : (prevStatsTotalRef.current !== null && nextTotal > prevStatsTotalRef.current) ||
-                    (prevStatsTotalRef.current === null &&
-                      (lastScopedStatsTotalRef.current === null ||
-                        nextTotal > lastScopedStatsTotalRef.current ||
-                        !scopedArchiveCompleteRef.current));
+            recordFirestoreReads(1, profile.role);
+          }
+          if (statSnap.exists()) {
+            const data = statSnap.data() || {};
+            const nextTotal = Number(data.totalReports || 0);
+            const scopeCountsObj =
+              data.scopeCounts && typeof data.scopeCounts === 'object' ? data.scopeCounts : null;
+            const hasMyScopeKey =
+              Boolean(myScopeStatKey) &&
+              Boolean(scopeCountsObj) &&
+              Object.prototype.hasOwnProperty.call(scopeCountsObj, myScopeStatKey);
+            const nextScopeCount = hasMyScopeKey ? Number(scopeCountsObj[myScopeStatKey] || 0) : null;
+            if (!isFromCache && nextScopeCount !== null) {
+              currentScopeStatCountRef.current = nextScopeCount;
+            }
 
-              if (shouldTriggerScopedSync) {
+            setDailyStatsDoc({
+              totalReports: nextTotal,
+              dailyCounts:
+                data.dailyCounts && typeof data.dailyCounts === 'object' ? data.dailyCounts : {},
+              lastDate: String(data.lastDate || ''),
+              loaded: true,
+            });
+            if (!isFromCache) {
+              if (
+                profile.role === 'regional_police' &&
+                ((prevStatsTotalRef.current !== null && nextTotal > prevStatsTotalRef.current) ||
+                  (prevStatsTotalRef.current === null &&
+                    nextTotal > reportsMapRef.current.size &&
+                    Boolean(cacheMetaRef.current.newestCreatedAt)))
+              ) {
                 if (deltaFetchTimerRef.current) {
                   clearTimeout(deltaFetchTimerRef.current);
                 }
                 deltaFetchTimerRef.current = setTimeout(() => {
-                  scopedRefreshRef.current('stats');
+                  regionalDeltaSyncRef.current();
                 }, 150);
-              }
-            }
-          }
-          if (!isFromCache) {
-            prevStatsTotalRef.current = nextTotal;
-            dailyStatsTotalRef.current = nextTotal;
-            if (nextScopeCount !== null) {
-              prevScopeStatCountRef.current = nextScopeCount;
-            }
-            if (lastScopedStatsTotalRef.current === null) {
-              lastScopedStatsTotalRef.current = nextTotal;
-            }
-            if (
-              profile.role === 'regional_police' &&
-              totalCountVerifiedUidRef.current !== (user?.uid || 'regional') &&
-              canRunOptionalReadSync(profile.role)
-            ) {
-              totalCountVerifiedUidRef.current = user?.uid || 'regional';
-              void (async () => {
-                try {
-                  const todayKey = getEthiopiaDayKey(getAccurateNow());
-                  const { startIso, endIso } = getEthiopiaDayUtcRange(todayKey);
-                  const [totalAgg, todayAgg] = await Promise.all([
-                    getCountFromServer(collection(db, 'reports')),
-                    getCountFromServer(
-                      query(
-                        collection(db, 'reports'),
-                        where('createdAt', '>=', startIso),
-                        where('createdAt', '<=', endIso)
-                      )
-                    ),
-                  ]);
-                  const serverTotal = totalAgg.data().count || 0;
-                  const serverToday = todayAgg.data().count || 0;
-                  recordFirestoreReads(Math.max(1, Math.ceil(serverTotal / 1000)) + 1, profile.role);
-                  updateExactTotalCount(serverTotal);
+              } else if (
+                ['zone_police', 'city_police', 'wereda_police', 'kebele_police'].includes(profile.role)
+              ) {
+                const shouldTriggerScopedSync =
+                  nextScopeCount !== null
+                    ? (prevScopeStatCountRef.current !== null &&
+                        nextScopeCount > prevScopeStatCountRef.current) ||
+                      (prevScopeStatCountRef.current === null &&
+                        (lastSyncedScopeStatCountRef.current === null
+                          ? !scopedArchiveCompleteRef.current ||
+                            nextScopeCount > reportsMapRef.current.size
+                          : nextScopeCount > lastSyncedScopeStatCountRef.current))
+                    : (prevStatsTotalRef.current !== null && nextTotal > prevStatsTotalRef.current) ||
+                      (prevStatsTotalRef.current === null &&
+                        (lastScopedStatsTotalRef.current === null ||
+                          nextTotal > lastScopedStatsTotalRef.current ||
+                          !scopedArchiveCompleteRef.current));
 
-                  const existingTodayCount = Number(data.dailyCounts?.[todayKey] || 0);
-                  const needs12to12Migration = data.dayWindowVersion !== '12to12_v1';
-                  if (
-                    needs12to12Migration ||
-                    serverTotal > nextTotal ||
-                    serverToday > existingTodayCount ||
-                    !data.seededAt
-                  ) {
-                    const nowIso = getAccurateNow().toISOString();
-                    await setDoc(
-                      doc(db, 'stats', 'daily'),
-                      {
-                        totalReports: Math.max(serverTotal, nextTotal),
-                        lastDate: todayKey,
-                        dayWindowVersion: '12to12_v1',
-                        dailyCounts: {
-                          [todayKey]: needs12to12Migration
-                            ? serverToday
-                            : Math.max(serverToday, existingTodayCount),
-                        },
-                        seededAt: data.seededAt || nowIso,
-                        updatedAt: nowIso,
-                      },
-                      { merge: true }
-                    );
+                if (shouldTriggerScopedSync) {
+                  if (deltaFetchTimerRef.current) {
+                    clearTimeout(deltaFetchTimerRef.current);
                   }
-                } catch (reconcileErr) {
-                  if (isQuotaExceededError(reconcileErr)) {
-                    markServerReadQuotaPaused();
-                  }
+                  deltaFetchTimerRef.current = setTimeout(() => {
+                    scopedRefreshRef.current('stats');
+                  }, 150);
                 }
-              })();
-            }
-          }
-        } else if (!isFromCache && profile.role === 'regional_police' && !statsBootstrapAttemptedRef.current) {
-          statsBootstrapAttemptedRef.current = true;
-          totalCountVerifiedUidRef.current = user?.uid || 'regional';
-          void (async () => {
-            try {
-              const todayKey = getEthiopiaDayKey(getAccurateNow());
-              const { startIso, endIso } = getEthiopiaDayUtcRange(todayKey);
-              const [totalAgg, todayAgg] = await Promise.all([
-                getCountFromServer(collection(db, 'reports')),
-                getCountFromServer(
-                  query(
-                    collection(db, 'reports'),
-                    where('createdAt', '>=', startIso),
-                    where('createdAt', '<=', endIso)
-                  )
-                ),
-              ]);
-              const totalCount = totalAgg.data().count || 0;
-              const todayCount = todayAgg.data().count || 0;
-              recordFirestoreReads(Math.max(1, Math.ceil(totalCount / 1000)) + 1, profile.role);
-              updateExactTotalCount(totalCount);
-              const nowIso = getAccurateNow().toISOString();
-              await setDoc(
-                doc(db, 'stats', 'daily'),
-                {
-                  totalReports: totalCount,
-                  lastDate: todayKey,
-                  dayWindowVersion: '12to12_v1',
-                  dailyCounts: { [todayKey]: todayCount },
-                  seededAt: nowIso,
-                  updatedAt: nowIso,
-                },
-                { merge: true }
-              );
-            } catch (seedErr) {
-              if (isQuotaExceededError(seedErr)) {
-                markServerWriteQuotaPaused();
-              } else {
-                handleReadErrorSafely(seedErr, OperationType.WRITE, 'stats/daily');
               }
             }
-          })();
+            if (!isFromCache) {
+              prevStatsTotalRef.current = nextTotal;
+              dailyStatsTotalRef.current = nextTotal;
+              if (nextScopeCount !== null) {
+                prevScopeStatCountRef.current = nextScopeCount;
+              }
+              if (lastScopedStatsTotalRef.current === null) {
+                lastScopedStatsTotalRef.current = nextTotal;
+              }
+              if (
+                profile.role === 'regional_police' &&
+                totalCountVerifiedUidRef.current !== (user?.uid || 'regional') &&
+                canRunOptionalReadSync(profile.role)
+              ) {
+                totalCountVerifiedUidRef.current = user?.uid || 'regional';
+                void (async () => {
+                  try {
+                    const todayKey = getEthiopiaDayKey(getAccurateNow());
+                    const { startIso, endIso } = getEthiopiaDayUtcRange(todayKey);
+                    const [totalAgg, todayAgg] = await Promise.all([
+                      getCountFromServer(collection(db, 'reports')),
+                      getCountFromServer(
+                        query(
+                          collection(db, 'reports'),
+                          where('createdAt', '>=', startIso),
+                          where('createdAt', '<=', endIso)
+                        )
+                      ),
+                    ]);
+                    const serverTotal = totalAgg.data().count || 0;
+                    const serverToday = todayAgg.data().count || 0;
+                    recordFirestoreReads(Math.max(1, Math.ceil(serverTotal / 1000)) + 1, profile.role);
+                    updateExactTotalCount(serverTotal);
+
+                    const existingTodayCount = Number(data.dailyCounts?.[todayKey] || 0);
+                    const needs12to12Migration = data.dayWindowVersion !== '12to12_v1';
+                    if (
+                      needs12to12Migration ||
+                      serverTotal > nextTotal ||
+                      serverToday > existingTodayCount ||
+                      !data.seededAt
+                    ) {
+                      const nowIso = getAccurateNow().toISOString();
+                      await setDoc(
+                        doc(db, 'stats', 'daily'),
+                        {
+                          totalReports: Math.max(serverTotal, nextTotal),
+                          lastDate: todayKey,
+                          dayWindowVersion: '12to12_v1',
+                          dailyCounts: {
+                            [todayKey]: needs12to12Migration
+                              ? serverToday
+                              : Math.max(serverToday, existingTodayCount),
+                          },
+                          seededAt: data.seededAt || nowIso,
+                          updatedAt: nowIso,
+                        },
+                        { merge: true }
+                      );
+                    }
+                  } catch (reconcileErr) {
+                    if (isQuotaExceededError(reconcileErr)) {
+                      markServerReadQuotaPaused();
+                    }
+                  }
+                })();
+              }
+            }
+          } else if (!isFromCache && profile.role === 'regional_police' && !statsBootstrapAttemptedRef.current) {
+            statsBootstrapAttemptedRef.current = true;
+            totalCountVerifiedUidRef.current = user?.uid || 'regional';
+            void (async () => {
+              try {
+                const todayKey = getEthiopiaDayKey(getAccurateNow());
+                const { startIso, endIso } = getEthiopiaDayUtcRange(todayKey);
+                const [totalAgg, todayAgg] = await Promise.all([
+                  getCountFromServer(collection(db, 'reports')),
+                  getCountFromServer(
+                    query(
+                      collection(db, 'reports'),
+                      where('createdAt', '>=', startIso),
+                      where('createdAt', '<=', endIso)
+                    )
+                  ),
+                ]);
+                const totalCount = totalAgg.data().count || 0;
+                const todayCount = todayAgg.data().count || 0;
+                recordFirestoreReads(Math.max(1, Math.ceil(totalCount / 1000)) + 1, profile.role);
+                updateExactTotalCount(totalCount);
+                const nowIso = getAccurateNow().toISOString();
+                await setDoc(
+                  doc(db, 'stats', 'daily'),
+                  {
+                    totalReports: totalCount,
+                    lastDate: todayKey,
+                    dayWindowVersion: '12to12_v1',
+                    dailyCounts: { [todayKey]: todayCount },
+                    seededAt: nowIso,
+                    updatedAt: nowIso,
+                  },
+                  { merge: true }
+                );
+              } catch (seedErr) {
+                if (isQuotaExceededError(seedErr)) {
+                  markServerWriteQuotaPaused();
+                } else {
+                  handleReadErrorSafely(seedErr, OperationType.WRITE, 'stats/daily');
+                }
+              }
+            })();
+          }
+        },
+        (error) => {
+          handleReadErrorSafely(error, OperationType.GET, 'stats/daily');
         }
-      },
-      (error) => {
-        handleReadErrorSafely(error, OperationType.GET, 'stats/daily');
-      }
-    );
+      );
+    }
 
     const handleMobileWakeSync = () => {
       if (isEffectCancelled) return;
@@ -3900,6 +4037,15 @@ export const Dashboard: React.FC = () => {
         return archiveLoadingPromiseRef.current;
       }
 
+      if (!canRunOptionalReadSync(profile.role)) {
+        setSparkQuotaNotice(
+          isServerReadQuotaPaused()
+            ? 'የሰርቨር ሪድ ገደብ በመጠበቅ ላይ ስለሆነ ተጨማሪ ንባብ ለጊዜው ታግዷል። የተጫኑት ሪፖርቶች እና አዳዲስ መላክ ይቀጥላሉ!'
+            : `የዕለቱ የሪድ ገደብ (${SPARK_FREE_DAILY_READ_LIMIT.toLocaleString()}) ላይ ስለደረሰ ተጨማሪ የቆዩ መዝገቦችን መጫን ታግዷል። የተላኩ አዳዲስ ሪፖርቶች ግን ያለችግር ይገባሉ!`
+        );
+        return;
+      }
+
       const run = (async () => {
         setIsLoadingAllReports(true);
         try {
@@ -3931,7 +4077,7 @@ export const Dashboard: React.FC = () => {
           }
 
           const scopeKey = buildReportScopeKey(user?.uid, profile);
-          const BATCH_SIZE = 500;
+          const BATCH_SIZE = 250;
           let cursor: QueryDocumentSnapshot<DocumentData> | null = forceRefresh
             ? null
             : oldestReportCursorRef.current;
@@ -3939,8 +4085,16 @@ export const Dashboard: React.FC = () => {
             !forceRefresh && !cursor ? contiguousTailCreatedAtRef.current : '';
 
           let keepGoing = true;
+          let pausedByBudget = false;
           let batchesLoaded = 0;
           while (keepGoing) {
+            if (!canRunOptionalReadSync(profile.role)) {
+              pausedByBudget = true;
+              setSparkQuotaNotice(
+                `የዕለቱን ${SPARK_FREE_DAILY_READ_LIMIT.toLocaleString()} የሪድ ገደብ ለመጠበቅ ተጨማሪ የቆዩ መዝገቦችን መጫን ታግዷል። የተጫኑት መዝገቦች ተቀምጠዋል፣ አዳዲስ ሪፖርቶችም ያለችግር ይገባሉ!`
+              );
+              break;
+            }
             const batchQuery: Query<DocumentData> = cursor
               ? query(
                   collection(db, 'reports'),
@@ -4020,9 +4174,11 @@ export const Dashboard: React.FC = () => {
             }
           }
 
-          if (!keepGoing) {
+          if (!keepGoing && !pausedByBudget) {
             allArchiveLoadedRef.current = true;
             setHasMoreReports(false);
+          } else if (pausedByBudget) {
+            setHasMoreReports(true);
           }
           hasLoadedMorePagesRef.current = true;
 
@@ -4030,7 +4186,7 @@ export const Dashboard: React.FC = () => {
             compareReportsChronological(a, b, 'desc')
           );
           if (finalSorted.length > 0) {
-            if (!keepGoing && (exactTotalCountRef.current === null || finalSorted.length > exactTotalCountRef.current)) {
+            if (!keepGoing && !pausedByBudget && (exactTotalCountRef.current === null || finalSorted.length > exactTotalCountRef.current)) {
               updateExactTotalCount(finalSorted.length);
             }
             const newest = finalSorted[0]?.createdAt || new Date().toISOString();
@@ -4057,7 +4213,7 @@ export const Dashboard: React.FC = () => {
       archiveLoadingPromiseRef.current = run;
       return run;
     },
-    [profile, user?.uid]
+    [profile, user?.uid, handleReadErrorSafely]
   );
 
   // Delta-synced getDocs report feed for regional_police (ZERO permanent onSnapshot listener on reports)
@@ -4131,6 +4287,7 @@ export const Dashboard: React.FC = () => {
 
     const runDeltaSyncFromStats = async () => {
       if (cancelled) return;
+      if (!canRunAutoSync(profile.role)) return;
       const newestCursor = cacheMetaRef.current.newestCreatedAt;
       if (!newestCursor) return;
       if (!claimQueryCooldown('regional_delta_sync', 350)) return;
@@ -4229,6 +4386,13 @@ export const Dashboard: React.FC = () => {
           setHasMoreReports(false);
           return;
         }
+        if (!canRunOptionalReadSync(profile.role)) {
+          setSparkQuotaNotice(
+            `የዕለቱን ${SPARK_FREE_DAILY_READ_LIMIT.toLocaleString()} የሪድ ገደብ ለመጠበቅ ተጨማሪ ንባብ ታግዷል። የተቀመጡት እና አዳዲስ መላክ ይቀጥላሉ!`
+          );
+          setHasMoreReports(false);
+          return;
+        }
         try {
           const todaySnap = await getDocs(
             query(
@@ -4236,7 +4400,7 @@ export const Dashboard: React.FC = () => {
               where('createdAt', '>=', startIso),
               where('createdAt', '<=', endIso),
               orderBy('createdAt', 'desc'),
-              limit(400)
+              limit(250)
             )
           );
           recordUniqueDocumentReads(
@@ -4277,7 +4441,7 @@ export const Dashboard: React.FC = () => {
       const lastStaySyncAt = cacheMetaRef.current.lastStaySyncAt || cachedSnap?.lastStaySyncAt || '';
 
       if (cachedReports.length > 0 && newestCachedAt && !isExplicitForceSync) {
-        if (claimQueryCooldown('regional_recent_delta', 2_000)) {
+        if (canRunAutoSync(profile.role) && claimQueryCooldown('regional_recent_delta', 2_000)) {
           try {
             const [newSnap, staySnap] = await Promise.all([
               getDocs(
@@ -4294,7 +4458,7 @@ export const Dashboard: React.FC = () => {
                       collection(db, 'reports'),
                       where('stayUpdatedAt', '>', lastStaySyncAt),
                       orderBy('stayUpdatedAt', 'desc'),
-                      limit(150)
+                      limit(100)
                     )
                   )
                 : Promise.resolve(null),
@@ -4330,19 +4494,24 @@ export const Dashboard: React.FC = () => {
           } catch (err) {
             handleReadErrorSafely(err, OperationType.LIST, 'reports/recentDelta');
           }
-        }
-        // Automatically load remaining historical archive in background so all reports are ready for instant viewing & search
-        if (!allArchiveLoadedRef.current && !cancelled) {
-          void loadAllReportsArchive();
+        } else if (!canRunAutoSync(profile.role)) {
+          setHasMoreReports(
+            dailyStatsTotalRef.current !== null
+              ? reportsMapRef.current.size < dailyStatsTotalRef.current
+              : reportsMapRef.current.size >= REPORTS_FETCH_LIMIT
+          );
         }
         return;
       }
 
-      // Cold cache or explicit refresh: load recent batch immediately, then seamlessly stream full archive
+      // Cold cache or explicit refresh: load bounded recent batch only (never auto-dump full archive)
       if (!isExplicitForceSync && !claimQueryCooldown('regional_recent_cold', 2_000)) {
-        if (!allArchiveLoadedRef.current && !cancelled) {
-          void loadAllReportsArchive();
-        }
+        return;
+      }
+      if (!canRunOptionalReadSync(profile.role)) {
+        setSparkQuotaNotice(
+          `የዕለቱን ${SPARK_FREE_DAILY_READ_LIMIT.toLocaleString()} የሪድ ገደብ ለመጠበቅ ተጨማሪ ንባብ ታግዷል። የተቀመጡት መዝገቦች ብቻ ይታያሉ፣ አዳዲስ መላክ ይቀጥላሉ!`
+        );
         return;
       }
       try {
@@ -4386,9 +4555,7 @@ export const Dashboard: React.FC = () => {
         });
         reportsMapRef.current = nextMap;
         commitMapAndCache();
-        if (snap.docs.length >= REPORTS_FETCH_LIMIT && !allArchiveLoadedRef.current && !cancelled) {
-          void loadAllReportsArchive();
-        } else if (snap.docs.length < REPORTS_FETCH_LIMIT) {
+        if (snap.docs.length < REPORTS_FETCH_LIMIT) {
           allArchiveLoadedRef.current = true;
           setHasMoreReports(false);
         }
@@ -4402,42 +4569,156 @@ export const Dashboard: React.FC = () => {
     };
   }, [profile?.role, user?.uid, reportFeedMode, archiveSyncTrigger, currentDayKey, loadAllReportsArchive]);
 
-  // Automatic full-archive search when an officer searches for an individual guest/ID/phone/hotel
+  // Low-read targeted Firestore search for regional police (never dumps full archive automatically)
   useEffect(() => {
     if (profile?.role !== 'regional_police') return;
-    if (reportSearchQuery.trim().length < 2) return;
-    const hasCompleteLocalArchive =
-      allArchiveLoadedRef.current ||
-      (dailyStatsTotalRef.current !== null &&
-        dailyStatsTotalRef.current > 0 &&
-        allArchiveMapRef.current.size >= dailyStatsTotalRef.current);
+    const rawTrimmed = reportSearchQuery.trim();
+    if (rawTrimmed.length < 3) return;
+    const qLower = rawTrimmed.toLowerCase();
 
-    if (hasCompleteLocalArchive) {
-      allArchiveLoadedRef.current = true;
-      // Ensure cached archive items are merged into active state even if currently in 'today' or 'latest'
-      if (allArchiveMapRef.current.size > reportsMapRef.current.size) {
-        allArchiveMapRef.current.forEach((val, key) => {
-          reportsMapRef.current.set(key, val);
-          seenReportIdsRef.current.add(key);
-        });
-        const merged = Array.from(reportsMapRef.current.values()).sort((a: any, b: any) =>
-          compareReportsChronological(a, b, 'desc')
-        );
-        reportsCountRef.current = merged.length;
-        setReports(merged);
-      }
-      return;
+    // Merge already-cached archive hits into active list at 0 reads
+    if (allArchiveMapRef.current.size > reportsMapRef.current.size) {
+      allArchiveMapRef.current.forEach((val, key) => {
+        reportsMapRef.current.set(key, val);
+        seenReportIdsRef.current.add(key);
+      });
+      const merged = Array.from(reportsMapRef.current.values()).sort((a: any, b: any) =>
+        compareReportsChronological(a, b, 'desc')
+      );
+      reportsCountRef.current = merged.length;
+      setReports(merged);
     }
 
-    const timer = setTimeout(() => {
-      void loadAllReportsArchive();
-    }, 150);
+    if (allArchiveLoadedRef.current) return;
 
-    return () => clearTimeout(timer);
-  }, [reportSearchQuery, profile?.role, loadAllReportsArchive]);
+    // Check if local cache already has matches before spending any Firestore reads
+    let localHits = 0;
+    reportsMapRef.current.forEach((r) => {
+      const hay = `${r.guestName || ''} ${r.hotelName || ''} ${r.phoneNumber || ''} ${r.idNumber || ''} ${r.roomNumber || ''}`.toLowerCase();
+      if (hay.includes(qLower)) localHits += 1;
+    });
+    if (localHits > 0) return;
+
+    const searchCacheKey = `targeted_search::${qLower}`;
+    if (targetedSearchCacheRef.current.has(searchCacheKey)) return;
+    if (!canRunOptionalReadSync(profile.role)) return;
+
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      if (cancelled || !canRunOptionalReadSync(profile.role)) return;
+      if (!claimQueryCooldown(`regional_search_${qLower}`, 15_000)) return;
+      targetedSearchCacheRef.current.add(searchCacheKey);
+
+      void (async () => {
+        setIsTargetedSearching(true);
+        try {
+          const queriesToRun: Query<DocumentData>[] = [];
+          const normalizedDigits = rawTrimmed.replace(/\s+/g, '');
+
+          // Exact phone / ID matches (low-read index lookups)
+          queriesToRun.push(
+            query(collection(db, 'reports'), where('phoneNumber', '==', normalizedDigits), limit(40))
+          );
+          queriesToRun.push(
+            query(collection(db, 'reports'), where('idNumber', '==', rawTrimmed), limit(40))
+          );
+          if (rawTrimmed.toUpperCase() !== rawTrimmed) {
+            queriesToRun.push(
+              query(collection(db, 'reports'), where('idNumber', '==', rawTrimmed.toUpperCase()), limit(40))
+            );
+          }
+
+          // Exact hotelName lookup if the query matches any registered hotel
+          const matchedHotel = allUsers.find(
+            (u: any) =>
+              u.role === 'receptionist' &&
+              u.hotelName &&
+              String(u.hotelName).toLowerCase().includes(qLower)
+          );
+          if (matchedHotel?.hotelName) {
+            queriesToRun.push(
+              query(
+                collection(db, 'reports'),
+                where('hotelName', '==', matchedHotel.hotelName),
+                limit(40)
+              )
+            );
+          }
+
+          const snaps = await Promise.all(queriesToRun.map((q) => getDocs(q).catch(() => null)));
+          if (cancelled) return;
+
+          const seenReadIds: string[] = [];
+          const photoBatch: { id: string; idCardUrl: string }[] = [];
+          let addedNew = false;
+
+          snaps.forEach((snap) => {
+            if (!snap || snap.empty) return;
+            snap.docs.forEach((d) => {
+              seenReadIds.push(`report::${d.id}`);
+              const raw = { id: d.id, ...d.data() };
+              const { lightReport, extractedPhoto } = stripReportForListCache(raw);
+              if (extractedPhoto && raw.id) {
+                reportPhotoMapRef.current.set(raw.id, extractedPhoto);
+                photoBatch.push({ id: raw.id, idCardUrl: extractedPhoto });
+              }
+              if (!reportsMapRef.current.has(d.id)) {
+                addedNew = true;
+              }
+              reportsMapRef.current.set(d.id, lightReport);
+              allArchiveMapRef.current.set(d.id, lightReport);
+              seenReportIdsRef.current.add(d.id);
+            });
+          });
+
+          if (seenReadIds.length > 0) {
+            recordUniqueDocumentReads(seenReadIds, profile.role);
+          }
+          if (photoBatch.length > 0) {
+            saveCachedReportPhotosBatch(photoBatch);
+          }
+          if (addedNew) {
+            const sortedAll = Array.from(reportsMapRef.current.values()).sort((a: any, b: any) =>
+              compareReportsChronological(a, b, 'desc')
+            );
+            reportsCountRef.current = sortedAll.length;
+            setReports(sortedAll);
+            setNotifications(sortedAll.filter((r: any) => !r.isReadByPolice && r.isWantedMatch));
+            if (activeScopeKeyRef.current) {
+              const nowIso = new Date().toISOString();
+              void saveCachedReportSnapshot(activeScopeKeyRef.current, {
+                reports: sortedAll,
+                newestCreatedAt: sortedAll[0]?.createdAt || nowIso,
+                lastStaySyncAt: cacheMetaRef.current.lastStaySyncAt || nowIso,
+                fullSyncAt: cacheMetaRef.current.fullSyncAt || Date.now(),
+                contiguousTailCreatedAt: contiguousTailCreatedAtRef.current,
+                exactTotalCount: exactTotalCountRef.current,
+                archiveComplete: allArchiveLoadedRef.current,
+              });
+            }
+          }
+        } catch (err) {
+          handleReadErrorSafely(err, OperationType.LIST, 'reports/targetedSearch');
+        } finally {
+          if (!cancelled) setIsTargetedSearching(false);
+        }
+      })();
+    }, 350);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [reportSearchQuery, profile?.role, allUsers, handleReadErrorSafely]);
 
   const handleLoadMoreReports = React.useCallback(async () => {
     if (profile?.role !== 'regional_police' || isLoadingMoreReports || !hasMoreReports) return;
+    if (!canRunOptionalReadSync(profile.role)) {
+      setSparkQuotaNotice(
+        `የዕለቱን ${SPARK_FREE_DAILY_READ_LIMIT.toLocaleString()} የሪድ ገደብ ለመጠበቅ ተጨማሪ ንባብ ታግዷል። አዳዲስ ሪፖርቶች ግን ያለችግር ይገባሉ!`
+      );
+      return;
+    }
     setIsLoadingMoreReports(true);
     try {
       let pageQuery: Query<DocumentData>;
@@ -4535,6 +4816,13 @@ export const Dashboard: React.FC = () => {
       return;
     }
 
+    if (!canRunOptionalReadSync(profile.role)) {
+      setSparkQuotaNotice(
+        `የዕለቱን ${SPARK_FREE_DAILY_READ_LIMIT.toLocaleString()} የሪድ ገደብ ለመጠበቅ የቀን ፍለጋ ለጊዜው ታግዷል።`
+      );
+      return;
+    }
+
     let cancelled = false;
     setIsFetchingDateFilter(true);
     const { startIso, endIso } = getEthiopiaDayUtcRange(arrivalDateRange.from, arrivalDateRange.to);
@@ -4544,7 +4832,7 @@ export const Dashboard: React.FC = () => {
       where('createdAt', '>=', startIso),
       where('createdAt', '<=', endIso),
       orderBy('createdAt', 'desc'),
-      limit(250)
+      limit(200)
     );
 
     getDocs(rangeQuery)
@@ -4665,6 +4953,9 @@ export const Dashboard: React.FC = () => {
         }
       }
 
+      if (!canRunOptionalReadSync(profile.role)) {
+        return;
+      }
       complianceDayFetchInFlightRef.current.add(targetDayKey);
       setIsLoadingComplianceDate(true);
       try {
@@ -4675,7 +4966,7 @@ export const Dashboard: React.FC = () => {
             where('createdAt', '>=', startIso),
             where('createdAt', '<=', endIso),
             orderBy('createdAt', 'desc'),
-            limit(250)
+            limit(200)
           )
         );
         recordUniqueDocumentReads(
@@ -5121,6 +5412,11 @@ export const Dashboard: React.FC = () => {
         }
       }
 
+      if (finalIdCardUrl.length >= 790000) {
+        setReportFormError('የመታወቂያው ፎቶ በጣም ትልቅ ነው። እባክዎ ሌላ ፎቶ ያንሱ። / ID photo is too large.');
+        return;
+      }
+
       const checkInIso = submissionTime.toISOString();
       const reportDateKey = getEthiopiaDayKey(submissionTime);
       const plannedDays = Math.max(1, Math.min(365, Math.floor(Number(formData.stayDays) || 1)));
@@ -5168,15 +5464,14 @@ export const Dashboard: React.FC = () => {
         }
       }
 
-      let queuedLocally = !canTryImmediateServerWrite;
-      if (canTryImmediateServerWrite) {
-        const writePromise = setDoc(newReportRef, reportPayload);
+      const fireStatsIncrementInBackground = () => {
+        if (!claimStatsIncrementOnce(newReportRef.id)) return;
         const scopeKeys = buildScopeStatKeys(resolvedHotelAddress, resolvedReceptionistUid);
         const scopeCountsPatch: Record<string, any> = {};
         scopeKeys.forEach((k) => {
           scopeCountsPatch[k] = increment(1);
         });
-        const statsIncrementPromise = setDoc(
+        void setDoc(
           doc(db, 'stats', 'daily'),
           {
             totalReports: increment(1),
@@ -5186,20 +5481,28 @@ export const Dashboard: React.FC = () => {
             updatedAt: checkInIso,
           },
           { merge: true }
-        ).catch(() => {});
+        ).catch(() => {
+          releaseStatsIncrementClaim(newReportRef.id);
+        });
+      };
 
-        const syncAttempt = Promise.all([writePromise, statsIncrementPromise])
+      let queuedLocally = !canTryImmediateServerWrite;
+      if (canTryImmediateServerWrite) {
+        // Never block report delivery behind shared stats/daily document contention
+        const writePromise = setDoc(newReportRef, reportPayload);
+        const syncAttempt = writePromise
           .then(() => 'synced' as const)
           .catch((err) => err);
 
         const outcome = await Promise.race([
           syncAttempt,
-          new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 4500))
+          new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 8000))
         ]);
 
         if (outcome === 'synced') {
           queuedLocally = false;
           clearServerWriteQuotaPause();
+          fireStatsIncrementInBackground();
           if (user?.uid) {
             void removePendingReportOutbox(user.uid, newReportRef.id);
             void flushPendingOutbox({ ignorePause: true });
@@ -5209,6 +5512,7 @@ export const Dashboard: React.FC = () => {
           void writePromise
             .then(() => {
               clearServerWriteQuotaPause();
+              fireStatsIncrementInBackground();
               if (user?.uid) {
                 void removePendingReportOutbox(user.uid, newReportRef.id);
               }
@@ -5760,10 +6064,14 @@ export const Dashboard: React.FC = () => {
 
     const chartData = dayBuckets.map((bucket) => {
       const stats = reportsByDay.get(bucket.isoKey) || { total: 0, wanted: 0 };
+      const savedDayTotal =
+        profile?.role === 'regional_police' && dailyStatsDoc.loaded
+          ? Number(dailyStatsDoc.dailyCounts?.[bucket.isoKey] || 0)
+          : 0;
       return {
         name: bucket.label,
         fullDate: bucket.fullDate,
-        entries: stats.total,
+        entries: Math.max(stats.total, savedDayTotal),
         wanted: stats.wanted,
       };
     });
@@ -5835,11 +6143,10 @@ export const Dashboard: React.FC = () => {
 
       if (
         !hasComplianceAreaScope &&
-        calDay.dateKey === todayKey &&
         profile?.role === 'regional_police' &&
         dailyStatsDoc.loaded
       ) {
-        total = Math.max(total, Number(dailyStatsDoc.dailyCounts?.[todayKey] || 0));
+        total = Math.max(total, Number(dailyStatsDoc.dailyCounts?.[calDay.dateKey] || 0));
       }
 
       const dayStatus: 'reported' | 'partial' | 'missed' =
@@ -7879,10 +8186,10 @@ export const Dashboard: React.FC = () => {
                   <span className="px-2.5 py-0.5 bg-slate-900 text-white text-xs font-black rounded-md tabular-nums">
                     {liveTableReports.length.toLocaleString()}
                   </span>
-                  {(isLoadingAllReports || isSyncingScopedReports) && (
+                  {(isLoadingAllReports || isSyncingScopedReports || isTargetedSearching) && (
                     <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 border border-amber-200 text-[11px] font-semibold text-amber-800">
                       <Loader2 className="w-3 h-3 animate-spin" />
-                      {overviewSearchTrimmed ? 'በሁሉም ሪፖርቶች ውስጥ በመፈለግ ላይ...' : 'ሪፖርቶችን በመጫን ላይ...'}
+                      {overviewSearchTrimmed ? 'በመፈለግ ላይ...' : 'ሪፖርቶችን በመጫን ላይ...'}
                     </span>
                   )}
                 </div>
@@ -9009,6 +9316,8 @@ export const Dashboard: React.FC = () => {
     setSelectedHotelCredentials(hotel);
     setEditingPasswordMode(false);
     setNewPasswordInput('');
+    setOldPasswordInput('');
+    setNeedsOldPasswordPrompt(false);
     setHotelEditFeedback(null);
     setIsEditingHotelDetails(startInEdit);
     setHotelEditForm({
@@ -10734,22 +11043,27 @@ export const Dashboard: React.FC = () => {
               <h3 className="text-base sm:text-lg font-bold text-slate-900">
                 የእንግዶች ሪፖርቶች / Guest Reports
               </h3>
-              {(isFetchingDateFilter || isLoadingMoreReports || isSyncingStatsCounter || isLoadingAllReports) && (
+              {(isFetchingDateFilter || isLoadingMoreReports || isSyncingStatsCounter || isLoadingAllReports || isTargetedSearching) && (
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 border border-amber-200 text-[11px] font-semibold text-amber-800">
                   <Loader2 className="w-3 h-3 animate-spin" />
                   {isFetchingDateFilter
                     ? 'በተመረጠው ቀን በመፈለግ ላይ...'
-                    : isLoadingAllReports
-                      ? reportSearchQuery.trim()
-                        ? 'በሁሉም ሪፖርቶች ውስጥ በመፈለግ ላይ...'
-                        : 'ሁሉንም ሪፖርቶች በመጫን ላይ...'
-                      : 'በመጫን ላይ...'}
+                    : isTargetedSearching
+                      ? 'በስልክ/መታወቂያ/ሆቴል በመፈለግ ላይ...'
+                      : isLoadingAllReports
+                        ? reportSearchQuery.trim()
+                          ? 'በቆዩ መዝገቦች ውስጥ በመፈለግ ላይ...'
+                          : 'ሁሉንም ሪፖርቶች በመጫን ላይ...'
+                        : 'በመጫን ላይ...'}
                 </span>
               )}
             </div>
             <p className="text-[11px] text-slate-500 font-normal">
               {profile?.role === 'regional_police' && dailyStatsDoc.loaded
-                ? `የሚታዩ: ${filteredReports.length.toLocaleString()} · አጠቃላይ የተላኩ: ${displayTotalReportsCount.toLocaleString()} · የዛሬ: ${Number(dailyStatsDoc.dailyCounts?.[currentDayKey] || 0).toLocaleString()}`
+                ? (() => {
+                    const budget = getDailyReadBudgetStatus(profile.role);
+                    return `የሚታዩ: ${filteredReports.length.toLocaleString()} · አጠቃላይ የተላኩ: ${displayTotalReportsCount.toLocaleString()} · የዛሬ: ${Number(dailyStatsDoc.dailyCounts?.[currentDayKey] || 0).toLocaleString()} · የዛሬ ሪድ: ${budget.readsToday.toLocaleString()} / ${SPARK_FREE_DAILY_READ_LIMIT.toLocaleString()}`;
+                  })()
                 : `በቀን ቅደም ተከተል የተደረደሩ ሪፖርቶች · የሚታዩ: ${filteredReports.length.toLocaleString()} · አጠቃላይ የተላኩ: ${displayTotalReportsCount.toLocaleString()}`}
             </p>
           </div>
@@ -10823,20 +11137,34 @@ export const Dashboard: React.FC = () => {
                 </button>
               </>
             )}
-            {profile?.role && profile.role !== 'regional_police' && (
-              <button
-                type="button"
-                onClick={() => {
-                  void flushPendingOutbox({ ignorePause: true });
-                  scopedRefreshRef.current();
-                }}
-                className="flex items-center justify-center px-3 py-2 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 hover:border-amber-400 rounded-xl transition font-semibold text-xs shadow-2xs cursor-pointer"
-                title="አዳዲስ ሪፖርቶችን አምጣ / Refresh reports"
-              >
-                <RefreshCw className="w-3.5 h-3.5 mr-1.5 text-amber-600" />
-                አድስ / Sync
-              </button>
-            )}
+            {profile?.role && profile.role !== 'regional_police' && (() => {
+              const pendingSyncCount = reports.reduce(
+                (acc, r) => acc + (r?._hasPendingWrites ? 1 : 0),
+                0
+              );
+              return (
+                <button
+                  type="button"
+                  onClick={() => {
+                    void flushPendingOutbox({ ignorePause: true });
+                    scopedRefreshRef.current('manual');
+                  }}
+                  className={cn(
+                    'flex items-center justify-center px-3 py-2 bg-white hover:bg-slate-50 text-slate-700 border rounded-xl transition font-semibold text-xs shadow-2xs cursor-pointer gap-1.5',
+                    pendingSyncCount > 0 ? 'border-amber-500 ring-1 ring-amber-200' : 'border-slate-200 hover:border-amber-400'
+                  )}
+                  title="አዳዲስ ሪፖርቶችን አምጣ / ያልተላኩትን ላክ"
+                >
+                  <RefreshCw className="w-3.5 h-3.5 text-amber-600" />
+                  <span>አድስ / Sync</span>
+                  {pendingSyncCount > 0 && (
+                    <span className="px-1.5 py-0.5 rounded-full bg-amber-600 text-white text-[10px] font-black leading-none tabular-nums">
+                      {pendingSyncCount}
+                    </span>
+                  )}
+                </button>
+              );
+            })()}
             {profile?.role !== 'receptionist' && (
               <button
                 type="button"
@@ -11279,12 +11607,28 @@ export const Dashboard: React.FC = () => {
               );
             })}
             {filteredReports.length === 0 && (
-              <div className="px-4 py-10 text-center text-slate-400 text-xs">
-                {isLoadingAllReports && reportSearchQuery.trim()
-                  ? 'በሁሉም ሪፖርቶች ውስጥ በመፈለግ ላይ ነው... / Searching all reports...'
-                  : hasActiveReportFilters
-                    ? 'በዚህ መስፈርት የተመዘገበ እንግዳ አልተገኘም / No matching guest records found'
-                    : 'ምንም ሪፖርት አልተገኘም / No reports found'}
+              <div className="px-4 py-10 text-center text-slate-400 text-xs space-y-3">
+                <div>
+                  {(isLoadingAllReports || isTargetedSearching) && reportSearchQuery.trim()
+                    ? 'በመፈለግ ላይ ነው... / Searching reports...'
+                    : hasActiveReportFilters
+                      ? 'በዚህ መስፈርት የተመዘገበ እንግዳ አልተገኘም / No matching guest records found'
+                      : 'ምንም ሪፖርት አልተገኘም / No reports found'}
+                </div>
+                {profile?.role === 'regional_police' &&
+                  reportSearchQuery.trim().length >= 2 &&
+                  !allArchiveLoadedRef.current &&
+                  !isLoadingAllReports &&
+                  !isTargetedSearching && (
+                    <button
+                      type="button"
+                      onClick={() => void loadAllReportsArchive()}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-blue-700 hover:bg-blue-800 text-white rounded-xl text-xs font-bold cursor-pointer transition"
+                    >
+                      <Search className="w-3.5 h-3.5" />
+                      በቆዩ መዝገቦች ውስጥ ፈልግ / Search Older Archive
+                    </button>
+                  )}
               </div>
             )}
           </div>
@@ -11432,11 +11776,29 @@ export const Dashboard: React.FC = () => {
                 {filteredReports.length === 0 && (
                   <tr>
                     <td colSpan={8} className="px-4 py-10 text-center text-slate-400 text-xs">
-                      {isLoadingAllReports && reportSearchQuery.trim()
-                        ? 'በሁሉም ሪፖርቶች ውስጥ በመፈለግ ላይ ነው... / Searching all reports...'
-                        : hasActiveReportFilters
-                          ? 'በዚህ መስፈርት የተመዘገበ እንግዳ አልተገኘም / No matching guest records found'
-                          : 'ምንም ሪፖርት አልተገኘም / No reports found'}
+                      <div className="space-y-3">
+                        <div>
+                          {(isLoadingAllReports || isTargetedSearching) && reportSearchQuery.trim()
+                            ? 'በመፈለግ ላይ ነው... / Searching reports...'
+                            : hasActiveReportFilters
+                              ? 'በዚህ መስፈርት የተመዘገበ እንግዳ አልተገኘም / No matching guest records found'
+                              : 'ምንም ሪፖርት አልተገኘም / No reports found'}
+                        </div>
+                        {profile?.role === 'regional_police' &&
+                          reportSearchQuery.trim().length >= 2 &&
+                          !allArchiveLoadedRef.current &&
+                          !isLoadingAllReports &&
+                          !isTargetedSearching && (
+                            <button
+                              type="button"
+                              onClick={() => void loadAllReportsArchive()}
+                              className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-blue-700 hover:bg-blue-800 text-white rounded-xl text-xs font-bold cursor-pointer transition"
+                            >
+                              <Search className="w-3.5 h-3.5" />
+                              በቆዩ መዝገቦች ውስጥ ፈልግ / Search Older Archive
+                            </button>
+                          )}
+                      </div>
                     </td>
                   </tr>
                 )}
@@ -11637,6 +11999,114 @@ export const Dashboard: React.FC = () => {
           </div>
         )}
       </div>
+
+      {/* Self-Service Password Change (Only the account owner changes their own password) */}
+      {Boolean(user?.email) && (
+        <div className="bg-white p-7 rounded-3xl border border-slate-200/90 shadow-sm space-y-5">
+          <div className="flex items-start justify-between gap-3 pb-4 border-b border-slate-200">
+            <div className="flex items-center space-x-3.5">
+              <div className="w-11 h-11 rounded-2xl bg-amber-50 border border-amber-200 flex items-center justify-center text-amber-700 shrink-0">
+                <Lock className="w-5 h-5" />
+              </div>
+              <div>
+                <h4 className="text-lg font-black text-slate-900">
+                  የይለፍ ቃል ቀይር / Change My Password
+                </h4>
+                <p className="text-xs text-slate-500 font-medium mt-0.5">
+                  ሲስተሙ የይለፍ ቃልዎን በራሱ አይቀይርም፤ እርስዎ በፈለጉት ጊዜ ብቻ እዚህ መቀየር ይችላሉ።
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowOwnPw((prev) => !prev)}
+              className="px-3 py-1.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-bold text-slate-700 flex items-center gap-1.5 shrink-0 cursor-pointer"
+            >
+              {showOwnPw ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+              <span>{showOwnPw ? 'ደብቅ' : 'አሳይ'}</span>
+            </button>
+          </div>
+
+          {ownPwFeedback && (
+            <div
+              className={cn(
+                'p-3.5 rounded-xl text-xs font-bold flex items-center gap-2',
+                ownPwFeedback.type === 'success'
+                  ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                  : 'bg-rose-50 text-rose-800 border border-rose-200'
+              )}
+            >
+              {ownPwFeedback.type === 'success' ? (
+                <Check className="w-4 h-4 shrink-0" />
+              ) : (
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+              )}
+              <span>{ownPwFeedback.text}</span>
+            </div>
+          )}
+
+          <form onSubmit={handleChangeOwnPassword} className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div className="space-y-1.5">
+              <label className="text-xs font-extrabold text-slate-700">
+                የአሁኑ የይለፍ ቃል / Current *
+              </label>
+              <input
+                type={showOwnPw ? 'text' : 'password'}
+                required
+                autoComplete="current-password"
+                value={currentPwInput}
+                onChange={(e) => setCurrentPwInput(e.target.value)}
+                placeholder="••••••••"
+                className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl outline-none focus:ring-2 focus:ring-amber-500 focus:bg-white text-sm font-bold"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <label className="text-xs font-extrabold text-slate-700">
+                አዲስ የይለፍ ቃል / New *
+              </label>
+              <input
+                type={showOwnPw ? 'text' : 'password'}
+                required
+                minLength={6}
+                autoComplete="new-password"
+                value={newOwnPwInput}
+                onChange={(e) => setNewOwnPwInput(e.target.value)}
+                placeholder="ቢያንስ 6 ፊደላት/ቁጥሮች"
+                className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl outline-none focus:ring-2 focus:ring-amber-500 focus:bg-white text-sm font-bold"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <label className="text-xs font-extrabold text-slate-700">
+                አዲሱን ድገም / Confirm *
+              </label>
+              <input
+                type={showOwnPw ? 'text' : 'password'}
+                required
+                minLength={6}
+                autoComplete="new-password"
+                value={confirmOwnPwInput}
+                onChange={(e) => setConfirmOwnPwInput(e.target.value)}
+                placeholder="አዲሱን የይለፍ ቃል ድገም"
+                className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl outline-none focus:ring-2 focus:ring-amber-500 focus:bg-white text-sm font-bold"
+              />
+            </div>
+            <div className="md:col-span-3 flex justify-end pt-2">
+              <button
+                type="submit"
+                disabled={isUpdatingOwnPw}
+                className="flex items-center px-6 py-2.5 bg-amber-600 text-white rounded-xl hover:bg-amber-700 transition font-black text-xs shadow-md shadow-amber-600/20 disabled:opacity-50 cursor-pointer"
+              >
+                {isUpdatingOwnPw ? (
+                  <Loader2 className="w-4 h-4 mr-2 animate-spin" />
+                ) : (
+                  <Key className="w-4 h-4 mr-2" />
+                )}
+                {isUpdatingOwnPw ? 'በመቀየር ላይ...' : 'የይለፍ ቃሌን ቀይር / Update Password'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
 
       {/* Regional Police Admin: Official Logo Management */}
       {profile?.role === 'regional_police' && (
@@ -12247,26 +12717,54 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
     }
   };
 
-  const handleUpdateUserPassword = async (targetUser: any, newPass: string) => {
-    if (profile?.role !== 'regional_police') {
+  const handleSendPasswordResetLink = async (targetUser: any) => {
+    const email = String(targetUser?.email || '').trim().toLowerCase();
+    if (!email || email.endsWith('@bgpolice.et') || !email.includes('@')) {
       setHotelEditFeedback({
         type: 'error',
-        text: 'የይለፍ ቃል መቀየር የሚችለው የክልሉ ፖሊስ አድሚን ብቻ ነው! / Only Regional Admin can change passwords.',
+        text: 'ይህ መለያ እውነተኛ ኢሜል ስለሌለው የማስተካከያ ሊንክ መላክ አይቻልም፤ ተጠቃሚው ራሱ ከመቼት (Settings) ውስጥ መቀየር ይችላል።',
       });
       return;
     }
-    if (!newPass || newPass.trim().length < 6) {
+    try {
+      setIsSendingResetEmail(true);
+      setHotelEditFeedback(null);
+      await sendPasswordResetEmail(auth, email);
+      setHotelEditFeedback({
+        type: 'success',
+        text: `የይለፍ ቃል ማስተካከያ ሊንክ ወደ ${email} ተልኳል! ተጠቃሚው ራሱ አዲስ የይለፍ ቃል መምረጥ ይችላል።`,
+      });
+    } catch (err: any) {
       setHotelEditFeedback({
         type: 'error',
-        text: 'የይለፍ ቃል ቢያንስ 6 ፊደላት/ቁጥሮች መሆን አለበት! / Password must be at least 6 characters!',
+        text: 'ሊንኩን መላክ አልተቻለም: ' + (err?.message || 'Error'),
+      });
+    } finally {
+      setIsSendingResetEmail(false);
+    }
+  };
+
+  const handleUpdateUserPassword = async (targetUser: any, newPass: string, explicitOldPass?: string) => {
+    if (profile?.role !== 'regional_police') {
+      setHotelEditFeedback({
+        type: 'error',
+        text: 'የይለፍ ቃል ማስተካከል የሚችለው የክልሉ ፖሊስ አድሚን ብቻ ነው! / Only Regional Admin can update passwords.',
+      });
+      return;
+    }
+    const cleanPass = String(newPass || '').trim();
+    if (cleanPass.length < 6 || cleanPass.length > 128) {
+      setHotelEditFeedback({
+        type: 'error',
+        text: 'የይለፍ ቃል ከ6 እስከ 128 ፊደላት/ቁጥሮች መሆን አለበት! / Password must be 6–128 characters!',
       });
       return;
     }
     try {
       setIsUpdatingPassword(true);
       setHotelEditFeedback(null);
-      const cleanPass = newPass.trim();
       const updatedAt = new Date().toISOString();
+
       if (targetUser.isPreRegistered) {
         await updateDoc(doc(db, 'pre_registered_users', targetUser.id), {
           password: cleanPass,
@@ -12279,40 +12777,163 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
           void saveCachedCollectionSnapshot('pre_registered_users', next);
           return next;
         });
-      } else {
-        await updateDoc(doc(db, 'users', targetUser.id), {
-          password: cleanPass,
-          initialPassword: cleanPass,
-          updatedAt
+        setSelectedHotelCredentials((prev: any) => prev ? { ...prev, password: cleanPass, initialPassword: cleanPass } : null);
+        setHotelEditForm((prev) => ({ ...prev, password: cleanPass }));
+        setHotelEditFeedback({
+          type: 'success',
+          text: 'የቅድመ-ምዝገባ የይለፍ ቃል በተሳካ ሁኔታ ተቀይሯል!',
         });
-        const nextUsersScope = buildReportScopeKey(user?.uid, profile);
-        setAllUsers((prev) => {
-          const next = prev.map((u) =>
-            u.id === targetUser.id ? { ...u, password: cleanPass, initialPassword: cleanPass, updatedAt } : u
-          );
-          void saveCachedUsersSnapshot(nextUsersScope, next);
-          return next;
-        });
-        setPoliceUsers((prev) =>
-          prev.map((u) =>
-            u.id === targetUser.id ? { ...u, password: cleanPass, initialPassword: cleanPass, updatedAt } : u
-          )
-        );
+        setEditingPasswordMode(false);
+        setNewPasswordInput('');
+        setOldPasswordInput('');
+        setNeedsOldPasswordPrompt(false);
+        return;
       }
+
+      // Actually update the user's real Firebase Auth password using in-memory secondaryAuth
+      // so the Admin stays logged in and the hotel can log in immediately with the new password.
+      const loginEmail = String(targetUser.email || '').trim().toLowerCase();
+      if (!loginEmail || !loginEmail.includes('@')) {
+        setHotelEditFeedback({
+          type: 'error',
+          text: 'የተጠቃሚው መግቢያ ኢሜል ትክክል ስላልሆነ የይለፍ ቃሉን መቀየር አልተቻለም።',
+        });
+        return;
+      }
+
+      const candidateOldPasswords = Array.from(
+        new Set(
+          [
+            explicitOldPass,
+            targetUser.password,
+            targetUser.initialPassword,
+          ]
+            .map((p) => (typeof p === 'string' ? p.trim() : ''))
+            .filter((p) => p.length > 0)
+        )
+      );
+
+      if (candidateOldPasswords.length === 0) {
+        setNeedsOldPasswordPrompt(true);
+        setHotelEditFeedback({
+          type: 'error',
+          text: 'የቀድሞው የይለፍ ቃል በመዝገቡ ውስጥ ስላልተገኘ ከታች «የቀድሞው የይለፍ ቃል» የሚለውን ይሙሉ ወይም በኢሜል ማስተካከያ ሊንክ ይላኩ።',
+        });
+        return;
+      }
+
+      const secondaryAuth = getSecondaryAuth();
+      let authUpdated = false;
+      let alreadyMatchesNewPassword = false;
+      let lastAuthErrCode = '';
+
+      try {
+        for (const candidate of candidateOldPasswords) {
+          try {
+            const cred = await signInWithEmailAndPassword(secondaryAuth, loginEmail, candidate);
+            if (candidate === cleanPass) {
+              alreadyMatchesNewPassword = true;
+            } else {
+              await updatePassword(cred.user, cleanPass);
+            }
+            authUpdated = true;
+            break;
+          } catch (authErr: any) {
+            const code = String(authErr?.code || '');
+            lastAuthErrCode = code;
+            if (
+              code === 'auth/too-many-requests' ||
+              code === 'auth/network-request-failed' ||
+              code === 'auth/weak-password'
+            ) {
+              throw authErr;
+            }
+          }
+        }
+
+        // Also check if Firebase Auth already accepts the target newPass directly (e.g., synced earlier)
+        if (!authUpdated && !candidateOldPasswords.includes(cleanPass)) {
+          try {
+            await signInWithEmailAndPassword(secondaryAuth, loginEmail, cleanPass);
+            authUpdated = true;
+            alreadyMatchesNewPassword = true;
+          } catch {
+            // Keep previous lastAuthErrCode
+          }
+        }
+      } finally {
+        await firebaseSignOut(secondaryAuth).catch(() => {});
+      }
+
+      if (!authUpdated) {
+        setNeedsOldPasswordPrompt(true);
+        if (lastAuthErrCode === 'auth/user-not-found') {
+          setHotelEditFeedback({
+            type: 'error',
+            text: `«${loginEmail}» የሚል መለያ በFirebase Auth ላይ አልተገኘም። እባክዎ የመግቢያ ኢሜሉን ያረጋግጡ።`,
+          });
+        } else {
+          setHotelEditFeedback({
+            type: 'error',
+            text: 'የቀድሞው የመግቢያ (Auth) የይለፍ ቃል ስላልተዛመደ አልተቀየረም። ሆቴሉ ቀድሞ ይገባበት የነበረውን ቃል ከታች ያስገቡና «አስቀምጥ» ይጫኑ፤ ወይም «የማስተካከያ ሊንክ ላክ» ይጠቀሙ።',
+          });
+        }
+        return;
+      }
+
+      await updateDoc(doc(db, 'users', targetUser.id), {
+        password: cleanPass,
+        initialPassword: cleanPass,
+        updatedAt
+      });
+      const nextUsersScope = buildReportScopeKey(user?.uid, profile);
+      setAllUsers((prev) => {
+        const next = prev.map((u) =>
+          u.id === targetUser.id ? { ...u, password: cleanPass, initialPassword: cleanPass, updatedAt } : u
+        );
+        void saveCachedUsersSnapshot(nextUsersScope, next);
+        return next;
+      });
+      setPoliceUsers((prev) =>
+        prev.map((u) =>
+          u.id === targetUser.id ? { ...u, password: cleanPass, initialPassword: cleanPass, updatedAt } : u
+        )
+      );
       setSelectedHotelCredentials((prev: any) => prev ? { ...prev, password: cleanPass, initialPassword: cleanPass } : null);
       setHotelEditForm((prev) => ({ ...prev, password: cleanPass }));
       setHotelEditFeedback({
         type: 'success',
-        text: 'የይለፍ ቃል በተሳካ ሁኔታ ተቀይሯል! / Password updated successfully!',
+        text: alreadyMatchesNewPassword
+          ? 'ይህ የይለፍ ቃል አስቀድሞ በመግቢያው (Auth) ላይ እየሰራ ነው፤ መዝገቡም ተመሳስሏል!'
+          : 'የይለፍ ቃሉ በተሳካ ሁኔታ ተቀይሯል! ተጠቃሚው ወዲያውኑ በአዲሱ የይለፍ ቃል መግባት ይችላል።',
       });
       setEditingPasswordMode(false);
       setNewPasswordInput('');
+      setOldPasswordInput('');
+      setNeedsOldPasswordPrompt(false);
     } catch (err: any) {
-      console.error(err);
-      setHotelEditFeedback({
-        type: 'error',
-        text: 'የይለፍ ቃል መቀየር አልተቻለም: ' + (err.message || 'Error'),
-      });
+      const code = String(err?.code || '');
+      if (code === 'auth/too-many-requests') {
+        setHotelEditFeedback({
+          type: 'error',
+          text: 'ብዙ ሙከራ ተደርጓል። እባክዎ ጥቂት ደቂቃ ቆይተው እንደገና ይሞክሩ።',
+        });
+      } else if (code === 'auth/weak-password') {
+        setHotelEditFeedback({
+          type: 'error',
+          text: 'የይለፍ ቃሉ በጣም ቀላል ነው። እባክዎ ጠንካራ (ቢያንስ 6 ፊደላት) ይምረጡ።',
+        });
+      } else if (code === 'auth/network-request-failed') {
+        setHotelEditFeedback({
+          type: 'error',
+          text: 'የኢንተርኔት ግንኙነት ተቋርጧል። እባክዎ ኔትወርክዎን አረጋግጠው እንደገና ይሞክሩ።',
+        });
+      } else {
+        setHotelEditFeedback({
+          type: 'error',
+          text: 'የይለፍ ቃል መቀየር አልተቻለም: ' + (err?.message || 'Error'),
+        });
+      }
     } finally {
       setIsUpdatingPassword(false);
     }
@@ -12334,13 +12955,11 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
     const cleanHotelName = hotelEditForm.hotelName.trim();
     const cleanFullName = hotelEditForm.fullName.trim();
     const cleanPhone = hotelEditForm.phoneNumber.trim();
-    const cleanEmail = hotelEditForm.email.trim().toLowerCase();
-    const cleanUsername = hotelEditForm.username
-      .trim()
-      .toLowerCase()
-      .replace(/\s+/g, '_')
-      .replace(/[^a-z0-9._-]/g, '');
-    const cleanPassword = hotelEditForm.password.trim();
+    // For existing Firebase Auth accounts, preserve the real Auth login email so username login never breaks.
+    const cleanEmail = targetUser.isPreRegistered
+      ? hotelEditForm.email.trim().toLowerCase()
+      : String(targetUser.email || hotelEditForm.email || '').trim().toLowerCase();
+    const rawUsername = hotelEditForm.username.trim().toLowerCase().replace(/\s+/g, '_');
 
     if (isReceptionistTarget && !cleanHotelName) {
       setHotelEditFeedback({ type: 'error', text: 'እባክዎ የሆቴሉን ስም ያስገቡ / Hotel name is required.' });
@@ -12354,10 +12973,16 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
       setHotelEditFeedback({ type: 'error', text: 'እባክዎ ትክክለኛ ኢሜል ያስገቡ / Please enter a valid email.' });
       return;
     }
-    if (cleanUsername.length > 60) {
-      setHotelEditFeedback({ type: 'error', text: 'ዩዘርኔም ከ60 ፊደላት መብለጥ የለበትም / Username max 60 chars.' });
+    if (rawUsername && !/^[a-z0-9._-]{2,60}$/.test(rawUsername)) {
+      setHotelEditFeedback({
+        type: 'error',
+        text: 'ዩዘርኔም ከ2–60 የእንግሊዝኛ ፊደላት/ቁጥሮች (a-z, 0-9, . _ -) ብቻ መሆን አለበት! / Username must use ASCII letters, numbers, dot, underscore, or hyphen.',
+      });
       return;
     }
+    const cleanUsername = rawUsername;
+
+    const targetUid = targetUser.uid || targetUser.id;
     if (cleanUsername) {
       const duplicate = allUsers.some(
         (u: any) =>
@@ -12371,13 +12996,24 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
         });
         return;
       }
-    }
-    if (cleanPassword && cleanPassword.length < 6) {
-      setHotelEditFeedback({
-        type: 'error',
-        text: 'የይለፍ ቃል ቢያንስ 6 ፊደላት መሆን አለበት / Password must be at least 6 characters.',
-      });
-      return;
+      if (!targetUser.isPreRegistered) {
+        try {
+          const existingMappingSnap = await getDoc(doc(db, 'usernames', cleanUsername));
+          if (
+            existingMappingSnap.exists() &&
+            existingMappingSnap.data()?.uid &&
+            existingMappingSnap.data()?.uid !== targetUid
+          ) {
+            setHotelEditFeedback({
+              type: 'error',
+              text: 'ይህ ዩዘርኔም ቀድሞም በሌላ ተጠቃሚ ተይዟል! እባክዎ ሌላ ይምረጡ። / Username already reserved.',
+            });
+            return;
+          }
+        } catch {
+          // If rule check/network prevents pre-check, setDoc below will report exact error
+        }
+      }
     }
 
     const isPoliceTarget = ['zone_police', 'city_police', 'wereda_police', 'kebele_police'].includes(
@@ -12426,7 +13062,6 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
       setIsSavingHotelDetails(true);
       setHotelEditFeedback(null);
       const nowIso = new Date().toISOString();
-      const targetUid = targetUser.uid || targetUser.id;
       const updatePayload: Record<string, any> = {
         fullName: cleanFullName,
         phoneNumber: cleanPhone,
@@ -12434,10 +13069,7 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
         username: cleanUsername,
         updatedAt: nowIso,
       };
-      if (cleanPassword) {
-        updatePayload.password = cleanPassword;
-        updatePayload.initialPassword = cleanPassword;
-      }
+      // Intentionally never modify password or initialPassword when editing user details.
       if (isReceptionistTarget && normalizedAddress) {
         updatePayload.hotelName = cleanHotelName;
         updatePayload.hotelAddress = normalizedAddress;
@@ -12455,7 +13087,23 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
           return next;
         });
       } else {
+        // Save the username->email mapping FIRST so login works immediately with the new username
+        if (cleanUsername) {
+          await setDoc(doc(db, 'usernames', cleanUsername), {
+            email: cleanEmail,
+            uid: targetUid,
+            updatedAt: nowIso,
+          });
+        }
         await updateDoc(doc(db, 'users', targetUser.id), updatePayload);
+        const oldUsername = (targetUser.username || '')
+          .trim()
+          .toLowerCase()
+          .replace(/\s+/g, '_')
+          .replace(/[^a-z0-9._-]/g, '');
+        if (oldUsername && oldUsername !== cleanUsername) {
+          await deleteDoc(doc(db, 'usernames', oldUsername)).catch(() => {});
+        }
         const nextUsersScope = buildReportScopeKey(user?.uid, profile);
         setAllUsers((prev) => {
           const next = prev.map((u) =>
@@ -12467,20 +13115,6 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
         setPoliceUsers((prev) =>
           prev.map((u) => (u.id === targetUser.id ? { ...u, ...updatePayload } : u))
         );
-        const oldUsername = (targetUser.username || '')
-          .trim()
-          .toLowerCase()
-          .replace(/[^a-z0-9._-]/g, '');
-        if (oldUsername && oldUsername !== cleanUsername) {
-          await deleteDoc(doc(db, 'usernames', oldUsername)).catch(() => {});
-        }
-        if (cleanUsername) {
-          await setDoc(doc(db, 'usernames', cleanUsername), {
-            email: cleanEmail,
-            uid: targetUid,
-            updatedAt: nowIso,
-          });
-        }
         if (!isReceptionistTarget && isPoliceTarget) {
           const contactPatch = {
             uid: targetUid,
@@ -12516,7 +13150,7 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
       setIsEditingHotelDetails(false);
       setHotelEditFeedback({
         type: 'success',
-        text: 'የሆቴሉ መረጃ፣ ዩዘርኔም እና የይለፍ ቃል በተሳካ ሁኔታ ተቀይሯል! / Hotel details updated successfully!',
+        text: 'የተጠቃሚው መረጃ እና ዩዘርኔም በተሳካ ሁኔታ ተቀይሯል (የይለፍ ቃሉ አልተቀየረም)! / Details updated (password unchanged).',
       });
     } catch (err: any) {
       console.error('Error updating hotel details:', err);
@@ -13346,12 +13980,12 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
               <div>
                 <p className="font-bold text-sm">
                   {offlineQueuedNotice
-                    ? 'ሪፖርቱ በትክክል ገብቶ ተቀምጧል — ኢንተርኔት ሲመለስ ወዲያውኑ ወደ ዋናው ዳታቤዝ ይላካል!'
+                    ? 'ሪፖርቱ በስርዓት ተመዝግቦ ተቀምጧል — ሰርቨሩ/ኢንተርኔቱ ዝግጁ ሲሆን ወዲያውኑ በራሱ ይላካል!'
                     : 'እንግዳው በተሳካ ሁኔታ ተመዝግቧል!'}
                 </p>
                 <p className="text-[10px] opacity-85 uppercase font-bold tracking-wider">
                   {offlineQueuedNotice
-                    ? 'Report saved locally — will sync automatically when online'
+                    ? 'Report queued safely — will sync automatically'
                     : 'Guest registered successfully!'}
                 </p>
               </div>
@@ -14991,6 +15625,8 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                   setSelectedHotelCredentials(null);
                   setEditingPasswordMode(false);
                   setNewPasswordInput('');
+                  setOldPasswordInput('');
+                  setNeedsOldPasswordPrompt(false);
                   setIsEditingHotelDetails(false);
                   setHotelEditFeedback(null);
                 })
@@ -15049,6 +15685,8 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                         setSelectedHotelCredentials(null);
                         setEditingPasswordMode(false);
                         setNewPasswordInput('');
+                        setOldPasswordInput('');
+                        setNeedsOldPasswordPrompt(false);
                         setIsEditingHotelDetails(false);
                         setHotelEditFeedback(null);
                       })
@@ -15141,23 +15779,32 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                         <input
                           type="email"
                           required
-                          value={hotelEditForm.email}
-                          onChange={(e) => setHotelEditForm((prev) => ({ ...prev, email: e.target.value }))}
-                          className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-mono font-medium outline-none focus:ring-2 focus:ring-amber-500 focus:bg-white"
+                          readOnly={!selectedHotelCredentials.isPreRegistered}
+                          value={selectedHotelCredentials.isPreRegistered ? hotelEditForm.email : (selectedHotelCredentials.email || hotelEditForm.email)}
+                          onChange={(e) => {
+                            if (selectedHotelCredentials.isPreRegistered) {
+                              setHotelEditForm((prev) => ({ ...prev, email: e.target.value }));
+                            }
+                          }}
+                          className={cn(
+                            'w-full px-3 py-2 border rounded-xl text-xs font-mono font-medium outline-none',
+                            selectedHotelCredentials.isPreRegistered
+                              ? 'bg-slate-50 border-slate-300 focus:ring-2 focus:ring-amber-500 focus:bg-white'
+                              : 'bg-slate-100 border-slate-200 text-slate-500 cursor-not-allowed'
+                          )}
                         />
+                        {!selectedHotelCredentials.isPreRegistered && (
+                          <p className="text-[10px] text-slate-500 mt-1 leading-snug">
+                            የመግቢያ ኢሜል ከFirebase Auth ጋር የተያያዘ ስለሆነ አይቀየርም፤ ከላይ ያለውን «ዩዘርኔም» በነፃነት መቀየር ይችላሉ።
+                          </p>
+                        )}
                       </div>
 
-                      <div className="sm:col-span-2">
-                        <label className="text-xs font-semibold text-slate-700 block mb-1">
-                          የይለፍ ቃል (Password - ቢያንስ 6 ፊደላት/ቁጥሮች)
-                        </label>
-                        <input
-                          type="text"
-                          value={hotelEditForm.password}
-                          onChange={(e) => setHotelEditForm((prev) => ({ ...prev, password: e.target.value }))}
-                          placeholder="የይለፍ ቃል..."
-                          className="w-full px-3 py-2 bg-amber-50/60 border border-amber-300 rounded-xl text-xs font-mono font-bold outline-none focus:ring-2 focus:ring-amber-500 focus:bg-white"
-                        />
+                      <div className="sm:col-span-2 p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-start gap-2 text-xs text-slate-600 font-semibold">
+                        <Lock className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                        <span>
+                          የይለፍ ቃል በዚህ ቅጽ አይቀየርም። ተጠቃሚው ራሱ ከመቼት (Settings) ውስጥ በፈለገው ጊዜ መቀየር ይችላል።
+                        </span>
                       </div>
                     </div>
 
@@ -15331,38 +15978,83 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                               የተመዘገበው የይለፍ ቃል (Password)
                             </span>
                             <span className="font-mono text-lg font-extrabold text-amber-950 tracking-wider break-all">
-                              {selectedHotelCredentials.initialPassword || selectedHotelCredentials.password || '••••••••'}
+                              {selectedHotelCredentials.password ||
+                                selectedHotelCredentials.initialPassword ||
+                                '••••••••'}
                             </span>
                           </div>
-                          <button
-                            onClick={() => handleCopyPassword(selectedHotelCredentials.initialPassword || selectedHotelCredentials.password || '')}
-                            className={cn(
-                              'px-3.5 py-2 rounded-xl text-xs font-bold flex items-center shadow-sm transition shrink-0 cursor-pointer',
-                              copiedPassword ? 'bg-green-600 text-white' : 'bg-amber-600 hover:bg-amber-700 text-white'
-                            )}
-                          >
-                            {copiedPassword ? <Check className="w-4 h-4 mr-1.5" /> : <Copy className="w-4 h-4 mr-1.5" />}
-                            {copiedPassword ? 'ተገልብጧል!' : 'ኮፒ አድርግ'}
-                          </button>
+                          {Boolean(selectedHotelCredentials.password || selectedHotelCredentials.initialPassword) && (
+                            <button
+                              onClick={() => handleCopyPassword(selectedHotelCredentials.password || selectedHotelCredentials.initialPassword || '')}
+                              className={cn(
+                                'px-3.5 py-2 rounded-xl text-xs font-bold flex items-center shadow-sm transition shrink-0 cursor-pointer',
+                                copiedPassword ? 'bg-green-600 text-white' : 'bg-amber-600 hover:bg-amber-700 text-white'
+                              )}
+                            >
+                              {copiedPassword ? <Check className="w-4 h-4 mr-1.5" /> : <Copy className="w-4 h-4 mr-1.5" />}
+                              {copiedPassword ? 'ተገልብጧል!' : 'ኮፒ አድርግ'}
+                            </button>
+                          )}
                         </div>
 
-                        {/* Quick Password Reset / Edit Section */}
+                        {/* Admin explicit password update & optional reset email */}
                         {!editingPasswordMode ? (
-                          <div className="pt-2 border-t border-amber-200/80 flex justify-end">
+                          <div className="pt-2 border-t border-amber-200/80 flex flex-wrap items-center justify-between gap-2">
+                            {!selectedHotelCredentials.isPreRegistered &&
+                            selectedHotelCredentials.email &&
+                            !String(selectedHotelCredentials.email).toLowerCase().endsWith('@bgpolice.et') ? (
+                              <button
+                                type="button"
+                                disabled={isSendingResetEmail}
+                                onClick={() => handleSendPasswordResetLink(selectedHotelCredentials)}
+                                className="px-2.5 py-1 bg-white hover:bg-amber-100 text-amber-900 border border-amber-300 rounded-lg text-[11px] font-bold flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
+                              >
+                                {isSendingResetEmail ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                ) : (
+                                  <Mail className="w-3.5 h-3.5" />
+                                )}
+                                የማስተካከያ ሊንክ ላክ
+                              </button>
+                            ) : (
+                              <span />
+                            )}
                             <button
+                              type="button"
                               onClick={() => {
                                 setEditingPasswordMode(true);
                                 setNewPasswordInput(selectedHotelCredentials.password || selectedHotelCredentials.initialPassword || '');
+                                setOldPasswordInput('');
+                                setNeedsOldPasswordPrompt(false);
                               }}
                               className="text-xs text-amber-800 hover:text-amber-950 font-bold flex items-center hover:underline cursor-pointer"
                             >
                               <Edit2 className="w-3.5 h-3.5 mr-1" />
-                              የይለፍ ቃል ቀይር / Reset Password
+                              የይለፍ ቃል ቀይር / Edit Password
                             </button>
                           </div>
                         ) : (
-                          <div className="pt-3 border-t border-amber-300 space-y-2 bg-white/80 p-3 rounded-xl">
+                          <div className="pt-3 border-t border-amber-300 space-y-2.5 bg-white/85 p-3 rounded-xl">
                             <label className="text-xs font-bold text-slate-700 block">አዲስ የይለፍ ቃል ያስገቡ (New Password):</label>
+                            {!selectedHotelCredentials.isPreRegistered && (
+                              <p className="text-[10px] text-emerald-800 font-semibold leading-snug">
+                                አዲሱ የይለፍ ቃል በቀጥታ በመግቢያው (Firebase Auth) ላይ ስለሚቀየር ተጠቃሚው ወዲያውኑ መግባት ይችላል።
+                              </p>
+                            )}
+                            {needsOldPasswordPrompt && !selectedHotelCredentials.isPreRegistered && (
+                              <div className="space-y-1">
+                                <label className="text-[11px] font-bold text-rose-700 block">
+                                  የቀድሞው የይለፍ ቃል (ሆቴሉ ቀድሞ ይገባበት የነበረው):
+                                </label>
+                                <input
+                                  type="text"
+                                  value={oldPasswordInput}
+                                  onChange={(e) => setOldPasswordInput(e.target.value)}
+                                  placeholder="የቀድሞውን የይለፍ ቃል እዚህ ያስገቡ..."
+                                  className="w-full px-3 py-1.5 bg-rose-50/60 border border-rose-300 rounded-lg text-sm font-mono outline-none focus:ring-2 focus:ring-rose-500"
+                                />
+                              </div>
+                            )}
                             <div className="flex items-center space-x-2">
                               <input
                                 type="text"
@@ -15372,7 +16064,8 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                                 className="flex-1 px-3 py-1.5 bg-white border border-slate-300 rounded-lg text-sm font-mono outline-none focus:ring-2 focus:ring-amber-500"
                               />
                               <button
-                                onClick={() => handleUpdateUserPassword(selectedHotelCredentials, newPasswordInput)}
+                                type="button"
+                                onClick={() => handleUpdateUserPassword(selectedHotelCredentials, newPasswordInput, oldPasswordInput)}
                                 disabled={isUpdatingPassword}
                                 className="px-3 py-1.5 bg-amber-700 hover:bg-amber-800 text-white rounded-lg text-xs font-bold flex items-center shadow-sm disabled:opacity-50 cursor-pointer"
                               >
@@ -15380,15 +16073,32 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                                 አስቀምጥ
                               </button>
                               <button
+                                type="button"
                                 onClick={() => {
                                   setEditingPasswordMode(false);
                                   setNewPasswordInput('');
+                                  setOldPasswordInput('');
+                                  setNeedsOldPasswordPrompt(false);
                                 }}
                                 className="px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-bold cursor-pointer"
                               >
                                 ሰርዝ
                               </button>
                             </div>
+                            {needsOldPasswordPrompt &&
+                              !selectedHotelCredentials.isPreRegistered &&
+                              selectedHotelCredentials.email &&
+                              !String(selectedHotelCredentials.email).toLowerCase().endsWith('@bgpolice.et') && (
+                                <button
+                                  type="button"
+                                  disabled={isSendingResetEmail}
+                                  onClick={() => handleSendPasswordResetLink(selectedHotelCredentials)}
+                                  className="w-full py-1.5 px-3 bg-white hover:bg-amber-50 text-amber-900 border border-amber-300 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                                >
+                                  {isSendingResetEmail ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Mail className="w-3.5 h-3.5" />}
+                                  የቀድሞውን ቃል ካላወቁ የማስተካከያ ሊንክ ወደ ኢሜሉ ላክ
+                                </button>
+                              )}
                           </div>
                         )}
                       </div>
@@ -15463,6 +16173,8 @@ ${u.username ? `🆔 ዩዘርኔም (Username): ${u.username}\n` : ''}📧 መ�
                       setSelectedHotelCredentials(null);
                       setEditingPasswordMode(false);
                       setNewPasswordInput('');
+                      setOldPasswordInput('');
+                      setNeedsOldPasswordPrompt(false);
                       setIsEditingHotelDetails(false);
                       setHotelEditFeedback(null);
                     })

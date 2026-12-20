@@ -147,13 +147,14 @@ service cloud.firestore {
     }
 
     function isValidDailyStats(data) {
-      let allowedFields = ['totalReports', 'lastDate', 'dailyCounts', 'scopeCounts', 'updatedAt', 'seededAt'];
+      let allowedFields = ['totalReports', 'lastDate', 'dailyCounts', 'scopeCounts', 'dayWindowVersion', 'updatedAt', 'seededAt'];
       return data.keys().hasAll(['totalReports']) &&
              data.keys().hasOnly(allowedFields) &&
              data.totalReports is int && data.totalReports >= 0 &&
              (!('lastDate' in data) || (data.lastDate is string && data.lastDate.size() == 10 && data.lastDate.matches('^\\d{4}-\\d{2}-\\d{2}$'))) &&
              (!('dailyCounts' in data) || (data.dailyCounts is map && data.dailyCounts.size() <= 1500)) &&
              (!('scopeCounts' in data) || (data.scopeCounts is map && data.scopeCounts.size() <= 5000)) &&
+             (!('dayWindowVersion' in data) || (data.dayWindowVersion is string && data.dayWindowVersion.size() <= 32)) &&
              (!('updatedAt' in data) || isValidDateString(data.updatedAt)) &&
              (!('seededAt' in data) || isValidDateString(data.seededAt));
     }
@@ -303,9 +304,7 @@ service cloud.firestore {
       allow create: if isValidId(reportId) && isAuthenticated() &&
                     request.resource.data.isReadByPolice == false &&
                     isValidReport(request.resource.data) && (
-                      (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-                       getUserData().get('role', '') == 'receptionist' &&
-                       request.resource.data.receptionistUid == request.auth.uid) ||
+                      request.resource.data.receptionistUid == request.auth.uid ||
                       isRegionalPolice() ||
                       (isPolice() && matchesPoliceScope(request.resource.data.hotelAddress))
                     );
@@ -358,14 +357,14 @@ service cloud.firestore {
       allow list: if isRegionalPolice();
       allow create: if isValidId(statId) && statId == 'daily' && isAuthenticated() &&
                     isValidDailyStats(request.resource.data) && (
-                      isRegionalPolice() ||
-                      request.resource.data.totalReports == 1
+                      request.resource.data.totalReports == 1 ||
+                      isRegionalPolice()
                     );
       allow update: if isValidId(statId) && statId == 'daily' && isAuthenticated() &&
                     isValidDailyStats(request.resource.data) && (
-                      isRegionalPolice() ||
                       (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['totalReports', 'lastDate', 'dailyCounts', 'scopeCounts', 'updatedAt']) &&
-                       request.resource.data.totalReports == resource.data.get('totalReports', 0) + 1)
+                       request.resource.data.totalReports == resource.data.get('totalReports', 0) + 1) ||
+                      isRegionalPolice()
                     );
       allow delete: if isValidId(statId) && isRegionalPolice();
     }

@@ -133,6 +133,18 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
         // Not a JSON error
       }
 
+      const safeErrorHint = (() => {
+        if (!this.state.error) return '';
+        const name = String(this.state.error.name || 'Error').replace(/[^\w\s-]/g, '').slice(0, 32);
+        const msg = String(this.state.error.message || '')
+          .replace(/https?:\/\/\S+/g, '[url]')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 110);
+        if (!msg || msg.startsWith('{')) return name;
+        return `${name}: ${msg}`;
+      })();
+
       return (
         <div className="flex flex-col items-center justify-center min-h-screen p-6 bg-slate-950 text-slate-100">
           <div className="w-full max-w-md rounded-2xl bg-slate-900 border border-amber-500/30 p-6 text-center shadow-2xl space-y-4">
@@ -142,6 +154,11 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
               </h2>
               <p className="text-sm text-slate-200 mb-1.5 leading-relaxed">{messageAm}</p>
               <p className="text-xs text-slate-400">{messageEn}</p>
+              {safeErrorHint && (
+                <p className="mt-3 px-3 py-1.5 rounded-lg bg-slate-950/70 border border-slate-800 text-[11px] font-mono text-amber-200/80 break-words">
+                  {safeErrorHint}
+                </p>
+              )}
             </div>
             <div className="flex flex-col sm:flex-row gap-2.5">
               {!isChunkErr && (
