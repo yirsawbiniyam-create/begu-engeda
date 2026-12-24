@@ -39,6 +39,7 @@ import {
   Globe,
   BookOpen,
   FolderClosed,
+  FolderOpen,
   Check,
   Key,
   Copy,
@@ -171,6 +172,14 @@ import {
   AnnouncementRecord,
   getAnnouncementRemainingInfo,
 } from './MessagingCenter';
+import { ComplianceHistoryFolder } from './ComplianceHistoryFolder';
+import {
+  loadCachedComplianceHistory,
+  resolveHotelDayCompliance,
+  syncComplianceHistoryFromFirestore,
+  type ComplianceHistoryStore,
+  type ComplianceSyncProgress,
+} from '../lib/complianceHistory';
 import {
   REGION_NAME,
   StructuredAddress,
@@ -704,7 +713,19 @@ export const Dashboard: React.FC = () => {
   const [isUpdatingOwnPw, setIsUpdatingOwnPw] = useState(false);
   const [ownPwFeedback, setOwnPwFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [showClearPasswordMap, setShowClearPasswordMap] = useState<Record<string, boolean>>({});
-  const [hotelViewMode, setHotelViewMode] = useState<'list' | 'folders'>('folders');
+  const [hotelViewMode, setHotelViewMode] = useState<'list' | 'folders' | 'compliance_history'>('folders');
+  const [complianceStore, setComplianceStore] = useState<ComplianceHistoryStore | null>(null);
+  const [complianceSyncProgress, setComplianceSyncProgress] = useState<ComplianceSyncProgress>({
+    isRunning: false,
+    mode: 'idle',
+    scannedInRun: 0,
+    totalScanned: 0,
+    daysCount: 0,
+    error: null,
+  });
+  const complianceSyncRunIdRef = React.useRef(0);
+  const complianceStoreRef = React.useRef<ComplianceHistoryStore | null>(null);
+  const complianceAutoSyncKeyRef = React.useRef<string>('');
   const [hotelSearchQuery, setHotelSearchQuery] = useState('');
   const [hotelDailyFilter, setHotelDailyFilter] = useState<'all' | 'not_reported' | 'reported'>('all');
   const [overviewComplianceTab, setOverviewComplianceTab] = useState<'not_reported' | 'reported'>('not_reported');
@@ -2198,7 +2219,6 @@ export const Dashboard: React.FC = () => {
         if (!parsed || Number.isNaN(parsed.getTime())) return;
         earliestMs = Math.min(earliestMs, parsed.getTime());
         const dKey = getEthiopiaDayKey(parsed);
-        if (dKey === todayKey) todayCount += 1;
         const existing = dayMap.get(dKey);
         if (existing) {
           existing.count += 1;
@@ -2217,10 +2237,49 @@ export const Dashboard: React.FC = () => {
         }
       });
 
+      // Merge verified zero-truncation complianceStore buckets (exempt from 50k read cap)
+      const hotelName = hotel.hotelName || hotel.fullName || '';
+      if (complianceStore?.days) {
+        if (complianceStore.earliestCreatedAt) {
+          const storeEarliestMs = new Date(complianceStore.earliestCreatedAt).getTime();
+          if (!Number.isNaN(storeEarliestMs)) {
+            earliestMs = Math.min(earliestMs, storeEarliestMs);
+          }
+        }
+        for (const [dKey, bucket] of Object.entries(complianceStore.days)) {
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(dKey) || dKey > todayKey) continue;
+          const resolved = resolveHotelDayCompliance(bucket, uid, hotelName);
+          if (resolved.count <= 0) continue;
+          const dMs = parseEthiopiaDayKeyToNoonUtc(dKey);
+          if (!Number.isNaN(dMs)) {
+            earliestMs = Math.min(earliestMs, dMs);
+          }
+          const existing = dayMap.get(dKey);
+          if (existing) {
+            existing.count = Math.max(existing.count, resolved.count);
+            if (!existing.lastSubmittedTime && resolved.lastSubmittedTime) {
+              existing.lastSubmittedTime = resolved.lastSubmittedTime;
+            }
+          } else {
+            dayMap.set(dKey, {
+              dateKey: dKey,
+              displayDate: formatEthiopiaDayKeyDate(dKey),
+              relativeLabel: getEthiopiaDayKeyWeekday(dKey),
+              count: resolved.count,
+              wantedCount: 0,
+              reports: [],
+              lastSubmittedTime: resolved.lastSubmittedTime,
+            });
+          }
+        }
+      }
+
+      todayCount = dayMap.get(todayKey)?.count || 0;
+
       const startCandidate = Number.isFinite(earliestMs)
         ? new Date(earliestMs)
         : shiftEthiopiaDays(todayDate, -6);
-      const calendarDays = enumerateCalendarDaysDescending(startCandidate, todayDate, 365);
+      const calendarDays = enumerateCalendarDaysDescending(startCandidate, todayDate, 3650);
 
       const dailyLog = calendarDays.map((calDay) => {
         const existing = dayMap.get(calDay.dateKey);
@@ -2248,12 +2307,16 @@ export const Dashboard: React.FC = () => {
       const hasReportedOnSelectedDate = selectedDateCount > 0;
       const wasRegisteredBySelectedDate =
         !createdDayKey || createdDayKey <= selectedDateKey || hasReportedOnSelectedDate;
+      const verifiedTotalCount = Math.max(
+        hotelReports.length,
+        reportedDays.reduce((sum, d) => sum + d.count, 0)
+      );
 
       return {
         hotel,
         uid,
         hotelReports,
-        totalCount: hotelReports.length,
+        totalCount: verifiedTotalCount,
         todayCount,
         hasReportedToday: todayCount > 0,
         selectedDateCount,
@@ -2296,7 +2359,7 @@ export const Dashboard: React.FC = () => {
       yesterdayKey,
       selectedDateKey,
     };
-  }, [scopedRegisteredHotels, reports, currentDayKey, selectedComplianceDate, matchesComplianceArea]);
+  }, [scopedRegisteredHotels, reports, currentDayKey, selectedComplianceDate, matchesComplianceArea, complianceStore]);
 
   const guestPresenceSummary = React.useMemo(() => {
     const presentReports: any[] = [];
@@ -4953,31 +5016,42 @@ export const Dashboard: React.FC = () => {
         }
       }
 
-      if (!canRunOptionalReadSync(profile.role)) {
-        return;
-      }
+      // Compliance day checks are EXEMPT from the 50,000 daily read cap and fetch ALL reports for the day (no 200-doc truncation).
       complianceDayFetchInFlightRef.current.add(targetDayKey);
       setIsLoadingComplianceDate(true);
       try {
         const { startIso, endIso } = getEthiopiaDayUtcRange(targetDayKey);
-        const snap = await getDocs(
-          query(
-            collection(db, 'reports'),
-            where('createdAt', '>=', startIso),
-            where('createdAt', '<=', endIso),
-            orderBy('createdAt', 'desc'),
-            limit(200)
-          )
-        );
-        recordUniqueDocumentReads(
-          snap.docs.map((d) => `report::${d.id}`),
-          profile.role
-        );
+        const allDayDocs: QueryDocumentSnapshot<DocumentData>[] = [];
+        let dayCursor: QueryDocumentSnapshot<DocumentData> | null = null;
+        const COMPLIANCE_DAY_BATCH = 500;
+        while (!cancelled) {
+          const dayQuery: Query<DocumentData> = dayCursor
+            ? query(
+                collection(db, 'reports'),
+                where('createdAt', '>=', startIso),
+                where('createdAt', '<=', endIso),
+                orderBy('createdAt', 'desc'),
+                startAfter(dayCursor),
+                limit(COMPLIANCE_DAY_BATCH)
+              )
+            : query(
+                collection(db, 'reports'),
+                where('createdAt', '>=', startIso),
+                where('createdAt', '<=', endIso),
+                orderBy('createdAt', 'desc'),
+                limit(COMPLIANCE_DAY_BATCH)
+              );
+          const snap = await getDocs(dayQuery);
+          if (cancelled || snap.empty) break;
+          allDayDocs.push(...snap.docs);
+          dayCursor = snap.docs[snap.docs.length - 1];
+          if (snap.docs.length < COMPLIANCE_DAY_BATCH) break;
+        }
         if (cancelled) return;
 
         const photoBatch: { id: string; idCardUrl: string }[] = [];
         const lightDocs: any[] = [];
-        snap.docs.forEach((d) => {
+        allDayDocs.forEach((d) => {
           const raw = { id: d.id, ...d.data() };
           const { lightReport, extractedPhoto } = stripReportForListCache(raw);
           lightDocs.push(lightReport);
@@ -5042,6 +5116,82 @@ export const Dashboard: React.FC = () => {
     dailyStatsDoc.dailyCounts,
     handleReadErrorSafely,
   ]);
+
+  // Keep complianceStoreRef synchronized for incremental syncs
+  useEffect(() => {
+    complianceStoreRef.current = complianceStore;
+  }, [complianceStore]);
+
+  // Dedicated, zero-truncation Reported vs Not-Reported history sync (EXEMPT from 50,000 read cap)
+  const runComplianceHistorySync = React.useCallback(
+    async (forceFullRescan = false) => {
+      if (!user || !profile || profile.role === 'receptionist') return;
+      const scopeKey = buildReportScopeKey(user.uid, profile);
+      const runId = ++complianceSyncRunIdRef.current;
+
+      try {
+        let baseStore = complianceStoreRef.current;
+        if (!baseStore || baseStore.scopeKey !== scopeKey) {
+          const cached = await loadCachedComplianceHistory(scopeKey);
+          if (complianceSyncRunIdRef.current !== runId) return;
+          if (cached) {
+            baseStore = cached;
+            complianceStoreRef.current = cached;
+            setComplianceStore(cached);
+          }
+        }
+
+        await syncComplianceHistoryFromFirestore({
+          scopeKey,
+          role: profile.role,
+          jurisdiction: profile.policeJurisdiction || null,
+          existingStore: forceFullRescan ? null : baseStore,
+          forceFullRescan,
+          isCancelled: () => complianceSyncRunIdRef.current !== runId,
+          onProgress: (partialStore, progress) => {
+            if (complianceSyncRunIdRef.current !== runId) return;
+            complianceStoreRef.current = partialStore;
+            setComplianceStore(partialStore);
+            setComplianceSyncProgress(progress);
+          },
+        });
+      } catch (err: any) {
+        if (complianceSyncRunIdRef.current !== runId) return;
+        setComplianceSyncProgress((prev) => ({
+          ...prev,
+          isRunning: false,
+          error: String(err?.message || 'Compliance sync error'),
+        }));
+      }
+    },
+    [user, profile]
+  );
+
+  // Automatically hydrate cached compliance history & run background sync (all police roles)
+  useEffect(() => {
+    if (!user || !profile || profile.role === 'receptionist') return;
+    const scopeKey = buildReportScopeKey(user.uid, profile);
+    const syncKey = `${scopeKey}::${currentDayKey || ''}`;
+    if (complianceAutoSyncKeyRef.current === syncKey) return;
+    complianceAutoSyncKeyRef.current = syncKey;
+
+    let cancelled = false;
+    void (async () => {
+      const cached = await loadCachedComplianceHistory(scopeKey);
+      if (cancelled) return;
+      if (cached) {
+        complianceStoreRef.current = cached;
+        setComplianceStore(cached);
+      }
+      if (!cancelled) {
+        void runComplianceHistorySync(false);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [user, profile, currentDayKey, runComplianceHistorySync]);
 
   const handleSendDirectMessage = async (recipient: MessagingContact, body: string) => {
     if (!user || !profile || !myCommUid) {
@@ -6119,20 +6269,28 @@ export const Dashboard: React.FC = () => {
           const ms = new Date(h.createdAt).getTime();
           return Number.isNaN(ms) || ms <= dayEndMs;
         });
+        const complianceBucket = complianceStore?.days?.[calDay.dateKey];
+        const didHotelReport = (h: any) => {
+          const hUid = h.uid || h.id;
+          if (group?.hotelUids.has(hUid)) return true;
+          if (!complianceBucket) return false;
+          return resolveHotelDayCompliance(
+            complianceBucket,
+            hUid,
+            h.hotelName || h.fullName || ''
+          ).count > 0;
+        };
         expectedHotelsCount = expectedHotels.length;
-        reportedHotelsList = expectedHotels.filter((h) =>
-          group?.hotelUids.has(h.uid || h.id)
-        );
-        missedHotelsList = expectedHotels.filter(
-          (h) => !group?.hotelUids.has(h.uid || h.id)
-        );
-        if (hasComplianceAreaScope) {
-          hotelsCount = reportedHotelsList.length;
-          total = reportedHotelsList.reduce((sum, h) => {
+        reportedHotelsList = expectedHotels.filter(didHotelReport);
+        missedHotelsList = expectedHotels.filter((h) => !didHotelReport(h));
+        if (hasComplianceAreaScope || complianceBucket) {
+          hotelsCount = Math.max(hotelsCount, reportedHotelsList.length);
+          const scopedTotal = reportedHotelsList.reduce((sum, h) => {
             const comp = hotelCompliance.byUid.get(h.uid || h.id);
             const dayLog = comp?.dailyLog.find((d) => d.dateKey === calDay.dateKey);
             return sum + (dayLog?.count || 0);
           }, 0);
+          total = hasComplianceAreaScope ? scopedTotal : Math.max(total, scopedTotal);
         }
         reportedHotelNames = reportedHotelsList.map((h) => h.hotelName || h.fullName || 'Unnamed');
         missedHotelsCount = missedHotelsList.length;
@@ -10025,8 +10183,9 @@ export const Dashboard: React.FC = () => {
             </p>
           </div>
 
-          <div className="inline-flex items-center p-1 bg-slate-200/70 rounded-xl self-start md:self-auto">
+          <div className="inline-flex flex-wrap items-center p-1 bg-slate-200/70 rounded-xl self-start md:self-auto gap-0.5">
             <button
+              type="button"
               onClick={() => setHotelViewMode('folders')}
               className={cn(
                 'px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer',
@@ -10039,6 +10198,7 @@ export const Dashboard: React.FC = () => {
               በፎልደር / Folders
             </button>
             <button
+              type="button"
               onClick={() => setHotelViewMode('list')}
               className={cn(
                 'px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer',
@@ -10050,8 +10210,85 @@ export const Dashboard: React.FC = () => {
               <List className="w-3.5 h-3.5 text-amber-600" />
               በስም ሊስት (A–Z)
             </button>
+            <button
+              type="button"
+              onClick={() => setHotelViewMode('compliance_history')}
+              className={cn(
+                'px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition cursor-pointer',
+                hotelViewMode === 'compliance_history'
+                  ? 'bg-slate-900 text-amber-300 shadow-xs'
+                  : 'text-slate-700 hover:text-slate-900'
+              )}
+            >
+              <FolderOpen className="w-3.5 h-3.5 text-amber-500" />
+              የላኩና ያልላኩ ፎልደር
+            </button>
           </div>
         </div>
+
+        {/* Dedicated Zero-Truncation Compliance History Folder Banner */}
+        {hotelViewMode !== 'compliance_history' && (
+          <button
+            type="button"
+            onClick={() => setHotelViewMode('compliance_history')}
+            className="w-full text-left p-3.5 sm:p-4 rounded-2xl bg-gradient-to-r from-slate-900 via-slate-800 to-slate-900 border border-amber-500/35 hover:border-amber-400/70 text-white shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition cursor-pointer"
+          >
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-10 h-10 rounded-xl bg-amber-500/20 border border-amber-400/40 flex items-center justify-center shrink-0">
+                <FolderOpen className="w-5 h-5 text-amber-300" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-xs sm:text-sm font-black text-white flex flex-wrap items-center gap-2">
+                  የላኩና ያልላኩ ሙሉ ታሪክ ፎልደር / Full History Folder
+                  <span className="px-2 py-0.5 rounded-md bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 text-[10px] font-bold">
+                    ከ50,000 ገደብ ነፃ
+                  </span>
+                </p>
+                <p className="text-[11px] text-slate-300 mt-0.5">
+                  ከመጀመሪያው ቀን ጀምሮ እስከ ዛሬ ሪፖርት የላኩና ያልላኩ ሁሉንም ከነቀኑ (12:00–12:00) በአንድ ቦታ ያከማቻል
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-3 shrink-0">
+              {complianceStore && (
+                <div className="text-right text-[11px] tabular-nums">
+                  <div className="font-bold text-amber-300">
+                    {Object.keys(complianceStore.days || {}).length.toLocaleString()} ቀናት
+                  </div>
+                  <div className="text-slate-300">
+                    {(complianceStore.totalScannedReports || 0).toLocaleString()} ሪፖርቶች
+                  </div>
+                </div>
+              )}
+              <span className="px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-extrabold whitespace-nowrap">
+                ፎልደሩን ክፈት
+              </span>
+            </div>
+          </button>
+        )}
+
+        {hotelViewMode === 'compliance_history' ? (
+          <ComplianceHistoryFolder
+            registeredHotels={hotelCompliance.areaFilteredEntries.map((e) => e.hotel)}
+            todayKey={hotelCompliance.todayKey}
+            complianceStore={complianceStore}
+            syncProgress={complianceSyncProgress}
+            onSyncFullHistory={runComplianceHistorySync}
+            areaLabel={[
+              complianceAreaFilter.area,
+              complianceAreaFilter.wereda,
+              complianceAreaFilter.kebele,
+            ]
+              .filter(Boolean)
+              .join(' / ')}
+            onSelectHotel={(hotel, dateKey) => {
+              if (dateKey) setSelectedComplianceDate(dateKey);
+              setSelectedHotelFolder(hotel);
+              setHotelViewMode('folders');
+            }}
+          />
+        ) : (
+          <>
 
         {/* High-Visibility Alert for Non-Reporting Hotels on Selected Date */}
         {hotelCompliance.notReportedOnSelectedDate.length > 0 && (
@@ -10668,6 +10905,8 @@ export const Dashboard: React.FC = () => {
               </div>
             )}
           </div>
+        )}
+          </>
         )}
       </div>
     );
