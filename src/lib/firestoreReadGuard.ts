@@ -7,16 +7,16 @@ const MAX_PERSISTED_COUNTED_IDS = 12_000;
 const MAX_PERSISTED_STATS_INC_IDS = 2_000;
 
 export const SPARK_FREE_DAILY_READ_LIMIT = 50_000;
-export const SPARK_PROJECT_SAFETY_TARGET = 45_000;
+export const SPARK_PROJECT_SAFETY_TARGET = 40_000;
 
 export const SPARK_DAILY_SOFT_CAP_BY_ROLE: Record<string, number> = {
-  regional_police: 40_000,
-  zone_police: 20_000,
-  city_police: 20_000,
-  wereda_police: 15_000,
-  kebele_police: 10_000,
-  receptionist: 5_000,
-  default: 10_000,
+  regional_police: 4_000,
+  zone_police: 1_200,
+  city_police: 1_200,
+  wereda_police: 800,
+  kebele_police: 600,
+  receptionist: 120,
+  default: 600,
 };
 
 interface DailyReadCounterState {
@@ -356,7 +356,7 @@ export function getDailyReadBudgetStatus(role?: string): {
   const current = readDailyState();
   const softCap =
     (role && SPARK_DAILY_SOFT_CAP_BY_ROLE[role]) || SPARK_DAILY_SOFT_CAP_BY_ROLE.default;
-  const autoSyncCap = Math.floor(softCap * 0.75);
+  const autoSyncCap = Math.floor(softCap * 0.5);
   const readsToday = current.reads;
   const remainingReads = Math.max(0, softCap - readsToday);
   const isServerReadPaused = isServerReadQuotaPaused();

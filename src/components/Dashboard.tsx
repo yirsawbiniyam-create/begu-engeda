@@ -555,7 +555,7 @@ export const Dashboard: React.FC = () => {
   const { config, saveLogo } = useSystemConfig();
   const [activeTab, setActiveTab] = useState('overview');
   const REPORTS_PAGE_SIZE = 50;
-  const REPORTS_FETCH_LIMIT = 100;
+  const REPORTS_FETCH_LIMIT = 50;
   const [reports, setReports] = useState<any[]>([]);
   const reportPhotoMapRef = React.useRef<Map<string, string>>(new Map());
   const reportsMapRef = React.useRef<Map<string, any>>(new Map());
@@ -565,7 +565,7 @@ export const Dashboard: React.FC = () => {
     fullSyncAt: number;
   }>({ newestCreatedAt: '', lastStaySyncAt: '', fullSyncAt: 0 });
   const activeScopeKeyRef = React.useRef<string>('');
-  const [reportFeedMode, setReportFeedMode] = useState<'latest' | 'today' | 'all'>('latest');
+  const [reportFeedMode, setReportFeedMode] = useState<'latest' | 'today' | 'all'>('today');
   const [hasMoreReports, setHasMoreReports] = useState(false);
   const [isLoadingMoreReports, setIsLoadingMoreReports] = useState(false);
   const [isLoadingAllReports, setIsLoadingAllReports] = useState(false);
@@ -2724,13 +2724,13 @@ export const Dashboard: React.FC = () => {
     }
 
     let fullSyncCompleted = false;
-    const USERS_CACHE_TTL_MS = 30 * 60 * 1000;
-    const WANTED_CACHE_TTL_MS = 30 * 60 * 1000;
-    const CONTACTS_CACHE_TTL_MS = 60 * 60 * 1000;
-    const PRE_USERS_CACHE_TTL_MS = 30 * 60 * 1000;
-    const ANNOUNCEMENTS_CACHE_TTL_MS = 15 * 60 * 1000;
+    const USERS_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+    const WANTED_CACHE_TTL_MS = profile.role === 'receptionist' ? 12 * 60 * 60 * 1000 : 4 * 60 * 60 * 1000;
+    const CONTACTS_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+    const PRE_USERS_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+    const ANNOUNCEMENTS_CACHE_TTL_MS = 60 * 60 * 1000;
     const SCOPED_REPORTS_TTL_MS =
-      profile.role === 'receptionist' ? 30 * 60 * 1000 : 15 * 60 * 1000;
+      profile.role === 'receptionist' ? 4 * 60 * 60 * 1000 : 30 * 60 * 1000;
 
     // 0ms Instant IndexedDB Hydration (loads cached reports, users, & queued outbox immediately with 0 Firestore reads)
     const cacheHydrationPromise = Promise.all([
@@ -3057,7 +3057,7 @@ export const Dashboard: React.FC = () => {
       const fetchPaginatedByField = async (
         field: string,
         value: string,
-        maxPages = 100,
+        maxPages = 2,
         startAfterDocId?: string
       ): Promise<{ docs: any[]; hitPageLimit: boolean }> => {
         const docs: any[] = [];
@@ -3065,8 +3065,9 @@ export const Dashboard: React.FC = () => {
         let cursor: QueryDocumentSnapshot<DocumentData> | null = null;
         let hitPageLimit = false;
         let lastFetchedDocId = '';
-        for (let page = 0; page < maxPages; page += 1) {
-          if (page > 0 && !canRunOptionalReadSync(profile.role)) {
+        const safeMaxPages = Math.min(maxPages, 2);
+        for (let page = 0; page < safeMaxPages; page += 1) {
+          if (!canRunOptionalReadSync(profile.role)) {
             hitPageLimit = true;
             break;
           }
@@ -3109,7 +3110,7 @@ export const Dashboard: React.FC = () => {
             lastFetchedDocId = snap.docs[snap.docs.length - 1].id;
           }
           if (snap.docs.length < 400) break;
-          if (page === maxPages - 1) {
+          if (page === safeMaxPages - 1) {
             hitPageLimit = true;
           }
           cursor = snap.docs[snap.docs.length - 1];
@@ -3212,12 +3213,35 @@ export const Dashboard: React.FC = () => {
 
           if (profile.role === 'receptionist') {
             if (!user?.uid) return;
-            const cursorId = useIncrementalCursor
-              ? scopedTailCursorIdsRef.current[`receptionistUid::${user.uid}`]
-              : undefined;
-            const res = await fetchPaginatedByField('receptionistUid', user.uid, 100, cursorId);
-            rawData = res.docs;
-            hitPaginationCap = res.hitPageLimit;
+            // Receptionists focus on Today's Report Only — never dump full historical archives on login.
+            const hasFreshReceptionistCache =
+              Boolean(cachedReportsSnap?.reports?.length) &&
+              isTimestampFresh(cachedReportsSnap?.fullSyncAt, 2 * 60 * 60 * 1000);
+            if (trigger !== 'manual' && hasFreshReceptionistCache) {
+              return;
+            }
+            if (!canRunOptionalReadSync(profile.role)) {
+              return;
+            }
+            const receptionistSnap = await getDocs(
+              query(
+                collection(db, 'reports'),
+                where('receptionistUid', '==', user.uid),
+                orderBy(documentId(), 'desc'),
+                limit(25)
+              )
+            );
+            if (isEffectCancelled) return;
+            recordUniqueDocumentReads(
+              receptionistSnap.docs.map((d) => `report::${d.id}`),
+              profile.role
+            );
+            rawData = receptionistSnap.docs.map((d) => ({
+              id: d.id,
+              _hasPendingWrites: false,
+              ...d.data(),
+            }));
+            hitPaginationCap = true;
             totalCountVerifiedUidRef.current = user.uid;
           } else if (profile.role === 'kebele_police') {
             const knownHotels = await Promise.race([
@@ -3539,10 +3563,11 @@ export const Dashboard: React.FC = () => {
         setWantedPersons(cached.items);
       }
       if (cached && isTimestampFresh(cached.updatedAt, WANTED_CACHE_TTL_MS)) return;
-      if (!canRunOptionalReadSync(profile.role)) return;
+      const wantedLimit = profile.role === 'receptionist' ? 20 : 80;
+      if (!canRunAutoSync(profile.role)) return;
       if (!claimQueryCooldown('wanted_persons_fetch', 60_000)) return;
       try {
-        const snap = await getDocs(query(collection(db, 'wanted_persons'), limit(150)));
+        const snap = await getDocs(query(collection(db, 'wanted_persons'), limit(wantedLimit)));
         if (isEffectCancelled) return;
         recordFirestoreReads(snap.size, profile.role);
         const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
@@ -3561,10 +3586,11 @@ export const Dashboard: React.FC = () => {
         setPoliceContacts(cached.items);
       }
       if (cached && isTimestampFresh(cached.updatedAt, CONTACTS_CACHE_TTL_MS)) return;
-      if (!canRunOptionalReadSync(profile.role)) return;
+      if (!canRunAutoSync(profile.role)) return;
       if (!claimQueryCooldown('police_contacts_fetch', 60_000)) return;
       try {
-        const snap = await getDocs(query(collection(db, 'police_contacts'), limit(150)));
+        const contactsLimit = profile.role === 'receptionist' ? 25 : 60;
+        const snap = await getDocs(query(collection(db, 'police_contacts'), limit(contactsLimit)));
         if (isEffectCancelled) return;
         recordFirestoreReads(snap.size, profile.role);
         const contacts = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
@@ -3614,13 +3640,50 @@ export const Dashboard: React.FC = () => {
       setBannerAnnouncementDismissed(false);
     }
 
-    // Scoped Direct Messages listener (only matches messages for this user's UID)
+    // Scoped Direct Messages: skip permanent onSnapshot for receptionists to protect 50k read quota
     let unsubDirectMessages = () => {};
-    if (activeCommUid) {
+    if (activeCommUid && profile.role === 'receptionist') {
+      void (async () => {
+        const dmCacheKey = `direct_messages::${activeCommUid}`;
+        const cached = await getCachedCollectionSnapshot<DirectMessageRecord>(dmCacheKey);
+        if (isEffectCancelled) return;
+        if (cached?.items?.length) {
+          setDirectMessages(cached.items);
+        }
+        if (cached && isTimestampFresh(cached.updatedAt, 60 * 60 * 1000)) return;
+        if (!canRunAutoSync(profile.role)) return;
+        try {
+          const dmSnap = await getDocs(
+            query(
+              collection(db, 'direct_messages'),
+              where('participants', 'array-contains', activeCommUid),
+              limit(15)
+            )
+          );
+          if (isEffectCancelled) return;
+          recordFirestoreReads(dmSnap.size, profile.role);
+          const list: DirectMessageRecord[] = dmSnap.docs
+            .map((d) => ({
+              id: d.id,
+              _hasPendingWrites: false,
+              ...(d.data() as any),
+            }))
+            .sort((a, b) => {
+              const ta = new Date(a.createdAt || 0).getTime();
+              const tb = new Date(b.createdAt || 0).getTime();
+              return (Number.isNaN(ta) ? 0 : ta) - (Number.isNaN(tb) ? 0 : tb);
+            });
+          setDirectMessages(list);
+          void saveCachedCollectionSnapshot(dmCacheKey, list);
+        } catch {
+          // Non-fatal for receptionists
+        }
+      })();
+    } else if (activeCommUid) {
       const dmQuery = query(
         collection(db, 'direct_messages'),
         where('participants', 'array-contains', activeCommUid),
-        limit(60)
+        limit(20)
       );
       let isFirstDmServerSnap = true;
       unsubDirectMessages = onSnapshot(
@@ -3759,9 +3822,10 @@ export const Dashboard: React.FC = () => {
           mergedList = snap.docs.map((d) => ({ id: d.id, ...(d.data() as any) }));
         } else {
           const roleAudience = profile.role === 'receptionist' ? 'hotels' : 'police';
+          const annLimit = profile.role === 'receptionist' ? 10 : 20;
           const [allSnap, roleSnap] = await Promise.all([
-            getDocs(query(collection(db, 'announcements'), where('targetAudience', '==', 'all'), limit(20))),
-            getDocs(query(collection(db, 'announcements'), where('targetAudience', '==', roleAudience), limit(20))),
+            getDocs(query(collection(db, 'announcements'), where('targetAudience', '==', 'all'), limit(annLimit))),
+            getDocs(query(collection(db, 'announcements'), where('targetAudience', '==', roleAudience), limit(annLimit))),
           ]);
           if (isEffectCancelled) return;
           recordFirestoreReads(allSnap.size + roleSnap.size, profile.role);
@@ -3870,7 +3934,7 @@ export const Dashboard: React.FC = () => {
               if (
                 profile.role === 'regional_police' &&
                 totalCountVerifiedUidRef.current !== (user?.uid || 'regional') &&
-                canRunOptionalReadSync(profile.role)
+                canRunAutoSync(profile.role)
               ) {
                 totalCountVerifiedUidRef.current = user?.uid || 'regional';
                 void (async () => {
@@ -4029,6 +4093,7 @@ export const Dashboard: React.FC = () => {
 
   const syncStatsDailyFromCounts = React.useCallback(async () => {
     if (profile?.role !== 'regional_police') return;
+    if (!canRunOptionalReadSync(profile.role)) return;
     setIsSyncingStatsCounter(true);
     try {
       const todayKey = currentDayKey || getEthiopiaDayKey(getAccurateNow());
@@ -4463,7 +4528,7 @@ export const Dashboard: React.FC = () => {
               where('createdAt', '>=', startIso),
               where('createdAt', '<=', endIso),
               orderBy('createdAt', 'desc'),
-              limit(250)
+              limit(120)
             )
           );
           recordUniqueDocumentReads(
@@ -5016,38 +5081,29 @@ export const Dashboard: React.FC = () => {
         }
       }
 
-      // Compliance day checks are EXEMPT from the 50,000 daily read cap and fetch ALL reports for the day (no 200-doc truncation).
+      // Guard daily compliance reads under the shared 50,000 Spark daily read limit
+      if (!canRunOptionalReadSync(profile.role)) {
+        return;
+      }
       complianceDayFetchInFlightRef.current.add(targetDayKey);
       setIsLoadingComplianceDate(true);
       try {
         const { startIso, endIso } = getEthiopiaDayUtcRange(targetDayKey);
-        const allDayDocs: QueryDocumentSnapshot<DocumentData>[] = [];
-        let dayCursor: QueryDocumentSnapshot<DocumentData> | null = null;
-        const COMPLIANCE_DAY_BATCH = 500;
-        while (!cancelled) {
-          const dayQuery: Query<DocumentData> = dayCursor
-            ? query(
-                collection(db, 'reports'),
-                where('createdAt', '>=', startIso),
-                where('createdAt', '<=', endIso),
-                orderBy('createdAt', 'desc'),
-                startAfter(dayCursor),
-                limit(COMPLIANCE_DAY_BATCH)
-              )
-            : query(
-                collection(db, 'reports'),
-                where('createdAt', '>=', startIso),
-                where('createdAt', '<=', endIso),
-                orderBy('createdAt', 'desc'),
-                limit(COMPLIANCE_DAY_BATCH)
-              );
-          const snap = await getDocs(dayQuery);
-          if (cancelled || snap.empty) break;
-          allDayDocs.push(...snap.docs);
-          dayCursor = snap.docs[snap.docs.length - 1];
-          if (snap.docs.length < COMPLIANCE_DAY_BATCH) break;
-        }
+        const snap = await getDocs(
+          query(
+            collection(db, 'reports'),
+            where('createdAt', '>=', startIso),
+            where('createdAt', '<=', endIso),
+            orderBy('createdAt', 'desc'),
+            limit(150)
+          )
+        );
         if (cancelled) return;
+        recordUniqueDocumentReads(
+          snap.docs.map((d) => `report::${d.id}`),
+          profile.role
+        );
+        const allDayDocs = snap.docs;
 
         const photoBatch: { id: string; idCardUrl: string }[] = [];
         const lightDocs: any[] = [];
@@ -5122,10 +5178,18 @@ export const Dashboard: React.FC = () => {
     complianceStoreRef.current = complianceStore;
   }, [complianceStore]);
 
-  // Dedicated, zero-truncation Reported vs Not-Reported history sync (EXEMPT from 50,000 read cap)
+  // Quota-protected Compliance History sync (manual trigger only — never auto-scans full archive on mount)
   const runComplianceHistorySync = React.useCallback(
     async (forceFullRescan = false) => {
       if (!user || !profile || profile.role === 'receptionist') return;
+      if (!canRunOptionalReadSync(profile.role)) {
+        setComplianceSyncProgress((prev) => ({
+          ...prev,
+          isRunning: false,
+          error: 'የዕለቱን የ50,000 ሪድ ገደብ ለመጠበቅ ተጨማሪ ንባብ ለጊዜው ታግዷል። የተቀመጡት መረጃዎች ብቻ ይታያሉ!',
+        }));
+        return;
+      }
       const scopeKey = buildReportScopeKey(user.uid, profile);
       const runId = ++complianceSyncRunIdRef.current;
 
@@ -5141,12 +5205,28 @@ export const Dashboard: React.FC = () => {
           }
         }
 
+        const budgetRemaining = Math.max(
+          0,
+          Math.min(1_000, getDailyReadBudgetStatus(profile.role).remainingReads)
+        );
+        if (budgetRemaining <= 0) {
+          setComplianceSyncProgress((prev) => ({
+            ...prev,
+            isRunning: false,
+            error: 'የዕለቱ የሪድ ገደብ ላይ ተደርሷል። ነገ እንደገና ይሞክሩ!',
+          }));
+          return;
+        }
+
         await syncComplianceHistoryFromFirestore({
           scopeKey,
           role: profile.role,
           jurisdiction: profile.policeJurisdiction || null,
           existingStore: forceFullRescan ? null : baseStore,
           forceFullRescan,
+          maxDocsPerRun: budgetRemaining,
+          shouldContinue: () => canRunOptionalReadSync(profile.role),
+          onDocsRead: (docIds) => recordUniqueDocumentReads(docIds, profile.role),
           isCancelled: () => complianceSyncRunIdRef.current !== runId,
           onProgress: (partialStore, progress) => {
             if (complianceSyncRunIdRef.current !== runId) return;
@@ -5167,7 +5247,7 @@ export const Dashboard: React.FC = () => {
     [user, profile]
   );
 
-  // Automatically hydrate cached compliance history & run background sync (all police roles)
+  // Hydrate cached compliance history from local IndexedDB ONLY (0 Firestore reads on mount)
   useEffect(() => {
     if (!user || !profile || profile.role === 'receptionist') return;
     const scopeKey = buildReportScopeKey(user.uid, profile);
@@ -5183,15 +5263,12 @@ export const Dashboard: React.FC = () => {
         complianceStoreRef.current = cached;
         setComplianceStore(cached);
       }
-      if (!cancelled) {
-        void runComplianceHistorySync(false);
-      }
     })();
 
     return () => {
       cancelled = true;
     };
-  }, [user, profile, currentDayKey, runComplianceHistorySync]);
+  }, [user, profile, currentDayKey]);
 
   const handleSendDirectMessage = async (recipient: MessagingContact, body: string) => {
     if (!user || !profile || !myCommUid) {
@@ -10240,12 +10317,12 @@ export const Dashboard: React.FC = () => {
               <div className="min-w-0">
                 <p className="text-xs sm:text-sm font-black text-white flex flex-wrap items-center gap-2">
                   የላኩና ያልላኩ ሙሉ ታሪክ ፎልደር / Full History Folder
-                  <span className="px-2 py-0.5 rounded-md bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 text-[10px] font-bold">
-                    ከ50,000 ገደብ ነፃ
+                  <span className="px-2 py-0.5 rounded-md bg-amber-500/20 border border-amber-400/40 text-amber-300 text-[10px] font-bold">
+                    የ50,000 ገደብ መከላከያ
                   </span>
                 </p>
                 <p className="text-[11px] text-slate-300 mt-0.5">
-                  ከመጀመሪያው ቀን ጀምሮ እስከ ዛሬ ሪፖርት የላኩና ያልላኩ ሁሉንም ከነቀኑ (12:00–12:00) በአንድ ቦታ ያከማቻል
+                  የተቀመጡትን ታሪኮች በአንድ ቦታ ያሳያል፤ ዕለታዊ የ50,000 ሪድ ገደብ እንዳያልፍ በራሱ ጊዜ አይጭንም
                 </p>
               </div>
             </div>
@@ -11098,8 +11175,8 @@ export const Dashboard: React.FC = () => {
     const filteredReports = reports
       .filter((report) => {
         if (
-          profile?.role === 'regional_police' &&
-          reportFeedMode === 'today' &&
+          (profile?.role === 'receptionist' ||
+            (profile?.role === 'regional_police' && reportFeedMode === 'today')) &&
           !reportSearchQuery.trim() &&
           !arrivalDateRange.from &&
           !arrivalDateRange.to
@@ -11298,12 +11375,14 @@ export const Dashboard: React.FC = () => {
               )}
             </div>
             <p className="text-[11px] text-slate-500 font-normal">
-              {profile?.role === 'regional_police' && dailyStatsDoc.loaded
-                ? (() => {
-                    const budget = getDailyReadBudgetStatus(profile.role);
-                    return `የሚታዩ: ${filteredReports.length.toLocaleString()} · አጠቃላይ የተላኩ: ${displayTotalReportsCount.toLocaleString()} · የዛሬ: ${Number(dailyStatsDoc.dailyCounts?.[currentDayKey] || 0).toLocaleString()} · የዛሬ ሪድ: ${budget.readsToday.toLocaleString()} / ${SPARK_FREE_DAILY_READ_LIMIT.toLocaleString()}`;
-                  })()
-                : `በቀን ቅደም ተከተል የተደረደሩ ሪፖርቶች · የሚታዩ: ${filteredReports.length.toLocaleString()} · አጠቃላይ የተላኩ: ${displayTotalReportsCount.toLocaleString()}`}
+              {profile?.role === 'receptionist'
+                ? `የዛሬ ሪፖርት ብቻ (${reportsTodayKey}) · የሚታዩ: ${filteredReports.length.toLocaleString()} · ቀጥታ ወደ ሲስተሙ ይገባል`
+                : profile?.role === 'regional_police' && dailyStatsDoc.loaded
+                  ? (() => {
+                      const budget = getDailyReadBudgetStatus(profile.role);
+                      return `የሚታዩ: ${filteredReports.length.toLocaleString()} · አጠቃላይ የተላኩ: ${displayTotalReportsCount.toLocaleString()} · የዛሬ: ${Number(dailyStatsDoc.dailyCounts?.[currentDayKey] || 0).toLocaleString()} · የዛሬ ሪድ: ${budget.readsToday.toLocaleString()} / ${SPARK_FREE_DAILY_READ_LIMIT.toLocaleString()}`;
+                    })()
+                  : `በቀን ቅደም ተከተል የተደረደሩ ሪፖርቶች · የሚታዩ: ${filteredReports.length.toLocaleString()} · አጠቃላይ የተላኩ: ${displayTotalReportsCount.toLocaleString()}`}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 no-print">

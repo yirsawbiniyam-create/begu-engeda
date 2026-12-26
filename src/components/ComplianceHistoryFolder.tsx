@@ -431,13 +431,13 @@ export const ComplianceHistoryFolder: React.FC<ComplianceHistoryFolderProps> = (
                 <h4 className="text-base sm:text-lg font-black tracking-tight">
                   የላኩና ያልላኩ ሙሉ ታሪክ ፎልደር / Full Compliance History
                 </h4>
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500/20 border border-emerald-400/40 text-emerald-200 text-[10px] font-bold">
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/20 border border-amber-400/40 text-amber-200 text-[10px] font-bold">
                   <ShieldCheck className="w-3 h-3" />
-                  ከ50,000 ገደብ ነፃ
+                  የ50,000 ገደብ መከላከያ (በፈቃድ ብቻ)
                 </span>
               </div>
               <p className="text-xs text-slate-300 mt-1 leading-relaxed">
-                ከመጀመሪያው ቀን ({earliestDateLabel}) እስከ ዛሬ ({todayKey}) ድረስ ሁሉም ሪፖርት የላኩና ያልላኩ አልጋ ቤቶች በትክክለኛው መረጃ፣ ያለ ምንም መቆረጥ፣ ከነቀኑ እዚህ ይቀመጣሉ
+                ከመጀመሪያው ቀን ({earliestDateLabel}) እስከ ዛሬ ({todayKey}) ድረስ የተቀመጡትን ሪፖርት የላኩና ያልላኩ አልጋ ቤቶች ያሳያል፤ ዕለታዊ የ50,000 ሪድ ገደብ እንዳያልፍ በራሱ ጊዜ አይጭንም
                 {areaLabel ? ` · ${areaLabel}` : ''}።
               </p>
             </div>

@@ -207,11 +207,10 @@ export function resolveHotelDayCompliance(
 }
 
 /**
- * Syncs the dedicated, zero-truncation Reported vs Not-Reported Compliance History
- * directly from Firestore.
+ * Syncs the Reported vs Not-Reported Compliance History from Firestore.
  *
- * IMPORTANT: Intentionally EXEMPT from the 50,000 daily read cap and does NOT
- * increment the general read-budget counter so compliance accuracy is ALWAYS 100%.
+ * Respects daily Spark read limits via `shouldContinue`, `maxDocsPerRun`, and `onDocsRead`
+ * so compliance checks never exhaust the shared 50,000 daily read quota.
  */
 export async function syncComplianceHistoryFromFirestore(params: {
   scopeKey: string;
@@ -219,6 +218,9 @@ export async function syncComplianceHistoryFromFirestore(params: {
   jurisdiction?: StructuredAddress | null;
   existingStore: ComplianceHistoryStore | null;
   forceFullRescan?: boolean;
+  maxDocsPerRun?: number;
+  shouldContinue?: () => boolean;
+  onDocsRead?: (docIds: string[]) => void;
   isCancelled: () => boolean;
   onProgress: (partialStore: ComplianceHistoryStore, progress: ComplianceSyncProgress) => void;
 }): Promise<ComplianceHistoryStore> {
@@ -228,6 +230,9 @@ export async function syncComplianceHistoryFromFirestore(params: {
     jurisdiction,
     existingStore,
     forceFullRescan = false,
+    maxDocsPerRun = 1_000,
+    shouldContinue,
+    onDocsRead,
     isCancelled,
     onProgress,
   } = params;
@@ -238,6 +243,21 @@ export async function syncComplianceHistoryFromFirestore(params: {
     !forceFullRescan &&
     Boolean(existingStore?.complete) &&
     Boolean(existingStore?.lastSyncedCreatedAt);
+
+  let docsReadInRun = 0;
+  let hitReadCap = false;
+  const canKeepReading = () => {
+    if (isCancelled()) return false;
+    if (docsReadInRun >= maxDocsPerRun) {
+      hitReadCap = true;
+      return false;
+    }
+    if (shouldContinue && !shouldContinue()) {
+      hitReadCap = true;
+      return false;
+    }
+    return true;
+  };
 
   const mode: 'full' | 'delta' = canDeltaSync ? 'delta' : 'full';
   const workingDays: Record<string, ComplianceDayBucket> = canDeltaSync && existingStore
@@ -303,46 +323,50 @@ export async function syncComplianceHistoryFromFirestore(params: {
       let batches = 0;
       const deltaFloor = canDeltaSync ? existingStore!.lastSyncedCreatedAt : '';
 
-      while (!isCancelled()) {
+      while (canKeepReading()) {
+        const remaining = Math.max(1, maxDocsPerRun - docsReadInRun);
+        const batchLimit = Math.min(BATCH_SIZE, remaining);
         const q: Query<DocumentData> = cursor
           ? query(
               collection(db, 'reports'),
               orderBy('createdAt', 'asc'),
               startAfter(cursor),
-              limit(BATCH_SIZE)
+              limit(batchLimit)
             )
           : deltaFloor
             ? query(
                 collection(db, 'reports'),
                 where('createdAt', '>', deltaFloor),
                 orderBy('createdAt', 'asc'),
-                limit(BATCH_SIZE)
+                limit(batchLimit)
               )
             : query(
                 collection(db, 'reports'),
                 orderBy('createdAt', 'asc'),
-                limit(BATCH_SIZE)
+                limit(batchLimit)
               );
 
         const snap = await getDocs(q);
         if (isCancelled()) break;
         if (snap.empty) break;
 
+        docsReadInRun += snap.docs.length;
+        onDocsRead?.(snap.docs.map((d) => `report::${d.id}`));
         processDocs(snap.docs);
         cursor = snap.docs[snap.docs.length - 1];
         batches += 1;
 
-        if (batches % 2 === 0 || snap.docs.length < BATCH_SIZE) {
-          const partial = emitSnapshot(snap.docs.length === BATCH_SIZE, false);
+        if (batches % 2 === 0 || snap.docs.length < batchLimit) {
+          const partial = emitSnapshot(snap.docs.length === batchLimit && canKeepReading(), false);
           if (batches % 4 === 0) {
             void saveCachedComplianceHistory(scopeKey, partial);
           }
         }
 
-        if (snap.docs.length < BATCH_SIZE) break;
+        if (snap.docs.length < batchLimit) break;
       }
     } else if (jurisdiction) {
-      // Rules-compliant scoped scan with zero truncation & no composite index required
+      // Rules-compliant scoped scan with strict daily read cap & no composite index required
       const querySpecs: Array<{ field: string; value: string }> = [];
       const city = String(jurisdiction.city || '').trim();
       const zone = String(jurisdiction.zone || '').trim();
@@ -368,29 +392,33 @@ export async function syncComplianceHistoryFromFirestore(params: {
       for (const spec of querySpecs) {
         let cursor: QueryDocumentSnapshot<DocumentData> | null = null;
         let batches = 0;
-        while (!isCancelled()) {
+        while (canKeepReading()) {
+          const remaining = Math.max(1, maxDocsPerRun - docsReadInRun);
+          const batchLimit = Math.min(BATCH_SIZE, remaining);
           const q: Query<DocumentData> = cursor
             ? query(
                 collection(db, 'reports'),
                 where(spec.field, '==', spec.value),
                 startAfter(cursor),
-                limit(BATCH_SIZE)
+                limit(batchLimit)
               )
             : query(
                 collection(db, 'reports'),
                 where(spec.field, '==', spec.value),
-                limit(BATCH_SIZE)
+                limit(batchLimit)
               );
           const snap = await getDocs(q);
           if (isCancelled()) break;
           if (snap.empty) break;
+          docsReadInRun += snap.docs.length;
+          onDocsRead?.(snap.docs.map((d) => `report::${d.id}`));
           processDocs(snap.docs);
           cursor = snap.docs[snap.docs.length - 1];
           batches += 1;
-          if (batches % 2 === 0 || snap.docs.length < BATCH_SIZE) {
-            emitSnapshot(true, false);
+          if (batches % 2 === 0 || snap.docs.length < batchLimit) {
+            emitSnapshot(canKeepReading(), false);
           }
-          if (snap.docs.length < BATCH_SIZE) break;
+          if (snap.docs.length < batchLimit) break;
         }
       }
     }
@@ -399,7 +427,13 @@ export async function syncComplianceHistoryFromFirestore(params: {
       return existingStore || createEmptyComplianceStore(scopeKey);
     }
 
-    const finalStore = emitSnapshot(false, true, null);
+    const finalStore = emitSnapshot(
+      false,
+      !hitReadCap,
+      hitReadCap
+        ? 'የዕለቱን የ50,000 ሪድ ገደብ ለመጠበቅ ተጨማሪ ንባብ ለጊዜው ተገድቧል። የተሰበሰቡት መረጃዎች ተቀምጠዋል!'
+        : null
+    );
     await saveCachedComplianceHistory(scopeKey, finalStore);
     return finalStore;
   } catch (err: any) {
