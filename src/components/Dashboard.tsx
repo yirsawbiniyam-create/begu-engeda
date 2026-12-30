@@ -548,6 +548,99 @@ const computeSafeTailCursorId = (lastDocId: string, prevCursorId?: string): stri
   return lastDocId;
 };
 
+const SAVED_DAILY_COUNTS_CACHE_KEY = 'begu_saved_daily_counts_v1';
+
+const normalizeSearchPhoneDigits = (val: unknown): string => {
+  const cleaned = String(val || '').replace(/[^\d+]/g, '');
+  if (cleaned.startsWith('+251')) return `0${cleaned.slice(4)}`;
+  if (cleaned.startsWith('251') && cleaned.length >= 11) return `0${cleaned.slice(3)}`;
+  return cleaned.replace(/\+/g, '');
+};
+
+const buildReportSearchVariants = (rawQuery: string) => {
+  const trimmed = rawQuery.trim();
+  const compact = trimmed.replace(/[\s\-()]+/g, '');
+  const phoneDigitsOnly = compact.replace(/^\+/, '');
+
+  const phoneSet = new Set<string>();
+  if (/^\+?\d{5,15}$/.test(compact)) {
+    phoneSet.add(compact);
+    if (trimmed !== compact) phoneSet.add(trimmed);
+    if (/^0[79]\d{4,9}$/.test(phoneDigitsOnly)) {
+      phoneSet.add(`+251${phoneDigitsOnly.slice(1)}`);
+      phoneSet.add(`251${phoneDigitsOnly.slice(1)}`);
+    } else if (/^251[79]\d{4,9}$/.test(phoneDigitsOnly)) {
+      phoneSet.add(`0${phoneDigitsOnly.slice(3)}`);
+      phoneSet.add(`+${phoneDigitsOnly}`);
+    } else if (/^[79]\d{5,8}$/.test(phoneDigitsOnly)) {
+      phoneSet.add(`0${phoneDigitsOnly}`);
+      phoneSet.add(`+251${phoneDigitsOnly}`);
+    }
+  }
+
+  const idSet = new Set<string>();
+  if (trimmed.length >= 2) {
+    idSet.add(trimmed);
+    if (compact && compact !== trimmed) idSet.add(compact);
+    const upper = trimmed.toUpperCase();
+    const lower = trimmed.toLowerCase();
+    if (upper !== trimmed) idSet.add(upper);
+    if (lower !== trimmed) idSet.add(lower);
+  }
+
+  const namePrefixSet = new Set<string>();
+  if (trimmed.length >= 2 && !/^\+?\d{6,}$/.test(compact)) {
+    namePrefixSet.add(trimmed);
+    const hasLatin = /[a-zA-Z]/.test(trimmed);
+    if (hasLatin) {
+      const titleCase = trimmed
+        .split(/\s+/)
+        .map((w) => (w ? w[0].toUpperCase() + w.slice(1).toLowerCase() : ''))
+        .join(' ');
+      namePrefixSet.add(titleCase);
+      namePrefixSet.add(trimmed.toLowerCase());
+      namePrefixSet.add(trimmed.toUpperCase());
+    }
+  }
+
+  return {
+    phoneVariants: Array.from(phoneSet).slice(0, 4),
+    idVariants: Array.from(idSet).slice(0, 3),
+    namePrefixes: Array.from(namePrefixSet).slice(0, 4),
+  };
+};
+
+const reportMatchesSearchText = (report: any, rawQuery: string, addressSummary = ''): boolean => {
+  const qLower = rawQuery.toLowerCase().trim();
+  if (!qLower) return true;
+  const haystack = [
+    report?.guestName,
+    report?.idNumber,
+    report?.phoneNumber,
+    report?.hotelName,
+    report?.roomNumber,
+    report?.origin,
+    report?.id,
+    addressSummary,
+  ]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase();
+  if (haystack.includes(qLower)) return true;
+
+  // Phone-format-agnostic fallback (e.g. "0911223344" matches "+251 911-223-344")
+  const qDigits = normalizeSearchPhoneDigits(rawQuery);
+  if (qDigits.length >= 5 && /^\d+$/.test(qDigits)) {
+    const rDigits = normalizeSearchPhoneDigits(report?.phoneNumber);
+    if (rDigits && rDigits.includes(qDigits)) return true;
+    const rawIdCompact = String(report?.idNumber || '').replace(/[\s\-()]+/g, '').toLowerCase();
+    if (rawIdCompact && rawIdCompact.includes(rawQuery.replace(/[\s\-()]+/g, '').toLowerCase())) {
+      return true;
+    }
+  }
+  return false;
+};
+
 // --- Main Dashboard ---
 
 export const Dashboard: React.FC = () => {
@@ -601,7 +694,33 @@ export const Dashboard: React.FC = () => {
     dailyCounts: Record<string, number>;
     lastDate: string;
     loaded: boolean;
-  }>({ totalReports: 0, dailyCounts: {}, lastDate: '', loaded: false });
+  }>(() => {
+    if (typeof window !== 'undefined') {
+      try {
+        const raw = window.localStorage.getItem(SAVED_DAILY_COUNTS_CACHE_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === 'object' && parsed.dailyCounts) {
+            return {
+              totalReports: Number(parsed.totalReports || 0),
+              dailyCounts: parsed.dailyCounts,
+              lastDate: String(parsed.lastDate || ''),
+              loaded: Object.keys(parsed.dailyCounts).length > 0,
+            };
+          }
+        }
+      } catch {
+        // Ignore cache read error
+      }
+    }
+    return { totalReports: 0, dailyCounts: {}, lastDate: '', loaded: false };
+  });
+  const [dailyCountsBackfillProgress, setDailyCountsBackfillProgress] = useState<{
+    running: boolean;
+    done: number;
+    total: number;
+    error: string | null;
+  }>({ running: false, done: 0, total: 0, error: null });
   const [exactTotalCount, setExactTotalCount] = useState<number | null>(null);
   const exactTotalCountRef = React.useRef<number | null>(null);
   const contiguousTailCreatedAtRef = React.useRef<string>('');
@@ -3873,13 +3992,29 @@ export const Dashboard: React.FC = () => {
               currentScopeStatCountRef.current = nextScopeCount;
             }
 
+            const nextDailyCounts =
+              data.dailyCounts && typeof data.dailyCounts === 'object' ? data.dailyCounts : {};
+            const nextLastDate = String(data.lastDate || '');
             setDailyStatsDoc({
               totalReports: nextTotal,
-              dailyCounts:
-                data.dailyCounts && typeof data.dailyCounts === 'object' ? data.dailyCounts : {},
-              lastDate: String(data.lastDate || ''),
+              dailyCounts: nextDailyCounts,
+              lastDate: nextLastDate,
               loaded: true,
             });
+            if (typeof window !== 'undefined') {
+              try {
+                window.localStorage.setItem(
+                  SAVED_DAILY_COUNTS_CACHE_KEY,
+                  JSON.stringify({
+                    totalReports: nextTotal,
+                    dailyCounts: nextDailyCounts,
+                    lastDate: nextLastDate,
+                  })
+                );
+              } catch {
+                // Ignore storage quota errors
+              }
+            }
             if (!isFromCache) {
               if (
                 profile.role === 'regional_police' &&
@@ -4133,6 +4268,159 @@ export const Dashboard: React.FC = () => {
       setIsSyncingStatsCounter(false);
     }
   }, [profile?.role, currentDayKey]);
+
+  // Low-read exact aggregation backfill for EVERY day from Day 1 to Today (uses getCountFromServer = 1 read per 1,000 docs)
+  const saveAllDailyCountsExact = React.useCallback(
+    async (opts?: { forceAll?: boolean }) => {
+      if (profile?.role !== 'regional_police') return;
+      if (dailyCountsBackfillProgress.running) return;
+      if (!canRunOptionalReadSync(profile.role)) {
+        setDailyCountsBackfillProgress({
+          running: false,
+          done: 0,
+          total: 0,
+          error: 'የዕለቱ የሪድ ገደብ ላይ ተደርሷል። ነገ እንደገና ይሞክሩ!',
+        });
+        return;
+      }
+
+      const forceAll = Boolean(opts?.forceAll);
+      setDailyCountsBackfillProgress({ running: true, done: 0, total: 0, error: null });
+
+      try {
+        const todayKey = currentDayKey || getEthiopiaDayKey(getAccurateNow());
+        const [oldestSnap, totalAgg] = await Promise.all([
+          getDocs(query(collection(db, 'reports'), orderBy('createdAt', 'asc'), limit(1))),
+          getCountFromServer(collection(db, 'reports')),
+        ]);
+        const serverTotal = totalAgg.data().count || 0;
+        recordFirestoreReads(Math.max(1, Math.ceil(serverTotal / 1000)) + (oldestSnap.size || 0), profile.role);
+        updateExactTotalCount(serverTotal);
+
+        let earliestDayKey = todayKey;
+        const oldestCreated = oldestSnap.docs[0]?.data()?.createdAt;
+        if (oldestCreated) {
+          const parsed = new Date(oldestCreated);
+          if (!Number.isNaN(parsed.getTime())) {
+            earliestDayKey = getEthiopiaDayKey(parsed);
+          }
+        }
+        Object.keys(dailyStatsDoc.dailyCounts || {}).forEach((dk) => {
+          if (/^\d{4}-\d{2}-\d{2}$/.test(dk) && dk < earliestDayKey) {
+            earliestDayKey = dk;
+          }
+        });
+
+        const startDate = new Date(parseEthiopiaDayKeyToNoonUtc(earliestDayKey));
+        const endDate = new Date(parseEthiopiaDayKeyToNoonUtc(todayKey));
+        const spanDays = Math.max(
+          1,
+          Math.min(1500, Math.ceil((endDate.getTime() - startDate.getTime()) / 86400000) + 1)
+        );
+        const allDays = enumerateCalendarDaysDescending(startDate, endDate, spanDays);
+
+        const existingCounts = dailyStatsDoc.dailyCounts || {};
+        const daysToCount = allDays.filter((d) => {
+          if (forceAll) return true;
+          if (d.dateKey === todayKey) return true;
+          return !Object.prototype.hasOwnProperty.call(existingCounts, d.dateKey);
+        });
+
+        const mergedCounts: Record<string, number> = { ...existingCounts };
+        setDailyCountsBackfillProgress({ running: true, done: 0, total: daysToCount.length, error: null });
+
+        const BATCH_SIZE = 6;
+        for (let i = 0; i < daysToCount.length; i += BATCH_SIZE) {
+          if (!canRunOptionalReadSync(profile.role)) {
+            setDailyCountsBackfillProgress({
+              running: false,
+              done: i,
+              total: daysToCount.length,
+              error: 'የዕለቱ የሪድ ገደብ ላይ ስለደረሰ የተቆጠሩት ቀናት ብቻ ተቀምጠዋል!',
+            });
+            return;
+          }
+          const slice = daysToCount.slice(i, i + BATCH_SIZE);
+          const batchPatch: Record<string, number> = {};
+          let batchReads = 0;
+
+          const results = await Promise.all(
+            slice.map(async (day) => {
+              const { startIso, endIso } = getEthiopiaDayUtcRange(day.dateKey);
+              const agg = await getCountFromServer(
+                query(
+                  collection(db, 'reports'),
+                  where('createdAt', '>=', startIso),
+                  where('createdAt', '<=', endIso)
+                )
+              );
+              const cnt = agg.data().count || 0;
+              batchReads += Math.max(1, Math.ceil(cnt / 1000));
+              return { dateKey: day.dateKey, count: cnt };
+            })
+          );
+
+          recordFirestoreReads(batchReads, profile.role);
+          results.forEach(({ dateKey, count }) => {
+            mergedCounts[dateKey] = count;
+            batchPatch[dateKey] = count;
+          });
+
+          const nowIso = getAccurateNow().toISOString();
+          await setDoc(
+            doc(db, 'stats', 'daily'),
+            {
+              totalReports: serverTotal,
+              lastDate: todayKey,
+              dayWindowVersion: '12to12_v1',
+              dailyCounts: batchPatch,
+              updatedAt: nowIso,
+            },
+            { merge: true }
+          );
+
+          const nextState = {
+            totalReports: serverTotal,
+            dailyCounts: { ...mergedCounts },
+            lastDate: todayKey,
+            loaded: true,
+          };
+          setDailyStatsDoc(nextState);
+          if (typeof window !== 'undefined') {
+            try {
+              window.localStorage.setItem(SAVED_DAILY_COUNTS_CACHE_KEY, JSON.stringify(nextState));
+            } catch {
+              // Ignore storage quota errors
+            }
+          }
+
+          setDailyCountsBackfillProgress({
+            running: true,
+            done: Math.min(i + slice.length, daysToCount.length),
+            total: daysToCount.length,
+            error: null,
+          });
+        }
+
+        setDailyCountsBackfillProgress({
+          running: false,
+          done: daysToCount.length,
+          total: daysToCount.length,
+          error: null,
+        });
+      } catch (err: any) {
+        setDailyCountsBackfillProgress({
+          running: false,
+          done: 0,
+          total: 0,
+          error: isQuotaExceededError(err)
+            ? 'የዕለቱ የሪድ ገደብ ላይ ተደርሷል።'
+            : 'የቀናት ድምር ማስቀመጥ አልተቻለም። እባክዎ ደግመው ይሞክሩ።',
+        });
+      }
+    },
+    [profile?.role, currentDayKey, dailyStatsDoc.dailyCounts, dailyCountsBackfillProgress.running, updateExactTotalCount]
+  );
 
   const loadAllReportsArchive = React.useCallback(
     async (opts?: { forceRefresh?: boolean }) => {
@@ -4697,14 +4985,17 @@ export const Dashboard: React.FC = () => {
     };
   }, [profile?.role, user?.uid, reportFeedMode, archiveSyncTrigger, currentDayKey, loadAllReportsArchive]);
 
-  // Low-read targeted Firestore search for regional police (never dumps full archive automatically)
+  // Instant targeted Firestore search by Guest Name, Phone Number (with Ethiopian format variants), ID Number, or Hotel Name
   useEffect(() => {
     if (profile?.role !== 'regional_police') return;
     const rawTrimmed = reportSearchQuery.trim();
-    if (rawTrimmed.length < 3) return;
+    if (rawTrimmed.length < 2) {
+      setIsTargetedSearching(false);
+      return;
+    }
     const qLower = rawTrimmed.toLowerCase();
 
-    // Merge already-cached archive hits into active list at 0 reads
+    // Merge already-cached archive hits into active list immediately (0 reads)
     if (allArchiveMapRef.current.size > reportsMapRef.current.size) {
       allArchiveMapRef.current.forEach((val, key) => {
         reportsMapRef.current.set(key, val);
@@ -4719,44 +5010,49 @@ export const Dashboard: React.FC = () => {
 
     if (allArchiveLoadedRef.current) return;
 
-    // Check if local cache already has matches before spending any Firestore reads
-    let localHits = 0;
-    reportsMapRef.current.forEach((r) => {
-      const hay = `${r.guestName || ''} ${r.hotelName || ''} ${r.phoneNumber || ''} ${r.idNumber || ''} ${r.roomNumber || ''}`.toLowerCase();
-      if (hay.includes(qLower)) localHits += 1;
-    });
-    if (localHits > 0) return;
-
-    const searchCacheKey = `targeted_search::${qLower}`;
+    const searchCacheKey = `targeted_search_v2::${qLower}`;
     if (targetedSearchCacheRef.current.has(searchCacheKey)) return;
     if (!canRunOptionalReadSync(profile.role)) return;
 
     let cancelled = false;
     const timer = setTimeout(() => {
       if (cancelled || !canRunOptionalReadSync(profile.role)) return;
-      if (!claimQueryCooldown(`regional_search_${qLower}`, 15_000)) return;
+      if (!claimQueryCooldown(`regional_search_${qLower}`, 3_000)) return;
       targetedSearchCacheRef.current.add(searchCacheKey);
 
       void (async () => {
         setIsTargetedSearching(true);
         try {
           const queriesToRun: Query<DocumentData>[] = [];
-          const normalizedDigits = rawTrimmed.replace(/\s+/g, '');
+          const { phoneVariants, idVariants, namePrefixes } = buildReportSearchVariants(rawTrimmed);
 
-          // Exact phone / ID matches (low-read index lookups)
-          queriesToRun.push(
-            query(collection(db, 'reports'), where('phoneNumber', '==', normalizedDigits), limit(40))
-          );
-          queriesToRun.push(
-            query(collection(db, 'reports'), where('idNumber', '==', rawTrimmed), limit(40))
-          );
-          if (rawTrimmed.toUpperCase() !== rawTrimmed) {
+          // 1. Phone number exact variants (09..., +2519..., 2519..., 07...)
+          phoneVariants.forEach((pv) => {
             queriesToRun.push(
-              query(collection(db, 'reports'), where('idNumber', '==', rawTrimmed.toUpperCase()), limit(40))
+              query(collection(db, 'reports'), where('phoneNumber', '==', pv), limit(30))
             );
-          }
+          });
 
-          // Exact hotelName lookup if the query matches any registered hotel
+          // 2. ID Number exact variants (trimmed, UPPER, lower, compact)
+          idVariants.forEach((iv) => {
+            queriesToRun.push(
+              query(collection(db, 'reports'), where('idNumber', '==', iv), limit(30))
+            );
+          });
+
+          // 3. Guest Name prefix range lookups (Amharic & Latin case variants)
+          namePrefixes.forEach((prefix) => {
+            queriesToRun.push(
+              query(
+                collection(db, 'reports'),
+                where('guestName', '>=', prefix),
+                where('guestName', '<=', `${prefix}\uf8ff`),
+                limit(30)
+              )
+            );
+          });
+
+          // 4. Exact hotelName lookup if the query matches any registered hotel
           const matchedHotel = allUsers.find(
             (u: any) =>
               u.role === 'receptionist' &&
@@ -4768,10 +5064,12 @@ export const Dashboard: React.FC = () => {
               query(
                 collection(db, 'reports'),
                 where('hotelName', '==', matchedHotel.hotelName),
-                limit(40)
+                limit(30)
               )
             );
           }
+
+          if (queriesToRun.length === 0) return;
 
           const snaps = await Promise.all(queriesToRun.map((q) => getDocs(q).catch(() => null)));
           if (cancelled) return;
@@ -4831,7 +5129,7 @@ export const Dashboard: React.FC = () => {
           if (!cancelled) setIsTargetedSearching(false);
         }
       })();
-    }, 350);
+    }, 150);
 
     return () => {
       cancelled = true;
@@ -6288,6 +6586,16 @@ export const Dashboard: React.FC = () => {
 
     const { reportsByDay, dailyGroupsMap, overviewEarliestMs: memoEarliestMs } = overviewDailyStats;
     let overviewEarliestMs = memoEarliestMs;
+    if (dailyStatsDoc.dailyCounts) {
+      Object.keys(dailyStatsDoc.dailyCounts).forEach((dk) => {
+        if (/^\d{4}-\d{2}-\d{2}$/.test(dk)) {
+          const dMs = parseEthiopiaDayKeyToNoonUtc(dk);
+          if (!Number.isNaN(dMs)) {
+            overviewEarliestMs = Math.min(overviewEarliestMs, dMs);
+          }
+        }
+      });
+    }
 
     const chartData = dayBuckets.map((bucket) => {
       const stats = reportsByDay.get(bucket.isoKey) || { total: 0, wanted: 0 };
@@ -6315,7 +6623,7 @@ export const Dashboard: React.FC = () => {
     const overviewStartDate = Number.isFinite(overviewEarliestMs)
       ? new Date(overviewEarliestMs)
       : shiftEthiopiaDays(todayDate, -6);
-    const allCalendarDays = enumerateCalendarDaysDescending(overviewStartDate, todayDate, 3650);
+    const allCalendarDays = enumerateCalendarDaysDescending(overviewStartDate, todayDate, 1500);
 
     const hasComplianceAreaScope = Boolean(
       complianceAreaFilter.area || complianceAreaFilter.wereda || complianceAreaFilter.kebele
@@ -6442,20 +6750,9 @@ export const Dashboard: React.FC = () => {
         if (getEthiopiaDayKey(r.createdAt) !== activeDayKey) return false;
       }
       if (overviewSearchTrimmed) {
-        const haystack = [
-          r.guestName,
-          r.idNumber,
-          r.phoneNumber,
-          r.hotelName,
-          r.roomNumber,
-          r.origin,
-          r.id,
-          formatAddressSummary(r.hotelAddress),
-        ]
-          .filter(Boolean)
-          .join(' ')
-          .toLowerCase();
-        if (!haystack.includes(overviewSearchTrimmed)) return false;
+        if (!reportMatchesSearchText(r, reportSearchQuery, formatAddressSummary(r.hotelAddress))) {
+          return false;
+        }
       }
       return true;
     });
@@ -7607,6 +7904,20 @@ export const Dashboard: React.FC = () => {
                   >
                     ያልላኩበት ቀን ({missedCalendarDaysCount})
                   </button>
+                  {profile?.role === 'regional_police' && (
+                    <button
+                      type="button"
+                      disabled={dailyCountsBackfillProgress.running}
+                      onClick={() => void saveAllDailyCountsExact({ forceAll: true })}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-amber-300 border border-slate-700 rounded-xl text-xs font-extrabold transition whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
+                      title="የእያንዳንዱን ቀን ትክክለኛ የሪፖርት ድምር አስልቶ ያስቀምጣል (getCountFromServer — በጣም አነስተኛ ሪድ)"
+                    >
+                      <RefreshCw className={cn('w-3.5 h-3.5', dailyCountsBackfillProgress.running && 'animate-spin')} />
+                      {dailyCountsBackfillProgress.running
+                        ? `በመደመር ላይ (${dailyCountsBackfillProgress.done}/${dailyCountsBackfillProgress.total})`
+                        : 'የሁሉንም ቀናት ድምር አስቀምጥ'}
+                    </button>
+                  )}
                   {selectedDashboardDay !== 'all' && (
                     <button
                       type="button"
@@ -7623,6 +7934,11 @@ export const Dashboard: React.FC = () => {
                   )}
                 </div>
               </div>
+              {dailyCountsBackfillProgress.error && (
+                <div className="px-4 py-2 bg-rose-50 border-b border-rose-200 text-rose-800 text-xs font-semibold">
+                  {dailyCountsBackfillProgress.error}
+                </div>
+              )}
 
               {filteredDailyCollectedList.length === 0 ? (
                 <div className="p-8 text-center text-xs text-slate-500 font-semibold">
@@ -8604,8 +8920,8 @@ export const Dashboard: React.FC = () => {
             <div className="p-8 sm:p-12 text-center space-y-3">
               <p className="text-sm font-bold text-slate-500">
                 {overviewSearchTrimmed
-                  ? isLoadingAllReports
-                    ? 'በሁሉም ሪፖርቶች ውስጥ በመፈለግ ላይ ነው... / Searching all reports...'
+                  ? (isLoadingAllReports || isTargetedSearching)
+                    ? 'በስም፣ በስልክ ወይም በመታወቂያ ቁጥር በመፈለግ ላይ... / Searching...'
                     : 'በዚህ ፍለጋ የተመዘገበ ሪፖርት አልተገኘም / No matching report found.'
                   : 'በተመረጠው ቀን የተመዘገበ ሪፖርት የለም / No live reports found for this date.'}
               </p>
@@ -11186,23 +11502,11 @@ export const Dashboard: React.FC = () => {
           }
         }
 
-        // 1. Search by Name, Identification Number, Phone, Hotel, Room, or Address
+        // 1. Search by Name, Identification Number, Phone (format-agnostic), Hotel, Room, or Address
         if (reportSearchQuery.trim()) {
-          const q = reportSearchQuery.toLowerCase().trim();
-          const haystack = [
-            report.guestName,
-            report.idNumber,
-            report.phoneNumber,
-            report.hotelName,
-            report.roomNumber,
-            report.origin,
-            report.id,
-            formatAddressSummary(report.hotelAddress),
-          ]
-            .filter(Boolean)
-            .join(' ')
-            .toLowerCase();
-          if (!haystack.includes(q)) return false;
+          if (!reportMatchesSearchText(report, reportSearchQuery, formatAddressSummary(report.hotelAddress))) {
+            return false;
+          }
         }
 
         // 2. Filter by Status
